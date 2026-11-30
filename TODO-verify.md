@@ -8,6 +8,47 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #123 — `"pageOrigin": "app"` (`feat/123-page-origin`, 2026-11-30)
+
+The app's pages load from `app://localhost/` instead of `file://`: a
+scheme handler in each launcher serves the frontend folder (macOS
+WKURLSchemeHandler, Linux webkit_web_context_register_uri_scheme, Windows
+a custom scheme registered on the environment options in win32_edge.hh +
+WebResourceRequested). Plan and rules: TODO-page-origin.md. Self-driving
+app: `cd test/page-origin/app && tinyjs dev` (README there), then the same
+from `tinyjs build`'s output. Every line should be PASS or INFO.
+
+macOS 27.2 arm64, 2026-11-30 (seen):
+- [x] dev: 26 PASS, no FAIL (origin, secure context, WebGPU present,
+      modules, ../shared/, MIME, wasm streaming, Range 206, 404 vs SPA
+      fallback, symlink + %2e%2e escapes, fileURL + its document refusal,
+      pushState route survives reload, win.open sub page at app://)
+- [x] packaged .app (TinyjsPageOrigin plist key): same, except the
+      escape.json symlink, which the build copies as a file (INFO line)
+- [x] hostile loopback window: every app:// request refused (stderr names
+      each); hostile iframe inside the app page: cors fetch refused,
+      no-cors `<script>` loads (accepted, see TODO-page-origin.md)
+- [x] an existing `file://` app (test/win-open-hidden) unchanged
+
+Linux (written, never compiled — no Docker/VM on the day):
+- [ ] compiles on the 22.04 CI image (webkit2gtk-4.1)
+- [ ] test/page-origin dev: all PASS; in particular `isSecureContext`,
+      `fetch()` on app:// (needs the cors-enabled registration), Range 206
+      through webkit_uri_scheme_response, module scripts' content type
+- [ ] built app (spawn env, not plist): same
+- [ ] hostile window + iframe: refused as on macOS
+- [ ] `<video>` from app:// seeks (bounded and open-ended ranges)
+
+Windows (cross-compiled with MinGW x64 on macOS, never run):
+- [ ] the environment accepts the Options4 custom scheme registration
+      (if WebView2 ignores it, app:// navigations fail outright)
+- [ ] test/page-origin dev: all PASS; `location.origin` is
+      `app://localhost`, `isSecureContext` true
+- [ ] built app: same
+- [ ] hostile window + iframe: refused (AllowedOrigins + serve_app's check)
+- [ ] Range: open-ended range streams from the seeked file stream
+- [ ] arm64 build (llvm-mingw, CI)
+
 ## #116 — Windows caption buttons on frameless windows (`feat/116-win-caption-buttons`, 2026-11-30)
 
 Windows-only launcher change (cap_* in launcher-win.cc): a frameless window

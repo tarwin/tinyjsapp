@@ -29,6 +29,11 @@ const DEBUG = !['', '0', 'false', 'dev'].includes(String(tjs.env.TINYJS_DEBUG ||
 // and navigator.platform reads "Linux …" from uname on Linux.
 const IS_WIN = tjs.env.OS === 'Windows_NT';
 const IS_LINUX = !IS_WIN && /linux/i.test(globalThis.navigator?.platform ?? '');
+// pageOrigin "app" (#123): the origin the launchers serve the app's own pages
+// from. Spelled out, never derived: WHATWG `new URL('app://localhost/').origin`
+// is "null" (a non-special scheme has an opaque origin in the URL spec),
+// while the engines give the registered scheme a real tuple origin.
+export const APP_ORIGIN = 'app://localhost';
 // CPU, two ways. `arch` is the MACHINE's chip (like doctor): an emulated
 // build still reports the native one. `processArch` is what this process
 // runs as — what a native library must match to dlopen. They differ only
@@ -1688,13 +1693,18 @@ function withDeclaredSize(saved, declared) {
 }
 export const __screensForTest = { screenAtIn, screenForIn, matchScreenIn, layoutKey, placementFor, screenSnapshot, withDeclaredSize };
 
-export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null }) {
+export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file' }) {
   if (typeof mainWindow !== 'boolean') throw new Error('mainWindow must be a boolean');
+  if (pageOrigin !== 'file' && pageOrigin !== 'app') throw new Error('pageOrigin must be "file" or "app"');
   if (!mainWindow && url) throw new Error('`url` needs a main window to load into — drop mainWindow: false');
   // mainWindow: false — the launcher starts with no main window or WebView
   // at all (tray agents skip the engine's processes until a named window
   // opens).
   const exeDir = dirOf(tjs.exePath) + '/';
+  // pageOrigin "app": the app's own pages live at app://localhost/. Ignored
+  // for a remote main page ("url") and a dev server (devUrl): those already
+  // have a real origin.
+  const appOrigin = pageOrigin === 'app' && !url && !(htmlPath && /^https?:\/\//i.test(String(htmlPath)));
   const xdgDirs = IS_LINUX ? await linuxUserDirs() : null;
 
   async function exists(p) {
@@ -1812,6 +1822,12 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // frame. (The title bar that STAYED was a different bug — see
     // set_mwm_buttons in the launcher.)
     if (IS_LINUX && chrome) spawnEnv.TINYJS_CHROME = chromeWire(chrome);
+    // pageOrigin "app" (#123): the launcher serves the page's folder at
+    // app://localhost/ instead of loading file:// (packaged .apps: the
+    // TinyjsPageOrigin plist key). Set or cleared unconditionally so an
+    // inherited value can't switch an app's origin (and storage) under it.
+    if (appOrigin && pagePath && !/^https?:\/\//i.test(String(pagePath))) spawnEnv.TINYJS_PAGE_ORIGIN = 'app';
+    else delete spawnEnv.TINYJS_PAGE_ORIGIN;
     if (readAccess) spawnEnv.TINYJS_READ_ACCESS = readAccess === true ? tjs.homeDir : String(readAccess);
     // "windowPlacement": true — the app places its own windows (setPosition/
     // center), e.g. to snap or dock them. Wayland forbids a client from
@@ -1857,6 +1873,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // unconditionally so an inherited value can't widen it.
     {
       const own = ['file://'];
+      if (appOrigin) own.push(APP_ORIGIN);
       if (htmlPath && /^https?:\/\//i.test(String(htmlPath)))
         try { own.push(new URL(String(htmlPath)).origin); } catch {}
       spawnEnv.TINYJS_MEDIA_ORIGINS = mediaTrustLines(apiAccess, own);
@@ -2031,6 +2048,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // drop PDF bytes over any file the user can write. Backend app.printToPDF
   // is unrestricted.
   const ownPageOrigins = new Set(['file://']);
+  if (appOrigin) ownPageOrigins.add(APP_ORIGIN);
   if (htmlPath && isUrl(String(htmlPath)))
     try { ownPageOrigins.add(new URL(String(htmlPath)).origin); } catch {}
   async function pdfPathForPage(path, origin) {

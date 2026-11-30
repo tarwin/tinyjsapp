@@ -53,6 +53,7 @@
         "activation": { "enum": ["regular", "accessory", "", false, null], "description": "accessory: a menu-bar style app — no Dock icon (macOS) or taskbar button (Windows, Linux), and the window starts hidden. Default regular." },
         "mainWindow": { "type": "boolean", "description": "false starts a windowless agent. A remote url needs a main window." },
         "url": { "$ref": "#/$defs/optionalString", "description": "Remote main page for a site wrapper, instead of a local frontend." },
+        "pageOrigin": { "enum": ["file", "app", null], "description": "Where the app's own pages load from: file (default) = file:// documents; app = served at app://localhost/ with a real origin, history-mode routing (a missing extensionless path gets index.html) and real content types. Switching an existing app to app starts with empty localStorage/IndexedDB (the origin changes)." },
         "readAccess": { "type": ["boolean", "string", "null"], "description": "macOS: let the page load local files outside its folder — true for the home folder, or one folder path. Windows and Linux already allow it." },
         "userAgent": { "$ref": "#/$defs/optionalString", "description": "Custom webview User-Agent." },
         "downloads": { "enum": ["auto", "ask", "deny", null], "description": "What a download started by the page does: auto saves to Downloads (default), ask shows a save panel, deny refuses. Applies to every app; onDownload reports progress." },

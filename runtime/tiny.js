@@ -169,9 +169,16 @@
     // A MediaElementSource taps it like a file:// track, with or without
     // crossOrigin (measured); responses carry ACAO:*, so crossorigin images
     // and cors fetches read it too.
+    //
+    // pageOrigin "app" (#123): an app://localhost page can't load file://
+    // at all, so the launcher serves the file under its own origin at
+    // app://localhost/__tiny/file/<path>: same readAccess root, any volume,
+    // seekable, same-origin (no CORS involved).
     fileURL: (p) => {
       p = String(p);
-      if (p.startsWith('/') && !p.startsWith('//') && /Macintosh/.test(navigator.userAgent)) {
+      let appPage = false;
+      try { appPage = location.protocol === 'app:'; } catch {}
+      if (!appPage && p.startsWith('/') && !p.startsWith('//') && /Macintosh/.test(navigator.userAgent)) {
         // Every mounted volume but the boot disk lives under /Volumes;
         // autofs network mounts under /Network or /net.
         const vol = (q) => (/^\/(?:Volumes|Network|net)\/[^/]+/.exec(q) || ['/'])[0];
@@ -189,6 +196,7 @@
       if (!unc && !p.startsWith('/')) p = '/' + p; // C:/… needs the third slash
       const enc = p.split('/').map(encodeURIComponent).join('/')
         .replace(/%3A/gi, ':'); // keep the drive colon
+      if (appPage) return 'app://localhost/__tiny/file' + enc;
       // UNC: the server becomes the URL host (file://server/share/…)
       return (unc ? 'file:' : 'file://') + enc;
     },

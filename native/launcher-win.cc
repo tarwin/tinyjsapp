@@ -113,6 +113,13 @@ static HWND g_host = nullptr;
 static bool g_accessory = false;       // tray-only app: no taskbar button
 static std::string g_target;           // html path or http(s) url
 static bool g_target_is_url = false;
+// pageOrigin "app" (#123): the app's own pages load from app://localhost/
+// instead of file://; the WebResourceRequested handler (serve_app) answers
+// for g_app_root, the final path of the main page's folder. The scheme
+// itself is registered on the environment (win32_edge.hh, Options4) from the
+// same TINYJS_PAGE_ORIGIN=app.
+static bool g_app_origin = false;
+static std::string g_app_root;
 static std::string g_app_name = "tinyjs";
 static std::string g_app_version = "0.0.0";
 
@@ -419,6 +426,75 @@ static std::string to_file_url(const std::string &path) {
     }
   }
   return out;
+}
+
+// The final path of an existing file or folder (junctions, symlinks and
+// 8.3 names resolved, \\?\ prefix dropped), or "" if it can't be opened.
+static std::string win_real_path(const std::string &path) {
+  HANDLE h = CreateFileW(widen(path).c_str(), 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return "";
+  wchar_t buf[4096];
+  DWORD n = GetFinalPathNameByHandleW(h, buf, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  CloseHandle(h);
+  if (n == 0 || n >= 4096)
+    return "";
+  std::wstring w(buf, n);
+  if (w.rfind(L"\\\\?\\UNC\\", 0) == 0)
+    w = L"\\\\" + w.substr(8);
+  else if (w.rfind(L"\\\\?\\", 0) == 0)
+    w = w.substr(4);
+  return narrow(w);
+}
+
+// f is root itself or inside it (case-insensitive, both final paths).
+static bool win_path_under(const std::string &f, const std::string &root) {
+  if (root.empty() || f.size() < root.size())
+    return false;
+  if (_strnicmp(f.c_str(), root.c_str(), root.size()) != 0)
+    return false;
+  return f.size() == root.size() || f[root.size()] == '\\' ||
+         root.back() == '\\';
+}
+
+// The app://localhost/ URL of a page file under g_app_root, or "" (app mode
+// off, or outside the root: it loads as file:// like before). The root's
+// index.html is "/" itself, so a history router starts on its "/" route.
+static std::string app_url_for(const std::string &path) {
+  if (!g_app_origin || g_app_root.empty())
+    return "";
+  std::string f = win_real_path(path);
+  if (f.empty() || f.size() <= g_app_root.size() || !win_path_under(f, g_app_root))
+    return "";
+  std::string rel = f.substr(g_app_root.size());
+  for (auto &c : rel)
+    if (c == '\\')
+      c = '/';
+  if (rel.empty() || rel[0] != '/')
+    rel = "/" + rel;
+  if (_stricmp(rel.c_str(), "/index.html") == 0)
+    return "app://localhost/";
+  static const char hex[] = "0123456789ABCDEF";
+  std::string out = "app://localhost";
+  for (unsigned char c : rel) {
+    if (isalnum(c) || strchr("/-._~!$&'()*+,;=@", c)) {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+// A page path as the URL the webview loads: app:// under pageOrigin "app",
+// else file://.
+static std::string page_url_for(const std::string &path) {
+  std::string u = app_url_for(path);
+  return u.empty() ? to_file_url(path) : u;
 }
 
 // GDI+ (tray icons from png, clipboard image read)
@@ -4985,6 +5061,8 @@ struct DropMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
   }
 };
 
+static std::string origin_from_uri(const std::string &uri); // origin stamping, below
+
 // UNC media un-tainting: file://server/share/… has a HOST, so it's a
 // different origin from the page's plain file:// and WebAudio taints it
 // (network shares / Parallels mounts played silently through media-element
@@ -5022,8 +5100,235 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     }
     return out;
   }
+  // A plain-text status response (403/404/...).
+  void respond_status(ICoreWebView2WebResourceRequestedEventArgs *args, int code,
+                      const wchar_t *reason, const std::string &msg) {
+    IStream *s = SHCreateMemStream((const BYTE *)msg.data(), (UINT)msg.size());
+    ICoreWebView2WebResourceResponse *resp = nullptr;
+    std::wstring h = L"Content-Type: text/plain; charset=utf-8\nCache-Control: no-cache";
+    if (env && SUCCEEDED(env->CreateWebResourceResponse(s, code, reason, h.c_str(), &resp)) && resp) {
+      args->put_Response(resp);
+      resp->Release();
+    }
+    if (s) s->Release();
+  }
+  static std::string app_mime(const std::string &path) {
+    size_t dot = path.find_last_of('.'), sl = path.find_last_of("\\/");
+    std::string ext = dot == std::string::npos || (sl != std::string::npos && dot < sl)
+                          ? "" : path.substr(dot + 1);
+    for (auto &c : ext) c = (char)tolower((unsigned char)c);
+    // Module scripts need a JavaScript type (strict MIME check), streaming
+    // wasm compile needs application/wasm, text is UTF-8. The registry's
+    // Content Type values are unreliable (.js is text/plain on some boxes).
+    static const std::map<std::string, std::string> pinned = {
+      {"html", "text/html; charset=utf-8"}, {"htm", "text/html; charset=utf-8"},
+      {"js", "text/javascript; charset=utf-8"}, {"mjs", "text/javascript; charset=utf-8"},
+      {"cjs", "text/javascript; charset=utf-8"}, {"css", "text/css; charset=utf-8"},
+      {"json", "application/json; charset=utf-8"}, {"map", "application/json; charset=utf-8"},
+      {"webmanifest", "application/manifest+json; charset=utf-8"},
+      {"txt", "text/plain; charset=utf-8"}, {"md", "text/markdown; charset=utf-8"},
+      {"xml", "application/xml; charset=utf-8"}, {"svg", "image/svg+xml"},
+      {"wasm", "application/wasm"}, {"png", "image/png"}, {"jpg", "image/jpeg"},
+      {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"},
+      {"avif", "image/avif"}, {"ico", "image/x-icon"}, {"woff", "font/woff"},
+      {"woff2", "font/woff2"}, {"ttf", "font/ttf"}, {"otf", "font/otf"},
+      {"mp3", "audio/mpeg"}, {"m4a", "audio/mp4"}, {"aac", "audio/aac"},
+      {"flac", "audio/flac"}, {"wav", "audio/wav"}, {"ogg", "audio/ogg"},
+      {"oga", "audio/ogg"}, {"opus", "audio/ogg"}, {"mp4", "video/mp4"},
+      {"m4v", "video/mp4"}, {"webm", "video/webm"}, {"mov", "video/quicktime"},
+    };
+    auto it = pinned.find(ext);
+    return it != pinned.end() ? it->second : "application/octet-stream";
+  }
+  // One regular file as the response, honouring a single byte range.
+  void respond_file(ICoreWebView2WebResourceRequestedEventArgs *args,
+                    const std::string &path, const std::string &range,
+                    const std::wstring &extra) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(widen(path).c_str(), GetFileExInfoStandard, &fad)) {
+      respond_status(args, 404, L"Not Found", "Not found");
+      return;
+    }
+    long long size = ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    IStream *stream = nullptr;
+    if (FAILED(SHCreateStreamOnFileEx(widen(path).c_str(),
+                                      STGM_READ | STGM_SHARE_DENY_NONE,
+                                      FILE_ATTRIBUTE_NORMAL, FALSE, nullptr,
+                                      &stream)) || !stream) {
+      respond_status(args, 404, L"Not Found", "Not found");
+      return;
+    }
+    long long start = 0, end = size - 1;
+    bool partial = false;
+    if (range.rfind("bytes=", 0) == 0 && range.find(',') == std::string::npos) {
+      size_t dash = range.find('-', 6);
+      if (dash != std::string::npos) {
+        std::string a = range.substr(6, dash - 6), b = range.substr(dash + 1);
+        if (a.empty() && !b.empty()) {
+          start = size - atoll(b.c_str());
+          if (start < 0) start = 0;
+        } else {
+          start = atoll(a.c_str());
+          if (!b.empty()) end = atoll(b.c_str());
+        }
+        if (end >= size) end = size - 1;
+        partial = true;
+      }
+    }
+    std::wstring headers = L"Content-Type: " + widen(app_mime(path)) +
+                           L"\nCache-Control: no-cache\nAccept-Ranges: bytes" + extra;
+    if (partial && (start > end || start >= size)) {
+      stream->Release();
+      IStream *empty = SHCreateMemStream(nullptr, 0);
+      headers += L"\nContent-Range: bytes */" + std::to_wstring(size);
+      ICoreWebView2WebResourceResponse *resp = nullptr;
+      if (env && SUCCEEDED(env->CreateWebResourceResponse(
+                     empty, 416, L"Range Not Satisfiable", headers.c_str(), &resp)) && resp) {
+        args->put_Response(resp);
+        resp->Release();
+      }
+      if (empty) empty->Release();
+      return;
+    }
+    headers += L"\nContent-Length: " + std::to_wstring(size > 0 ? end - start + 1 : 0);
+    IStream *body = stream;
+    if (partial) {
+      LARGE_INTEGER li;
+      li.QuadPart = start;
+      stream->Seek(li, STREAM_SEEK_SET, nullptr);
+      if (end < size - 1) {
+        // bounded range: hand Chromium exactly the slice it asked for
+        ULONG want = (ULONG)(end - start + 1), got = 0;
+        std::string buf(want, '\0');
+        stream->Read(&buf[0], want, &got);
+        IStream *slice = SHCreateMemStream((const BYTE *)buf.data(), got);
+        if (slice) {
+          stream->Release();
+          body = slice;
+        }
+      }
+      headers += L"\nContent-Range: bytes " + std::to_wstring(start) + L"-" +
+                 std::to_wstring(end) + L"/" + std::to_wstring(size);
+    }
+    ICoreWebView2WebResourceResponse *resp = nullptr;
+    if (env && SUCCEEDED(env->CreateWebResourceResponse(
+                   body, partial ? 206 : 200,
+                   partial ? L"Partial Content" : L"OK", headers.c_str(),
+                   &resp)) && resp) {
+      args->put_Response(resp);
+      resp->Release();
+    }
+    body->Release();
+  }
+  // realpath of root+rel if it is a regular file under root ("" otherwise);
+  // a directory means its index.html.
+  static std::string app_resolve(const std::string &root, std::string rel) {
+    for (auto &c : rel)
+      if (c == '/') c = '\\';
+    std::string base = root;
+    if (!base.empty() && base.back() == '\\') base.pop_back();
+    std::string f = win_real_path(base + rel);
+    if (f.empty() || !win_path_under(f, root))
+      return "";
+    DWORD a = GetFileAttributesW(widen(f).c_str());
+    if (a == INVALID_FILE_ATTRIBUTES)
+      return "";
+    if (a & FILE_ATTRIBUTE_DIRECTORY) {
+      f = win_real_path(f + "\\index.html");
+      if (f.empty() || !win_path_under(f, root))
+        return "";
+      a = GetFileAttributesW(widen(f).c_str());
+      if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY))
+        return "";
+    }
+    return f;
+  }
+  // pageOrigin "app" (#123): app://localhost/ — same rules as the macOS
+  // launcher's serveApp. Host "localhost" only; a request with an Origin
+  // must come from app://localhost and one without from a webview whose
+  // document is app://localhost (the environment's AllowedOrigins already
+  // keeps other origins out; this is the second lock). "/" and "/dir/" are
+  // index.html; final paths must stay under the root; a missing /shared/…
+  // falls back to the root's sibling shared folder; SPA fallback for a path whose
+  // last segment has no '.'; /__tiny/file/<path> is tiny.fileURL under this
+  // origin (any local file, as for a file:// page here), never a document.
+  void serve_app(ICoreWebView2 *sender, ICoreWebView2WebResourceRequest *req,
+                 ICoreWebView2WebResourceRequestedEventArgs *args,
+                 const std::string &u) {
+    std::string who, accept, range;
+    ICoreWebView2HttpRequestHeaders *hdrs = nullptr;
+    if (SUCCEEDED(req->get_Headers(&hdrs)) && hdrs) {
+      LPWSTR v = nullptr;
+      if (SUCCEEDED(hdrs->GetHeader(L"Origin", &v)) && v) { who = narrow(v); CoTaskMemFree(v); v = nullptr; }
+      if (SUCCEEDED(hdrs->GetHeader(L"Accept", &v)) && v) { accept = narrow(v); CoTaskMemFree(v); v = nullptr; }
+      if (SUCCEEDED(hdrs->GetHeader(L"Range", &v)) && v) { range = narrow(v); CoTaskMemFree(v); v = nullptr; }
+      hdrs->Release();
+    }
+    if (who.empty() && sender) {
+      LPWSTR src = nullptr;
+      if (SUCCEEDED(sender->get_Source(&src)) && src) {
+        who = origin_from_uri(narrow(src));
+        CoTaskMemFree(src);
+      }
+    }
+    // app://localhost/<path>[?query][#frag]
+    std::string rest = u.substr(6);
+    size_t ps = rest.find('/');
+    std::string host = ps == std::string::npos ? rest : rest.substr(0, ps);
+    for (auto &c : host) c = (char)tolower((unsigned char)c);
+    std::string path = ps == std::string::npos ? "/" : rest.substr(ps);
+    size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.erase(q);
+    if (host != "localhost" || who != "app://localhost") {
+      std::fprintf(stderr, "tinyjs: app:// refused %s for %s (not the app's own pages)\n",
+                   u.c_str(), who.c_str());
+      respond_status(args, 403, L"Forbidden", "app://: not the app's own pages");
+      return;
+    }
+    path = url_decode(path);
+    // NUL, or a ':' outside the fileURL route (an NTFS stream, file.txt:x).
+    if (path.find('\0') != std::string::npos ||
+        (path.find(':') != std::string::npos && path.rfind("/__tiny/file/", 0) != 0)) {
+      respond_status(args, 400, L"Bad Request", "bad path");
+      return;
+    }
+    if (path.rfind("/__tiny/file/", 0) == 0) {
+      if (accept.find("text/html") != std::string::npos) {
+        respond_status(args, 403, L"Forbidden", "tiny.fileURL: not loadable as a page");
+        return;
+      }
+      std::string p = path.substr(12);       // "/C:/x" or "//server/share/x"
+      if (p.size() > 2 && p[0] == '/' && p[2] == ':') p.erase(0, 1);
+      for (auto &c : p) if (c == '/') c = '\\';
+      // Any local file, as a file:// page here could already load
+      // (--allow-file-access-from-files; "readAccess" only widens macOS).
+      std::string f = win_real_path(p);
+      DWORD a = f.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(widen(f).c_str());
+      if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) {
+        respond_status(args, 404, L"Not Found", "tiny.fileURL: no such file");
+        return;
+      }
+      respond_file(args, f, range, L"\nContent-Security-Policy: sandbox");
+      return;
+    }
+    std::string f = app_resolve(g_app_root, path);
+    if (f.empty() && path.rfind("/shared/", 0) == 0) {
+      std::string base = g_app_root;
+      if (!base.empty() && base.back() == '\\') base.pop_back();
+      size_t sl = base.find_last_of('\\');
+      std::string sib = sl == std::string::npos ? "" : win_real_path(base.substr(0, sl) + "\\shared");
+      if (!sib.empty()) f = app_resolve(sib, path.substr(7));
+    }
+    if (f.empty() && path.substr(path.find_last_of('/') + 1).find('.') == std::string::npos)
+      f = app_resolve(g_app_root, "/index.html");
+    if (f.empty()) {
+      respond_status(args, 404, L"Not Found", "Not found");
+      return;
+    }
+    respond_file(args, f, range, L"");
+  }
   HRESULT STDMETHODCALLTYPE
-  Invoke(ICoreWebView2 *,
+  Invoke(ICoreWebView2 *sender,
          ICoreWebView2WebResourceRequestedEventArgs *args) override {
     ICoreWebView2WebResourceRequest *req = nullptr;
     if (FAILED(args->get_Request(&req)) || !req)
@@ -5032,6 +5337,11 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     req->get_Uri(&uri);
     std::string u = uri ? narrow(uri) : "";
     if (uri) CoTaskMemFree(uri);
+    if (g_app_origin && (u.rfind("app://", 0) == 0 || u.rfind("APP://", 0) == 0)) {
+      serve_app(sender, req, args, u);
+      req->Release();
+      return S_OK;
+    }
     // only file URLs WITH a host (UNC); plain file:/// keeps default handling
     if (u.rfind("file://", 0) != 0 || u.size() < 8 || u[7] == '/') {
       req->Release();
@@ -5135,6 +5445,9 @@ static void install_unc_for(ICoreWebView2 *wv) {
   wv22->Release();
   wv->AddWebResourceRequestedFilter(L"file://*",
                                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+  if (g_app_origin) // pageOrigin "app" (#123): UncHandler::serve_app
+    wv->AddWebResourceRequestedFilter(L"app://*",
+                                      COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
   EventRegistrationToken tok;
   wv->add_WebResourceRequested(h, &tok);
   h->Release();
@@ -6904,7 +7217,7 @@ static void do_winopen(webview_t, void *arg) {
   tw->menu.visible = wr->menu != "0";  // chrome.menu:false — see WinMenu
   bool is_url = wr->page.rfind("http://", 0) == 0 ||
                 wr->page.rfind("https://", 0) == 0;
-  tw->url = is_url ? wr->page : to_file_url(wr->page);
+  tw->url = is_url ? wr->page : page_url_for(wr->page);
   g_windows[wr->id] = tw;
   // The first WM_NCCALCSIZE fired during CreateWindowExW, before this window
   // was in g_windows, so secwin_proc couldn't yet know it was frameless and
@@ -7004,7 +7317,8 @@ static std::string origin_from_uri(const std::string &uri) {
 // Only URLs a page could name get on the wire (internal schemes stay off it).
 static bool nav_url_visible(const std::string &u) {
   return u.empty() || u == "about:blank" || u.rfind("http://", 0) == 0 ||
-         u.rfind("https://", 0) == 0 || u.rfind("file://", 0) == 0;
+         u.rfind("https://", 0) == 0 || u.rfind("file://", 0) == 0 ||
+         (g_app_origin && u.rfind("app://", 0) == 0);
 }
 
 static void nav_event(const std::string &win, const char *kind,
@@ -10348,6 +10662,22 @@ static int run(int argc, char **argv) {
   std::sscanf(size_s.c_str(), "%dx%d", &width, &height);
   g_target_is_url = g_target.rfind("http://", 0) == 0 ||
                     g_target.rfind("https://", 0) == 0;
+  // pageOrigin "app" (#123): serve the main page's folder at app://localhost/.
+  {
+    char po[8];
+    DWORD n = GetEnvironmentVariableA("TINYJS_PAGE_ORIGIN", po, sizeof(po));
+    if (n > 0 && n < sizeof(po) && !strcmp(po, "app") && !g_target_is_url &&
+        !g_target.empty()) {
+      std::string f = win_real_path(g_target);
+      size_t sl = f.find_last_of('\\');
+      if (sl != std::string::npos) {
+        g_app_root = f.substr(0, sl);
+        if (g_app_root.size() == 2 && g_app_root[1] == ':')
+          g_app_root += '\\'; // a page at a drive root
+        g_app_origin = true;
+      }
+    }
+  }
 
   // OLE (not just COM) for RegisterDragDrop/DoDragDrop; webview's own
   // CoInitializeEx afterwards is a harmless S_FALSE.
@@ -10558,7 +10888,7 @@ static int run(int argc, char **argv) {
   }
 
   {
-    std::string url = g_target_is_url ? g_target : to_file_url(g_target);
+    std::string url = g_target_is_url ? g_target : page_url_for(g_target);
     if (GetEnvironmentVariableA("TINYJS_LAUNCHER_DEBUG", nullptr, 0))
       std::fprintf(stderr, "launcher: navigate %s\n", url.c_str());
     webview_navigate(g_w, url.c_str());
