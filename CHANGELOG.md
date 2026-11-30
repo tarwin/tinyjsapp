@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.77.0 — 2026-11-30
 
 - **Windows: frameless windows keep their close, minimize and maximize
   buttons** (#116). `chrome: { frame: false }` used to take the buttons away
