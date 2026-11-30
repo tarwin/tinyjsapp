@@ -174,7 +174,7 @@ How the main window looks before the page draws anything: frameless, translucent
 | field | | macOS | Windows | Linux |
 |---|---|:-:|:-:|:-:|
 | `frame` | `false`: no title bar or border — make your own with [`data-tiny-drag`](./window) | ✓ | ✓ | ✓ |
-| `windowControls` | `true` / `false`, or a list of `"close"` `"minimize"` `"maximize"` | ✓ | close always shows with the others | best effort |
+| `windowControls` | `true` / `false`, or a list of `"close"` `"minimize"` `"maximize"` | ✓ | ✓ frameless: drawn over the page's top-right corner ([details](./window#chrome)); with a title bar, close always shows with the others | best effort |
 | `transparent` | see-through window background | ✓ | main window, set here only | ✓ |
 | `vibrancy` | blurred background material, such as `"hud"` `"sidebar"` `"popover"`; `false` for none | ✓ | Windows 11: Acrylic for `hud`, `popover`, `menu`; Mica otherwise | — |
 | `squareCorners` | no rounded corners | ✓ | ✓ | ✓ |

@@ -55,6 +55,8 @@
 #include <gdiplus.h>
 #include <d2d1.h>         // colour emoji menu icons (loaded at runtime)
 #include <dwrite.h>
+#include <d3d11.h>        // frameless caption buttons (#116), loaded at runtime
+#include <dcomp.h>
 #include <mmdeviceapi.h>  // WASAPI loopback capture (tiny.audioTap)
 #include <audioclient.h>
 #include <mmreg.h>        // WAVEFORMATEXTENSIBLE
@@ -223,6 +225,7 @@ static void tiny_dispatch(tiny_fn fn, void *arg) {
 static void drag_dbg(const std::string &msg); // drag&drop diagnostics (below)
 static double window_scale(HWND hwnd);        // DPI: logical<->physical (below)
 static double monitor_scale(HMONITOR mon);    // (below)
+static void cap_sync(HWND top);               // frameless caption buttons (below)
 
 // multi-window plumbing (defined in the multi-window section below)
 struct TinyWin;
@@ -2377,6 +2380,7 @@ static void set_fullscreen(bool on) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
   }
   g_fullscreen = on;
+  cap_sync(g_hwnd);  // no caption buttons over a fullscreen page
   emit_winstate(g_hwnd);
 }
 
@@ -2954,6 +2958,541 @@ static void do_winop(webview_t, void *arg) {
   delete req;
 }
 
+// ---------------------------------------------------------------------------
+// caption buttons for frameless windows (#116)
+//
+// macOS hides the title bar of a frameless window but keeps the traffic
+// lights over the page. Win32 can't: the min/max/close boxes belong to the
+// caption, so dropping WS_CAPTION took them away too and windowControls had
+// nothing left to switch. A frameless window with controls on gets them back
+// as a child window in the top-right corner, drawn here.
+//
+// The child draws through DirectComposition (cap_present), the way WebView2
+// draws itself. Both cheaper routes were tried and fail (2026-11-30):
+// - GDI into a plain child: never seen. WebView2 renders through its own
+//   composited child (the "Intermediate D3D Window", no redirection bitmap),
+//   which DWM puts above the parent's GDI surface whatever the z-order says.
+// - A layered child with UpdateLayeredWindow: shows on main but not under a
+//   parent with WS_EX_NOREDIRECTIONBITMAP (every frameless secondary, and a
+//   transparent main), where UpdateLayeredWindow succeeds and DWM shows
+//   nothing. It also needs a Windows 8+ manifest the launcher doesn't have.
+// A child with no redirection bitmap and a DComp visual is composed in
+// z-order under either kind of parent, with per-pixel alpha, so the page
+// shows through around the glyphs, and needs no manifest.
+//
+// Input: the child answers WM_NCHITTEST with HTMINBUTTON / HTMAXBUTTON /
+// HTCLOSE and runs the press itself from the WM_NC* mouse messages, posting
+// WM_SYSCOMMAND to the window. HTMAXBUTTON is what Windows 11 keys the Snap
+// Layouts flyout on, and it works from a child (Windows Terminal does the
+// same).
+enum { CAP_MIN = 1, CAP_MAX = 2, CAP_CLOSE = 4, CAP_ALL = 7 };
+struct CapBar {
+  HWND ov = nullptr;    // the child window, made the first time it shows
+  // its DirectComposition content (see cap_present)
+  IDCompositionTarget *target = nullptr;
+  IDCompositionVisual *visual = nullptr;
+  IDCompositionSurface *surface = nullptr;
+  int sw = 0, sh = 0;   // surface size
+  int gen = 0;          // which device generation made them
+  ~CapBar() {
+    if (surface) surface->Release();
+    if (visual) visual->Release();
+    if (target) target->Release();
+  }
+  int want = CAP_ALL;   // chrome.windowControls as a mask
+  int kinds[3] = {0, 0, 0};
+  int n = 0;            // kinds[0..n) are the buttons shown, left to right
+  int hot = -1, down = -1;  // indexes into kinds
+  bool active = true;   // inactive windows get dimmed glyphs, as Windows does
+  bool failed = false;  // the child window couldn't be made; don't retry
+};
+static const double CAP_BW = 46, CAP_BH = 32;  // DIPs: the Windows 11 size
+static const double CAP_GRIP = 5;  // tiny.js's frameless grip thickness (T)
+
+static CapBar *cap_bar(HWND top, bool create) {
+  CapBar *b = (CapBar *)GetPropW(top, L"tinyCapBar");
+  if (!b && create) {
+    b = new CapBar();
+    b->active = GetForegroundWindow() == top;
+    SetPropW(top, L"tinyCapBar", b);
+  }
+  return b;
+}
+// From the top-level's WM_DESTROY. The child dies with its parent, after this,
+// so every path in cap_proc copes with a missing bar.
+static void cap_forget(HWND top) {
+  delete (CapBar *)RemovePropW(top, L"tinyCapBar");
+}
+// The CHROME wire's controls field: '' keep, 'all', 'none', or a comma list
+// of close/minimize/maximize. -1 means keep.
+static int cap_mask(const std::string &c) {
+  if (c.empty())
+    return -1;
+  if (c == "all")
+    return CAP_ALL;
+  if (c == "none")
+    return 0;
+  return (c.find("minimize") != std::string::npos ? CAP_MIN : 0) |
+         (c.find("maximize") != std::string::npos ? CAP_MAX : 0) |
+         (c.find("close") != std::string::npos ? CAP_CLOSE : 0);
+}
+static int cap_px(HWND top, double dip) {
+  return (int)lround(dip * window_scale(top));
+}
+static int cap_index(CapBar *b, WPARAM ht) {
+  int kind = ht == HTMINBUTTON ? CAP_MIN
+             : ht == HTMAXBUTTON ? CAP_MAX
+             : ht == HTCLOSE     ? CAP_CLOSE
+                                 : 0;
+  for (int i = 0; i < b->n; i++)
+    if (b->kinds[i] == kind)
+      return i;
+  return -1;
+}
+// Segoe Fluent Icons is Windows 11's; Windows 10 has the same caption glyphs
+// at the same code points in Segoe MDL2 Assets. CreateFont never fails, it
+// substitutes, so ask which one is installed.
+static const wchar_t *cap_font_face() {
+  static const wchar_t *face = nullptr;
+  if (!face) {
+    LOGFONTW lf{};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcscpy(lf.lfFaceName, L"Segoe Fluent Icons");
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(
+        dc, &lf,
+        [](const LOGFONTW *, const TEXTMETRICW *, DWORD, LPARAM p) -> int {
+          *(bool *)p = true;
+          return 0;
+        },
+        (LPARAM)&found, 0);
+    ReleaseDC(nullptr, dc);
+    face = found ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+  }
+  return face;
+}
+// One D3D11 device and DirectComposition device for every strip, loaded at
+// runtime like the d2d1 menu icons, so the link line doesn't change.
+static ID3D11Device *g_cap_d3d = nullptr;
+static ID3D11DeviceContext *g_cap_ctx = nullptr;
+static IDCompositionDevice *g_cap_dcomp = nullptr;
+static int g_cap_gen = 1;  // bumped when the devices are dropped
+static void cap_drop_devices() {
+  g_cap_gen++;
+  if (g_cap_dcomp) g_cap_dcomp->Release();
+  if (g_cap_ctx) g_cap_ctx->Release();
+  if (g_cap_d3d) g_cap_d3d->Release();
+  g_cap_dcomp = nullptr;
+  g_cap_ctx = nullptr;
+  g_cap_d3d = nullptr;
+}
+static bool cap_devices() {
+  if (g_cap_dcomp)
+    return true;
+  typedef HRESULT(WINAPI * D3DCreateT)(
+      IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
+      UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+  typedef HRESULT(WINAPI * DCompCreateT)(IDXGIDevice *, REFIID, void **);
+  static D3DCreateT d3d_create = (D3DCreateT)GetProcAddress(
+      LoadLibraryW(L"d3d11.dll"), "D3D11CreateDevice");
+  static DCompCreateT dcomp_create = (DCompCreateT)GetProcAddress(
+      LoadLibraryW(L"dcomp.dll"), "DCompositionCreateDevice");
+  if (!d3d_create || !dcomp_create)
+    return false;
+  // Hardware first; WARP where there is no GPU driver (VMs, CI runners).
+  for (D3D_DRIVER_TYPE dt : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+    if (SUCCEEDED(d3d_create(nullptr, dt, nullptr,
+                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                             D3D11_SDK_VERSION, &g_cap_d3d, nullptr,
+                             &g_cap_ctx)))
+      break;
+  }
+  if (!g_cap_d3d)
+    return false;
+  IDXGIDevice *dxgi = nullptr;
+  if (SUCCEEDED(g_cap_d3d->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi))) {
+    dcomp_create(dxgi, __uuidof(IDCompositionDevice), (void **)&g_cap_dcomp);
+    dxgi->Release();
+  }
+  if (!g_cap_dcomp) {
+    cap_drop_devices();
+    return false;
+  }
+  return true;
+}
+// After a device loss every strip's objects belong to the dead device.
+static void cap_reset_present(CapBar *b) {
+  if (b->surface) b->surface->Release();
+  if (b->visual) b->visual->Release();
+  if (b->target) b->target->Release();
+  b->surface = nullptr;
+  b->visual = nullptr;
+  b->target = nullptr;
+  b->sw = b->sh = 0;
+}
+// Hand a finished premultiplied BGRA frame to the strip's DirectComposition
+// surface. Returns false if the devices have gone (driver reset); the next
+// render builds them again.
+static bool cap_present(CapBar *b, const uint32_t *px, int w, int h) {
+  if (!cap_devices())
+    return false;
+  if (b->gen != g_cap_gen) {
+    cap_reset_present(b);
+    b->gen = g_cap_gen;
+  }
+  HRESULT hr = S_OK;
+  if (!b->target) {
+    hr = g_cap_dcomp->CreateTargetForHwnd(b->ov, TRUE, &b->target);
+    if (SUCCEEDED(hr))
+      hr = g_cap_dcomp->CreateVisual(&b->visual);
+    if (SUCCEEDED(hr))
+      hr = b->target->SetRoot(b->visual);
+    if (FAILED(hr))
+      return false;
+  }
+  if (!b->surface || b->sw != w || b->sh != h) {
+    if (b->surface)
+      b->surface->Release();
+    b->surface = nullptr;
+    hr = g_cap_dcomp->CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    DXGI_ALPHA_MODE_PREMULTIPLIED, &b->surface);
+    if (FAILED(hr))
+      return false;
+    b->visual->SetContent(b->surface);
+    b->sw = w;
+    b->sh = h;
+  }
+  ID3D11Texture2D *tex = nullptr;
+  POINT off{0, 0};
+  hr = b->surface->BeginDraw(nullptr, __uuidof(ID3D11Texture2D), (void **)&tex,
+                             &off);
+  if (FAILED(hr))
+    return false;
+  D3D11_BOX box{(UINT)off.x, (UINT)off.y, 0, (UINT)(off.x + w),
+                (UINT)(off.y + h), 1};
+  g_cap_ctx->UpdateSubresource(tex, 0, &box, px, w * 4, 0);
+  tex->Release();
+  b->surface->EndDraw();
+  return SUCCEEDED(g_cap_dcomp->Commit());
+}
+// Paint the strip into premultiplied 32bpp pixels and present them. The
+// glyphs are drawn white-on-black into a bitmap with greyscale antialiasing,
+// and that coverage becomes their alpha: GDI text leaves the alpha byte
+// alone, so it can't draw onto a transparent surface directly.
+static void cap_render(HWND top, CapBar *b) {
+  RECT r;
+  GetClientRect(b->ov, &r);
+  const int w = r.right, h = r.bottom;
+  if (w <= 0 || h <= 0 || b->n == 0)
+    return;
+  const int bw = w / b->n;
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;  // top-down
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  HDC screen = GetDC(nullptr);
+  void *mbits = nullptr;
+  HBITMAP mbmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mbits, nullptr, 0);
+  HDC mdc = CreateCompatibleDC(screen);
+  ReleaseDC(nullptr, screen);
+  if (!mbmp || !mdc) {
+    if (mbmp) DeleteObject(mbmp);
+    if (mdc) DeleteDC(mdc);
+    return;
+  }
+  HGDIOBJ om = SelectObject(mdc, mbmp);
+
+  HFONT font = CreateFontW(-cap_px(top, 10), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                           DEFAULT_PITCH, cap_font_face());
+  HGDIOBJ of = SelectObject(mdc, font);
+  SetBkMode(mdc, TRANSPARENT);
+  SetTextColor(mdc, RGB(255, 255, 255));
+  for (int i = 0; i < b->n; i++) {
+    const wchar_t *g = b->kinds[i] == CAP_MIN   ? L""
+                       : b->kinds[i] == CAP_MAX ? (IsZoomed(top) ? L""
+                                                                 : L"")
+                                                : L"";
+    RECT gr{i * bw, 0, i == b->n - 1 ? w : (i + 1) * bw, h};
+    DrawTextW(mdc, g, 1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+  }
+  GdiFlush();
+
+  // Windows 11's caption-button colours. Hover/press fills on min/max are
+  // a faint wash of the glyph colour, a little stronger than the system's
+  // because they sit on an arbitrary page rather than a plain caption.
+  const bool dark = g_theme_dark;
+  const int ink = dark ? 255 : 0;
+  std::vector<uint32_t> out((size_t)w * h);
+  uint32_t *px = out.data();
+  const uint32_t *mk = (const uint32_t *)mbits;
+  for (int i = 0; i < b->n; i++) {
+    const bool close = b->kinds[i] == CAP_CLOSE;
+    const bool pressed = i == b->down, hot = i == b->hot || pressed;
+    int fr = 0, fg = 0, fb = 0, fa = 0;  // fill, straight alpha
+    if (hot && close) {
+      fr = 196, fg = 43, fb = 28, fa = pressed ? 230 : 255;  // #C42B1C
+    } else if (hot) {
+      fr = fg = fb = ink;
+      fa = dark ? (pressed ? 13 : 20) : (pressed ? 10 : 15);
+    }
+    int gc = hot && close ? 255 : ink;  // glyph grey level
+    int ga = hot && close ? (pressed ? 178 : 255)
+             : b->active  ? (dark ? 255 : 228)
+                          : 92;
+    const int x0 = i * bw, x1 = i == b->n - 1 ? w : (i + 1) * bw;
+    for (int y = 0; y < h; y++) {
+      for (int x = x0; x < x1; x++) {
+        int cov = mk[y * w + x] & 0xFF;
+        int a = cov * ga / 255;  // glyph alpha here
+        // premultiplied: glyph over fill
+        int pr = (gc * a + fr * fa * (255 - a) / 255) / 255;
+        int pg = (gc * a + fg * fa * (255 - a) / 255) / 255;
+        int pb = (gc * a + fb * fa * (255 - a) / 255) / 255;
+        int pa = a + fa * (255 - a) / 255;
+        px[y * w + x] = (uint32_t)pa << 24 | (uint32_t)pr << 16 |
+                        (uint32_t)pg << 8 | (uint32_t)pb;
+      }
+    }
+  }
+
+  SelectObject(mdc, of);
+  DeleteObject(font);
+  SelectObject(mdc, om);
+  DeleteObject(mbmp);
+  DeleteDC(mdc);
+  if (!cap_present(b, px, w, h)) {
+    // Lost device (driver update, GPU reset) or none at all: drop it, so the
+    // next render starts over. Say so once, not per hover.
+    static bool said = false;
+    if (!said)
+      std::fprintf(stderr, "launcher: caption buttons: DirectComposition present failed\n");
+    said = true;
+    cap_drop_devices();
+  }
+}
+static void cap_set_hot(HWND top, CapBar *b, int hot, int down) {
+  if (hot == b->hot && down == b->down)
+    return;
+  b->hot = hot;
+  b->down = down;
+  cap_render(top, b);
+}
+// Resize from the strip's top and right edges where tiny.js's grips are
+// covered by it: frameless secondaries only, since main keeps a real
+// left/right/bottom border and has no top grip (see sec_shim_js).
+static LRESULT cap_edge(HWND top, HWND ov, POINT pt) {
+  if (top == g_hwnd || IsZoomed(top) ||
+      !(GetWindowLongW(top, GWL_STYLE) & WS_THICKFRAME))
+    return HTNOWHERE;
+  RECT r;
+  GetClientRect(ov, &r);
+  int g = cap_px(top, CAP_GRIP);
+  bool t = pt.y < g, rt = pt.x >= r.right - g;
+  return t && rt ? HTTOPRIGHT : t ? HTTOP : rt ? HTRIGHT : HTNOWHERE;
+}
+static void release_webview_capture();
+static LRESULT CALLBACK cap_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HWND top = GetAncestor(hwnd, GA_ROOT);
+  CapBar *b = top ? cap_bar(top, false) : nullptr;
+  switch (msg) {
+  case WM_NCHITTEST: {
+    if (!b || b->n == 0)
+      return HTTRANSPARENT;
+    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    ScreenToClient(hwnd, &pt);
+    LRESULT edge = cap_edge(top, hwnd, pt);
+    if (edge != HTNOWHERE)
+      return edge;
+    RECT r;
+    GetClientRect(hwnd, &r);
+    int i = r.right > 0 ? pt.x * b->n / r.right : 0;
+    i = i < 0 ? 0 : i >= b->n ? b->n - 1 : i;
+    return b->kinds[i] == CAP_MIN   ? HTMINBUTTON
+           : b->kinds[i] == CAP_MAX ? HTMAXBUTTON
+                                    : HTCLOSE;
+  }
+  case WM_SETCURSOR: {
+    LPCTSTR c = IDC_ARROW;
+    switch (LOWORD(lp)) {
+    case HTTOP: c = IDC_SIZENS; break;
+    case HTRIGHT: c = IDC_SIZEWE; break;
+    case HTTOPRIGHT: c = IDC_SIZENESW; break;
+    }
+    SetCursor(LoadCursor(nullptr, c));
+    return TRUE;
+  }
+  case WM_NCMOUSEMOVE: {
+    if (!b)
+      return 0;
+    int i = cap_index(b, wp);
+    cap_set_hot(top, b, i, i == b->down ? b->down : -1);
+    TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+    TrackMouseEvent(&t);
+    return 0;
+  }
+  case WM_NCMOUSELEAVE:
+    if (b)
+      cap_set_hot(top, b, -1, -1);
+    return 0;
+  case WM_NCLBUTTONDOWN:
+  case WM_NCLBUTTONDBLCLK:  // a quick second click is just another press
+    if (!b)
+      return 0;
+    if (wp == HTTOP || wp == HTRIGHT || wp == HTTOPRIGHT) {
+      // the same hand-off win.startResize makes (do_ncdrag)
+      release_webview_capture();
+      SendMessageW(top, WM_NCLBUTTONDOWN, wp, lp);
+      return 0;
+    }
+    cap_set_hot(top, b, cap_index(b, wp), cap_index(b, wp));
+    return 0;
+  case WM_NCLBUTTONUP: {
+    if (!b)
+      return 0;
+    int i = cap_index(b, wp);
+    if (i >= 0 && i == b->down) {
+      int k = b->kinds[i];
+      WPARAM sc = k == CAP_MIN   ? SC_MINIMIZE
+                  : k == CAP_MAX ? (IsZoomed(top) ? SC_RESTORE : SC_MAXIMIZE)
+                                 : SC_CLOSE;
+      // Posted: SC_CLOSE can destroy the window (and this child) inside a send.
+      PostMessageW(top, WM_SYSCOMMAND, sc, 0);
+    }
+    cap_set_hot(top, b, i, -1);
+    return 0;
+  }
+  case WM_NCRBUTTONUP:
+    // The window menu, as a right click on a real caption gives.
+    // WM_POPUPSYSTEMMENU (undocumented, long stable) rather than our own
+    // TrackPopupMenu: it sets the items' enabled state for the window's
+    // current size first.
+    PostMessageW(top, 0x0313, 0, lp);
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+// Bring the strip in line with the window: shown while it's frameless with
+// any control on (and main isn't fullscreen), sized for its DPI, at the
+// top-right, above the WebView2 child. Called on every resize, chrome change,
+// activation and theme change, and once a secondary's controller exists (its
+// WebView2 HWND arrives after ours and would otherwise sit on top).
+static void cap_sync(HWND top) {
+  CapBar *b = cap_bar(top, false);
+  int want = b ? b->want : CAP_ALL;
+  bool frameless = !(GetWindowLongW(top, GWL_STYLE) & WS_CAPTION);
+  // g_host is main itself in a windowed app; only a windowless app's host is
+  // plumbing that never shows.
+  bool show = frameless && want && !(top == g_hwnd && g_fullscreen) &&
+              !(g_windowless && top == g_host);
+  if (!show) {
+    if (b && b->ov)
+      ShowWindow(b->ov, SW_HIDE);
+    return;
+  }
+  if (!b)
+    b = cap_bar(top, true);
+  if (!b->ov && !b->failed) {
+    static bool registered = false;
+    if (!registered) {
+      WNDCLASSW wc{};
+      wc.lpfnWndProc = cap_proc;
+      wc.hInstance = GetModuleHandleW(nullptr);
+      wc.lpszClassName = L"TinyjsCaptionButtons";
+      registered = RegisterClassW(&wc) != 0;
+    }
+    b->ov = CreateWindowExW(0x00200000L /* WS_EX_NOREDIRECTIONBITMAP */ |
+                                WS_EX_NOPARENTNOTIFY,
+                            L"TinyjsCaptionButtons", L"",
+                            WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, top,
+                            nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!b->ov) {
+      b->failed = true;
+      std::fprintf(stderr,
+                   "launcher: caption buttons unavailable (child window: %lu)\n",
+                   GetLastError());
+      return;
+    }
+  }
+  if (!b->ov)
+    return;
+  b->n = 0;
+  for (int k : {CAP_MIN, CAP_MAX, CAP_CLOSE})
+    if (want & k)
+      b->kinds[b->n++] = k;
+  // A press or hover left over from before a minimize/maximize: the button
+  // may no longer be under the pointer, and no leave message is coming.
+  POINT cur;
+  RECT wr;
+  GetCursorPos(&cur);
+  GetWindowRect(b->ov, &wr);
+  if (!PtInRect(&wr, cur))
+    b->hot = b->down = -1;
+  // A secondary hosts WebView2 directly, so its Chrome_WidgetWin_0 is our
+  // sibling, and it's created with WS_CLIPSIBLINGS: DWM then cuts the strip's
+  // rectangle out of the page, and through a window with no redirection
+  // bitmap (every frameless secondary) whatever is BEHIND the window showed
+  // in the hole. Main is unaffected: its WebView2 sits inside the webview
+  // library's widget, which doesn't clip siblings.
+  for (HWND sib = GetWindow(top, GW_CHILD); sib; sib = GetWindow(sib, GW_HWNDNEXT)) {
+    wchar_t cls[32];
+    LONG st = GetWindowLongW(sib, GWL_STYLE);
+    if (sib != b->ov && (st & WS_CLIPSIBLINGS) &&
+        GetClassNameW(sib, cls, 32) && wcscmp(cls, L"Chrome_WidgetWin_0") == 0)
+      SetWindowLongW(sib, GWL_STYLE, st & ~WS_CLIPSIBLINGS);
+  }
+  RECT rc;
+  GetClientRect(top, &rc);
+  int w = b->n * cap_px(top, CAP_BW), h = cap_px(top, CAP_BH);
+  SetWindowPos(b->ov, HWND_TOP, rc.right - w, 0, w, h,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  cap_render(top, b);
+}
+static void cap_activate(HWND top, bool active) {
+  CapBar *b = cap_bar(top, false);
+  if (!b || b->active == active)
+    return;
+  b->active = active;
+  if (b->ov && IsWindowVisible(b->ov))
+    cap_render(top, b);
+}
+static void cap_set_want(HWND top, int mask) {
+  if (mask < 0)
+    return;
+  cap_bar(top, true)->want = mask;
+}
+// Theme change: every window of ours with a strip repaints in the new ink.
+static void cap_sync_all() {
+  EnumThreadWindows(
+      GetCurrentThreadId(),
+      [](HWND h, LPARAM) -> BOOL {
+        if (GetPropW(h, L"tinyCapBar"))
+          cap_sync(h);
+        return TRUE;
+      },
+      0);
+}
+// chrome.windowControls, from setChrome or win.open: '' keep · 'all' ·
+// 'none' · a comma list of close/minimize/maximize.
+// A frameless window draws exactly the list (cap_sync above). A titled one
+// keeps Windows' own caption, which is coarser: the min/max boxes REQUIRE
+// WS_SYSMENU, and dropping WS_SYSMENU removes the close button with them, so
+// "minimize without close" isn't expressible there and gets close too.
+static void apply_window_controls(HWND hwnd, const std::string &c) {
+  int mask = cap_mask(c);
+  if (mask < 0)
+    return;
+  cap_set_want(hwnd, mask);
+  set_style_bits_keep_client(hwnd, WS_SYSMENU, mask != 0);
+  set_style_bits_keep_client(hwnd, WS_MINIMIZEBOX, (mask & CAP_MIN) != 0);
+  set_style_bits_keep_client(hwnd, WS_MAXIMIZEBOX, (mask & CAP_MAX) != 0);
+}
+
 struct ChromeReq {
   std::string win, frame, traffic, transparent, vibrancy, square, first_mouse,
       menu;
@@ -2983,25 +3522,7 @@ static void do_chrome(webview_t, void *arg) {
     if (WinMenu *wm = menu_for(hwnd))
       wm->visible = req->menu == "1";
   }
-  if (!req->traffic.empty()) {
-    // windowControls: '' keep · 'all' · 'none' · comma list of
-    // close/minimize/maximize. UNTESTED — written on macOS.
-    // Win32 is coarser than macOS here: the min/max boxes REQUIRE WS_SYSMENU,
-    // and dropping WS_SYSMENU removes the close button with them. So
-    // "minimize without close" isn't expressible; asking for it gets close
-    // too, which is why capabilities() flags this as approximate.
-    const std::string &c = req->traffic;
-    const bool all = c == "all", none = c == "none";
-    auto want = [&](const char *nm) {
-      return all ? true : none ? false : c.find(nm) != std::string::npos;
-    };
-    const bool close_on = want("close"), min_on = want("minimize"),
-               max_on = want("maximize");
-    const bool any = close_on || min_on || max_on;
-    set_style_bits_keep_client(hwnd, WS_SYSMENU, any);
-    set_style_bits_keep_client(hwnd, WS_MINIMIZEBOX, any && min_on);
-    set_style_bits_keep_client(hwnd, WS_MAXIMIZEBOX, any && max_on);
-  }
+  apply_window_controls(hwnd, req->traffic);
   if (!req->square.empty()) {
     remenu = true;  // borderless: same story as frame
     bool square = req->square == "1";
@@ -3063,6 +3584,9 @@ static void do_chrome(webview_t, void *arg) {
   }
   if (remenu)
     render_menu(hwnd);
+  // Once, after every field: frame:false then windowControls:false in one
+  // call must not flash the buttons up in between.
+  cap_sync(hwnd);
   delete req;
 }
 
@@ -5006,8 +5530,20 @@ static std::string win_state_json(HWND hwnd) {
   char buf[1280]; // truncation here would emit half a JSON object
   // Read the styles back so set -> get round-trips. WS_MINIMIZEBOX and
   // WS_MAXIMIZEBOX only mean anything while WS_SYSMENU is present.
+  // A frameless window draws exactly the list it was given (cap_sync), so
+  // report that; a titled one shows what its styles allow.
   std::string controls = "[";
-  if (style & WS_SYSMENU) {
+  CapBar *cb = cap_bar(hwnd, false);
+  if (!(style & WS_CAPTION) && cb) {
+    const char *sep = "";
+    for (auto kv : {std::make_pair((int)CAP_CLOSE, "close"),
+                    std::make_pair((int)CAP_MIN, "minimize"),
+                    std::make_pair((int)CAP_MAX, "maximize")})
+      if (cb->want & kv.first) {
+        controls += sep + std::string("\"") + kv.second + "\"";
+        sep = ",";
+      }
+  } else if (style & WS_SYSMENU) {
     controls += "\"close\"";
     if (style & WS_MINIMIZEBOX) controls += ",\"minimize\"";
     if (style & WS_MAXIMIZEBOX) controls += ",\"maximize\"";
@@ -5843,6 +6379,9 @@ struct SecCtrlHandler
     // WM_WINDOWPOSCHANGED catch-up in secwin_proc had no controller to wake.
     if (IsWindowVisible(tw->hwnd))
       ctrl->put_IsVisible(TRUE);
+    // The WebView2 child was just created on top of the caption buttons;
+    // put them back above it.
+    cap_sync(tw->hwnd);
     {
       // The chrome 'transparent' flag: without this only the MAIN window
       // honored it and secondary pet/overlay windows painted white.
@@ -5991,6 +6530,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
       GetClientRect(hwnd, &rc);
       tw->ctrl->put_Bounds(rc);
     }
+    cap_sync(hwnd);      // caption buttons follow the corner (and the glyph)
     emit_winstate(hwnd); // maximize/minimize/restore land here
     geom_msg(hwnd, msg);
     break;
@@ -6037,6 +6577,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
   }
   case WM_ACTIVATE:
     emit_winstate(hwnd, LOWORD(wp) != WA_INACTIVE);
+    cap_activate(hwnd, LOWORD(wp) != WA_INACTIVE);
     break;
   case WM_SETFOCUS: {
     // Activation lands on the host window; pass it down to the page, or the
@@ -6067,6 +6608,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     DestroyWindow(hwnd);
     return 0;
   case WM_DESTROY: {
+    cap_forget(hwnd);
     std::string id = id_for_hwnd(hwnd);
     if (!id.empty()) {
       TinyWin *tw = g_windows[id];
@@ -6370,6 +6912,9 @@ static void do_winopen(webview_t, void *arg) {
   if (frameless)
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  // chrome.windowControls was parsed but never applied here: a win.open
+  // window always had all three.
+  apply_window_controls(hwnd, wr->traffic);
   // The app menu (or nothing, if the app never set one) goes on BEFORE the
   // first paint, so a new window neither flashes a bar into place nor opens
   // a menu-bar's-worth short: attach_menu hands the row back to the frame.
@@ -8030,6 +8575,7 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     emit_winstate(hwnd);
     if (hwnd == g_hwnd)
       geom_msg(hwnd, msg);
+    cap_sync(hwnd);  // caption buttons follow the corner (and the glyph)
     break;
   case WM_MOVE:
   case WM_ENTERSIZEMOVE:
@@ -8039,6 +8585,7 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     break;
   case WM_ACTIVATE:
     emit_winstate(hwnd, LOWORD(wp) != WA_INACTIVE);
+    cap_activate(hwnd, LOWORD(wp) != WA_INACTIVE);
     break;
   case WM_DISPLAYCHANGE:
     // screens() changed: tell the bridge once things settle (a replug sends
@@ -8115,6 +8662,7 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     if (dark != g_theme_dark) {
       g_theme_dark = dark;
       pipe_write_line(std::string("SYS theme ") + (dark ? "dark" : "light"));
+      cap_sync_all();  // caption-button glyphs follow the theme
     }
     break;
   }

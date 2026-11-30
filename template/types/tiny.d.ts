@@ -85,7 +85,9 @@ declare interface TinyChromeOptions {
   /** false: hide the titlebar; the page extends to the top edge */
   frame?: boolean;
   /** the close/minimize/maximize group (macOS's "traffic lights"):
-   *  true | false | a subset such as ['close'] | [] for none */
+   *  true | false | a subset such as ['close'] | [] for none. A frameless
+   *  window keeps them: Windows draws them over the page's top-right corner
+   *  (46x32 px each), so leave that space in a custom header. */
   windowControls?: boolean | Array<'close' | 'minimize' | 'maximize'>;
   transparent?: boolean;
   /** material name ('sidebar' | 'hud' | 'menu' | 'popover' | 'window' |

@@ -76,8 +76,12 @@ tiny.win.setChrome({ frame: false, windowControls: false, transparent: false,
                      acceptsFirstMouse: true, menu: true,
                      windowControlsPos: { x: 12, y: 24 } });
 // windowControls: true | false | ['close','minimize'] | [] — mac hides each
-//   button, win maps onto WS_SYSMENU/MINBOX/MAXBOX, Linux asks the WM (may
-//   ignore). windowControlsPos recenters the mac traffic lights in a taller
+//   button; win: a frameless window gets exactly the list, drawn over the
+//   page's top-right corner (46x32 px each — keep a custom header's right
+//   side clear, or pass false and draw your own), a titled one maps onto
+//   WS_SYSMENU/MINBOX/MAXBOX (close always comes with the others); Linux
+//   asks the WM (may ignore). Frameless keeps the buttons unless you say
+//   false. windowControlsPos recenters the mac traffic lights in a taller
 //   custom titlebar (offset from top-left; null restores; launcher re-applies
 //   across resizes/fullscreen — set once; ignored on win/linux).
 // squareCorners: macOS borderless (square, no titlebar; keep data-tiny-drag).
