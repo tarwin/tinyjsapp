@@ -19,7 +19,7 @@ Tiny desktop apps for macOS, Windows and Linux: a
   out of `publish`
 
 Questions, help, or something you built: come say hi on
-[Discord](https://discord.com/invite/NGsFQhEUD).
+[Discord](https://discord.com/invite/xwaEfSJGm4).
 
 ## Install
 
