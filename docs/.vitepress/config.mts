@@ -115,7 +115,7 @@ export default defineConfig({
     ],
     socialLinks: [
       { icon: 'github', link: 'https://github.com/tarwin/tinyjsapp' },
-      { icon: 'discord', link: 'https://discord.com/invite/NGsFQhEUD' },
+      { icon: 'discord', link: 'https://discord.com/invite/xwaEfSJGm4' },
     ],
     search: { provider: 'local' },
     outline: [2, 3],
