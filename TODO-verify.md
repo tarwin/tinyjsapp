@@ -17,7 +17,9 @@ app: frameless main (default controls) plus a frameless secondary opened
 with `windowControls: ['close']`; checks driven over CDP, screen captures
 and WM_NCHITTEST sent to the child.
 
-Windows 11 arm64, 200%, light mode, 2026-11-30 (seen):
+Windows 11 on an arm64 laptop, one 200% screen, light mode, 2026-11-30
+(seen). The launcher was the local MinGW build, i.e. x64 running emulated;
+the native arm64 launcher (llvm-mingw, built in CI) has not been watched:
 - [x] main: three buttons over a live page, page visible around the glyphs
 - [x] frameless secondary (no redirection bitmap): only `close`; the page
       shows around it (before clearing Chrome_WidgetWin_0's
@@ -31,15 +33,24 @@ Windows 11 arm64, 200%, light mode, 2026-11-30 (seen):
       TOP / RIGHT / TOPRIGHT in a 5px strip, buttons inside it
 - [x] hover, clicks and Snap Layouts flyout by hand on the spike build
       (layered-window drawing; input code identical to the final build)
-- [ ] by hand on the final DirectComposition build: hover/press colours,
-      min/max/restore/close, Snap Layouts, right-click window menu,
-      dimmed glyphs on an inactive window, resizing from the secondary's
+- [x] final build, scripted (WM_NCLBUTTONDOWN/UP posted to the child):
+      maximize → zoomed, again → restored, minimize → iconic, buttons back
+      after restore; the secondary's close closes it and leaves main
+- [x] final build, scripted: inactive window dims the glyphs (darkest
+      close-glyph luminance 18 active → 49 inactive → 18 again)
+- [x] final build, by hand (user): hover/press colours, Snap Layouts on
+      maximize, right-click window menu, resizing from the secondary's
       top/right strip
-- [ ] dark mode (glyphs white; switch the theme while it runs)
-- [ ] a transparent main window (`chrome.transparent` in tinyjs.json: no
-      redirection bitmap, like the secondary)
-- [ ] 100% and a mixed-DPI drag between screens (buttons re-size)
-- [ ] Windows 10 (Segoe MDL2 Assets glyphs), x64
+- [x] dark mode, by hand (user): glyphs turn white on a live theme switch
+- [x] a transparent main window (`chrome.transparent` in tinyjs.json, no
+      redirection bitmap): buttons drawn over whatever is behind the
+      window. Known limit, not a bug: the glyphs follow the system theme,
+      so in light mode they're black and low-contrast over a dark window
+      behind a see-through header.
+- [ ] 100% and a mixed-DPI drag between screens (buttons re-size); this
+      machine has one 200% screen
+- [ ] native arm64 launcher (the CI build)
+- [ ] Windows 10 (Segoe MDL2 Assets glyphs)
 
 ## #122 — Windows sleep/wake on Modern Standby; `tinyjs update` from pwsh 7 (`fix/122-standby-update`, 2026-11-24)
 
