@@ -8,6 +8,39 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #116 — Windows caption buttons on frameless windows (`feat/116-win-caption-buttons`, 2026-11-30)
+
+Windows-only launcher change (cap_* in launcher-win.cc): a frameless window
+with controls on gets a child window in its top-right corner that draws the
+buttons through DirectComposition. macOS and Linux are untouched. Scratch
+app: frameless main (default controls) plus a frameless secondary opened
+with `windowControls: ['close']`; checks driven over CDP, screen captures
+and WM_NCHITTEST sent to the child.
+
+Windows 11 arm64, 200%, light mode, 2026-11-30 (seen):
+- [x] main: three buttons over a live page, page visible around the glyphs
+- [x] frameless secondary (no redirection bitmap): only `close`; the page
+      shows around it (before clearing Chrome_WidgetWin_0's
+      WS_CLIPSIBLINGS the desktop behind the window showed there instead)
+- [x] `getState().chrome.windowControls` reads back the exact list
+- [x] setChrome `windowControls: false` hides, `['minimize','close']` shows
+      two, `true` shows three
+- [x] fullscreen hides them, leaving it brings them back
+- [x] maximize: restore glyph, flush with the screen top
+- [x] hit test: main → MIN/MAX/CLOSE to the edge; secondary → resize
+      TOP / RIGHT / TOPRIGHT in a 5px strip, buttons inside it
+- [x] hover, clicks and Snap Layouts flyout by hand on the spike build
+      (layered-window drawing; input code identical to the final build)
+- [ ] by hand on the final DirectComposition build: hover/press colours,
+      min/max/restore/close, Snap Layouts, right-click window menu,
+      dimmed glyphs on an inactive window, resizing from the secondary's
+      top/right strip
+- [ ] dark mode (glyphs white; switch the theme while it runs)
+- [ ] a transparent main window (`chrome.transparent` in tinyjs.json: no
+      redirection bitmap, like the secondary)
+- [ ] 100% and a mixed-DPI drag between screens (buttons re-size)
+- [ ] Windows 10 (Segoe MDL2 Assets glyphs), x64
+
 ## #121 — quit hooks: `onBeforeQuit` / `onQuit` (`feat/121-quit-hooks`, 2026-11-24)
 
 Wire: backend sends `QUITHOOK 1|0`; while on, the launcher turns a user

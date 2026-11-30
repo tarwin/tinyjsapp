@@ -201,7 +201,7 @@ tiny.win.setChrome({ frame: false, windowControls: false, vibrancy: 'hud' });
 | field | | macOS | Windows | Linux |
 |---|---|:-:|:-:|:-:|
 | `frame` | `false`: no title bar; the page reaches the top edge. Resizing and focus keep working. Add a [drag region](#drag). | ✓ | ✓ | ✓ |
-| `windowControls` | the close, minimize and maximize buttons: `true`, `false`, or a list such as `['close']` | ✓ | close always shows with the others | X11, best effort |
+| `windowControls` | the close, minimize and maximize buttons: `true`, `false`, or a list such as `['close']` | ✓ | ✓ frameless: drawn over the page (below); with a title bar, close always shows with the others | X11, best effort |
 | `transparent` | see-through where the page's own background is transparent | ✓ | at open only | ✓ |
 | `vibrancy` | a blurred material behind the page: `'sidebar'`, `'hud'`, `'menu'`, `'popover'`, `'window'`, `'content'`, `'header'`, `'sheet'`, `'tooltip'`, `'fullscreen'`, `'underwindow'`, `'underpage'`, `'titlebar'`, `'selection'`; `null` or `false` for none | ✓ | Windows 11: Acrylic for `hud`, `popover`, `menu`; Mica otherwise | — |
 | `squareCorners` | `true`: a borderless window with square corners — no title bar or buttons, so add a [drag region](#drag). Resize edges and shadow stay. | ✓ | ✓ | ✓ |
@@ -209,6 +209,18 @@ tiny.win.setChrome({ frame: false, windowControls: false, vibrancy: 'hud' });
 | `windowControlsPos` | `{ x, y }`: move the traffic lights, in points from the window's top-left — for a frameless window with a taller custom title bar. `null` puts them back. Set it once; it survives resizes and full screen. | ✓ | — | — |
 | `menu` | `false`: this window shows no menu bar. Its shortcuts keep working and other windows keep theirs. | — (one bar per app) | ✓ | ✓ |
 | `panel` | open-time only (tinyjs.json or `win.open`, not `setChrome`): a non-activating panel that takes the keyboard without activating the app, for palettes over full-screen apps — see [window fx](./window-fx#panel) | ✓ | — | — |
+
+A frameless window keeps its buttons unless you turn them off, on Windows as on macOS. On Windows they're drawn over the page in the top-right corner, the way Windows 11 draws them in a title bar: 46×32 px each, so 138 px for all three. Hovering maximize opens Snap Layouts, right-click opens the window menu, and the glyphs follow the system's light or dark mode. They stay at the top and the size of a standard title bar, so leave that space clear on the right of your header, and use `windowControls: false` if you draw your own:
+
+```js
+// tiny.system.os() is synchronous, so this can run before the first paint
+document.documentElement.dataset.os = tiny.system.os();
+```
+
+```css
+header[data-tiny-drag] { padding-left: 80px; }   /* macOS: traffic lights on the left */
+[data-os="windows"] header[data-tiny-drag] { padding-left: 12px; padding-right: 150px; }
+```
 
 Fields a platform doesn't support are ignored. `tiny.system.capabilities()` reports `vibrancy`, `transparency` and `windowControls` per platform, and `getState().chrome` reads back what's set. Windows never draws a menu bar on a frameless or transparent window.
 

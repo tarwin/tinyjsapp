@@ -4,6 +4,21 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Windows: frameless windows keep their close, minimize and maximize
+  buttons** (#116). `chrome: { frame: false }` used to take the buttons away
+  with the title bar on Windows, while macOS kept its traffic lights. Now the
+  buttons are drawn over the page in the top-right corner, the way Windows 11
+  draws them in a title bar: Snap Layouts when you hover maximize, the window
+  menu on right-click, glyphs that follow light or dark mode, hidden in full
+  screen. They take 46×32 px each, so leave that space clear in a custom
+  header, or pass `windowControls: false` to draw your own. On a frameless
+  window `windowControls` now shows exactly the list you give (`['close']`
+  is close alone), and `win.open`'s `windowControls` is applied; it used to
+  be ignored on Windows. Apps that already pass `windowControls: false` look
+  the same as before.
+
 ## 0.76.0 — 2026-11-24
 
 - **Quit hooks** (#121). Export `onQuit(app)` from the backend and it runs
