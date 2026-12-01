@@ -96,7 +96,10 @@ stream; now an OffsetStream over [start, size)).
       206 with the right length and bytes (scratch CDP probe vs the file)
 - [x] an existing `file://` app (test/win-open-hidden) unchanged
 - [ ] arm64 build (llvm-mingw, CI)
-- [ ] a real `<video>` seek by eye (bytes verified, playback not watched)
+- [x] a real `<video>` seek, watched: an 11.8 MB 60s H.264 clip (burned-in
+      timestamp) from app://, seeks 40 → 12.5 → 55 → 3 → 40 all `seeked`,
+      then played on to the last frame (59.967, frame 1799, CDP screenshot).
+      Plays well by eye (user)
 
 ## #116 — Windows caption buttons on frameless windows (`feat/116-win-caption-buttons`, 2026-11-30)
 
