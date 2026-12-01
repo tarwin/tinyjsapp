@@ -1,8 +1,8 @@
 # pageOrigin — serve the app's pages from app://localhost/ (#123)
 
 Planned 2026-11-30. Status: implemented on `feat/123-page-origin`; macOS
-verified (dev + packaged), Linux written but not compiled, Windows
-cross-compiled only. Per-OS ticks in TODO-verify.md.
+verified (dev + packaged), Windows verified (dev + packaged, x64 launcher;
+two launcher fixes, see TODO-verify.md), Linux written but not compiled. Per-OS ticks in TODO-verify.md.
 
 ## Why
 

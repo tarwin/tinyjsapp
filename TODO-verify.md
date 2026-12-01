@@ -39,15 +39,29 @@ Linux (written, never compiled — no Docker/VM on the day):
 - [ ] hostile window + iframe: refused as on macOS
 - [ ] `<video>` from app:// seeks (bounded and open-ended ranges)
 
-Windows (cross-compiled with MinGW x64 on macOS, never run):
-- [ ] the environment accepts the Options4 custom scheme registration
-      (if WebView2 ignores it, app:// navigations fail outright)
-- [ ] test/page-origin dev: all PASS; `location.origin` is
-      `app://localhost`, `isSecureContext` true
-- [ ] built app: same
-- [ ] hostile window + iframe: refused (AllowedOrigins + serve_app's check)
-- [ ] Range: open-ended range streams from the seeked file stream
+Windows 11 arm64 (launcher x64 via WinLibs g++, emulated), 2026-11-30 (seen).
+Two launcher bugs found and fixed on the way, both in launcher-win.cc:
+the app's OWN first load was refused (`app://localhost/ for null`: the
+document request has no Origin and get_Source is still about:blank, so
+NavStartHandler now records the main-frame url and serve_app accepts that
+exact DOCUMENT request, like macOS's mainDocumentURL); and open-ended ranges
+sent the file from byte 0 under a correct 206 header (WebView2 rewinds the
+stream; now an OffsetStream over [start, size)).
+- [x] the environment accepts the Options4 custom scheme registration
+- [x] test/page-origin dev: 25 PASS, no FAIL; `location.origin` is
+      `app://localhost`, `isSecureContext` true, navigator.gpu present.
+      escape.json is INFO, not a symlink test: git here has
+      core.symlinks=false (a text file), and creating one needs admin. A
+      directory JUNCTION out of the root was probed instead over CDP:
+      `/jout/tinyjs.json` 404; also `..%5C` 404, `::$DATA` and `%00` 400
+- [x] built app: same
+- [x] hostile window + iframe: refused (stderr names each). Stricter than
+      macOS: the iframe's no-cors `<script>`/`<img>` are refused too
+- [x] Range over a 5.9 MB file: `bytes=N-`, `bytes=-1000`, `bytes=0-` all
+      206 with the right length and bytes (scratch CDP probe vs the file)
+- [x] an existing `file://` app (test/win-open-hidden) unchanged
 - [ ] arm64 build (llvm-mingw, CI)
+- [ ] a real `<video>` seek by eye (bytes verified, playback not watched)
 
 ## #116 — Windows caption buttons on frameless windows (`feat/116-win-caption-buttons`, 2026-11-30)
 

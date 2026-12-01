@@ -5063,6 +5063,79 @@ struct DropMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
 
 static std::string origin_from_uri(const std::string &uri); // origin stamping, below
 
+// pageOrigin "app" (#123): each webview's latest MAIN-FRAME navigation url,
+// recorded by NavStartHandler. A document request for it has no Origin header
+// and arrives while get_Source still names the previous page (about:blank on
+// the first load), so serve_app judges it by its own url, the way macOS's
+// mainDocumentURL does. Iframe navigations never land here (they fire
+// FrameNavigationStarting), so a remote page's frames stay judged by Source.
+static std::map<ICoreWebView2 *, std::string> g_main_nav_url;
+
+// The bytes [base, base+len) of a file stream, as a stream of its own. An
+// open-ended range ("bytes=N-", "bytes=-N": every <video> seek) is answered
+// with one of these: WebView2 rewinds the stream it is handed, so a plain
+// file stream seeked to N sent the file from byte 0 under a 206 that said N.
+// Seeks are relative to base and every Read re-seeks the inner stream, so
+// whatever WebView2 does to the position, it reads only the asked range.
+struct OffsetStream : public IStream {
+  ULONG refs = 1;
+  IStream *inner;
+  ULONGLONG base, len, pos = 0;
+  OffsetStream(IStream *s, ULONGLONG b, ULONGLONG l) : inner(s), base(b), len(l) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ISequentialStream || riid == IID_IStream) {
+      *ppv = static_cast<IStream *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = InterlockedDecrement(&refs);
+    if (!r) { inner->Release(); delete this; }
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE Read(void *pv, ULONG cb, ULONG *pcbRead) override {
+    ULONG n = pos >= len ? 0 : (ULONG)std::min<ULONGLONG>(cb, len - pos), got = 0;
+    HRESULT hr = S_OK;
+    if (n) {
+      LARGE_INTEGER li;
+      li.QuadPart = (LONGLONG)(base + pos);
+      hr = inner->Seek(li, STREAM_SEEK_SET, nullptr);
+      if (SUCCEEDED(hr)) hr = inner->Read(pv, n, &got);
+      pos += got;
+    }
+    if (pcbRead) *pcbRead = got;
+    return FAILED(hr) ? hr : (got < cb ? S_FALSE : S_OK);
+  }
+  HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *) override { return STG_E_ACCESSDENIED; }
+  HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *np) override {
+    LONGLONG from = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? (LONGLONG)pos
+                  : origin == STREAM_SEEK_END ? (LONGLONG)len : -1;
+    if (from < 0) return STG_E_INVALIDFUNCTION;
+    LONGLONG p = from + move.QuadPart;
+    if (p < 0) return STG_E_INVALIDFUNCTION;
+    pos = (ULONGLONG)p;
+    if (np) np->QuadPart = pos;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+  HRESULT STDMETHODCALLTYPE CopyTo(IStream *, ULARGE_INTEGER, ULARGE_INTEGER *, ULARGE_INTEGER *) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Revert() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+  HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+  HRESULT STDMETHODCALLTYPE Stat(STATSTG *st, DWORD flag) override {
+    HRESULT hr = inner->Stat(st, flag);
+    if (SUCCEEDED(hr)) st->cbSize.QuadPart = len;
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE Clone(IStream **) override { return E_NOTIMPL; }
+};
+
 // UNC media un-tainting: file://server/share/… has a HOST, so it's a
 // different origin from the page's plain file:// and WebAudio taints it
 // (network shares / Parallels mounts played silently through media-element
@@ -5206,6 +5279,9 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
           stream->Release();
           body = slice;
         }
+      } else if (start > 0) {
+        // open-ended: stream the tail, not a copy (see OffsetStream)
+        body = new OffsetStream(stream, (ULONGLONG)start, (ULONGLONG)(size - start));
       }
       headers += L"\nContent-Range: bytes " + std::to_wstring(start) + L"-" +
                  std::to_wstring(end) + L"/" + std::to_wstring(size);
@@ -5263,6 +5339,14 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
       if (SUCCEEDED(hdrs->GetHeader(L"Accept", &v)) && v) { accept = narrow(v); CoTaskMemFree(v); v = nullptr; }
       if (SUCCEEDED(hdrs->GetHeader(L"Range", &v)) && v) { range = narrow(v); CoTaskMemFree(v); v = nullptr; }
       hdrs->Release();
+    }
+    if (who.empty() && sender) {
+      COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+      args->get_ResourceContext(&ctx);
+      auto mn = g_main_nav_url.find(sender);
+      if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT &&
+          mn != g_main_nav_url.end() && mn->second == u)
+        who = origin_from_uri(u); // this request IS the new top document
     }
     if (who.empty() && sender) {
       LPWSTR src = nullptr;
@@ -7768,13 +7852,15 @@ struct NavStartHandler : public ICoreWebView2NavigationStartingEventHandler {
   TINY_COM_BOILERPLATE(ICoreWebView2NavigationStartingEventHandler)
   std::string winid;
   HRESULT STDMETHODCALLTYPE
-  Invoke(ICoreWebView2 *,
+  Invoke(ICoreWebView2 *sender,
          ICoreWebView2NavigationStartingEventArgs *args) override {
     LPWSTR u = nullptr;
     if (FAILED(args->get_Uri(&u)) || !u)
       return S_OK;
     std::string url = narrow(u);
     CoTaskMemFree(u);
+    if (sender)
+      g_main_nav_url[sender] = url; // serve_app's top-document check (#123)
     ++g_nav_starts[winid]; // a re-issue's verify: something started (#32)
     // Consume the allow-once marker — and drop it on ANY other navigation in
     // this window, or on age. A redirect or a failure means the url we marked
