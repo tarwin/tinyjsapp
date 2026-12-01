@@ -410,6 +410,13 @@ static bool *transparent_slot_for(const std::string &id) {
 // widens WebKit's default (the page's own folder) so <audio>/<img>/fetch can
 // reach files elsewhere. Empty = default (page dir only).
 static std::string g_read_access;
+// pageOrigin "app" (#123): the app's own pages load from app://localhost/
+// instead of file:// — the TinyMediaScheme handler serves g_app_root there
+// (realpath of the main page's folder). Dev via TINYJS_PAGE_ORIGIN, packaged
+// via the TinyjsPageOrigin plist key. Off: the scheme isn't even registered.
+static bool g_app_origin = false;
+static std::string g_app_root;
+#define TINY_APP_ORIGIN "app://localhost"
 static std::string g_user_agent; // custom UA (devUrl-wrapping sniffer-sensitive sites)
 // Wrapped-site affordances (dev via env, packaged via Tinyjs* plist keys):
 // document-start user JS, download policy, popup (window.open) policy.
@@ -648,6 +655,32 @@ static NSURL *tiny_read_access_url(NSURL *pageURL) {
   return [NSURL fileURLWithPath:anc isDirectory:YES];
 }
 
+// The app://localhost/ URL of a page file under g_app_root, or nil (app mode
+// off, or the file lies outside the served folder — it then loads as file://
+// like before). The root's index.html is "/" itself, so a history-mode
+// router starts on its "/" route instead of "/index.html".
+static NSURL *tiny_app_url(const std::string &path) {
+  if (!g_app_origin || g_app_root.empty())
+    return nil;
+  char real[PATH_MAX];
+  if (!realpath(path.c_str(), real))
+    return nil;
+  std::string f = real, r = g_app_root;
+  if (f.compare(0, r.size() + 1, r + "/") != 0)
+    return nil;
+  std::string rel = f.substr(r.size()); // "/sub/page.html"
+  if (rel == "/index.html")
+    rel = "/";
+  NSMutableArray *segs = [NSMutableArray array];
+  for (NSString *seg in [[NSString stringWithUTF8String:rel.c_str()]
+                             componentsSeparatedByString:@"/"])
+    [segs addObject:[seg stringByAddingPercentEncodingWithAllowedCharacters:
+                             NSCharacterSet.URLPathAllowedCharacterSet] ?: @""];
+  return [NSURL URLWithString:[@TINY_APP_ORIGIN
+                                  stringByAppendingString:
+                                      [segs componentsJoinedByString:@"/"]]];
+}
+
 static bool load_html_file(webview_t w, const std::string &path) {
   std::ifstream f(path, std::ios::binary);
   if (!f)
@@ -655,6 +688,10 @@ static bool load_html_file(webview_t w, const std::string &path) {
 #ifdef __APPLE__
   WKWebView *wv = (WKWebView *)webview_get_native_handle(
       w, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER);
+  if (wv && tiny_app_url(path)) {
+    [wv loadRequest:[NSURLRequest requestWithURL:tiny_app_url(path)]];
+    return true;
+  }
   if (wv) {
     NSURL *url =
         [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
@@ -3201,6 +3238,7 @@ static bool media_glob(const char *p, const char *s) {
 
 static bool media_trusted(const std::string &kind, const std::string &origin) {
   if (origin == "file://") return true;
+  if (g_app_origin && origin == TINY_APP_ORIGIN) return true;
   static std::vector<std::pair<std::string, std::string>> rules = [] {
     std::vector<std::pair<std::string, std::string>> r;
     // dev: the bridge's env; a packaged .app: Info.plist (LaunchServices
@@ -5614,21 +5652,57 @@ static NSString *tiny_media_file_mime(NSString *path) {
     @"caf": @"audio/x-caf", @"ogg": @"audio/ogg", @"oga": @"audio/ogg",
     @"opus": @"audio/ogg", @"mp4": @"video/mp4", @"m4v": @"video/mp4",
     @"mov": @"video/quicktime", @"webm": @"video/webm",
+    // app://localhost/ (pageOrigin "app") serves whole frontends: module
+    // scripts need a JavaScript type (strict MIME check), streaming wasm
+    // compile needs application/wasm, and text is UTF-8 (a file:// page got
+    // the engine's guess instead).
+    @"html": @"text/html; charset=utf-8", @"htm": @"text/html; charset=utf-8",
+    @"js": @"text/javascript; charset=utf-8",
+    @"mjs": @"text/javascript; charset=utf-8",
+    @"cjs": @"text/javascript; charset=utf-8",
+    @"css": @"text/css; charset=utf-8",
+    @"json": @"application/json; charset=utf-8",
+    @"map": @"application/json; charset=utf-8",
+    @"webmanifest": @"application/manifest+json; charset=utf-8",
+    @"txt": @"text/plain; charset=utf-8", @"md": @"text/markdown; charset=utf-8",
+    @"xml": @"application/xml; charset=utf-8",
+    @"svg": @"image/svg+xml", @"wasm": @"application/wasm",
+    @"png": @"image/png", @"jpg": @"image/jpeg", @"jpeg": @"image/jpeg",
+    @"gif": @"image/gif", @"webp": @"image/webp", @"avif": @"image/avif",
+    @"ico": @"image/x-icon", @"woff": @"font/woff", @"woff2": @"font/woff2",
+    @"ttf": @"font/ttf", @"otf": @"font/otf",
   } retain];
   NSString *m = pinned[ext];
   if (!m && ext.length) m = [UTType typeWithFilenameExtension:ext].preferredMIMEType;
   return m ?: @"application/octet-stream";
 }
 - (void)serveFile:(id<WKURLSchemeTask>)task {
+  [self serveFile:task path:task.request.URL.path cors:YES]; // percent-decoded
+}
+// cors: tiny-media://file answers any trusted origin (ACAO:*); the app
+// scheme's /__tiny/file/ is same-origin only and says nothing.
+- (void)serveFile:(id<WKURLSchemeTask>)task path:(NSString *)path cors:(BOOL)cors {
   void (^fail)(NSInteger, NSString *) = ^(NSInteger code, NSString *msg) {
     [task didFailWithError:[NSError errorWithDomain:@"tinyjs" code:code
         userInfo:@{NSLocalizedDescriptionKey: msg}]];
   };
-  if (g_read_access.empty()) {
+  // The app scheme's route (cors NO) also covers the page's own read root
+  // (its folder, or the parent when a shared/ sits beside it), which a
+  // file:// page reads without "readAccess"; tiny-media://file only ever
+  // serves paths on another volume, so it needs readAccess.
+  std::string pageRoot;
+  if (!cors && !g_app_root.empty()) {
+    pageRoot = g_app_root;
+    std::string parent = pageRoot.substr(0, pageRoot.rfind('/'));
+    struct stat sst;
+    if (!parent.empty() && stat((parent + "/shared").c_str(), &sst) == 0 &&
+        S_ISDIR(sst.st_mode))
+      pageRoot = parent;
+  }
+  if (g_read_access.empty() && pageRoot.empty()) {
     fail(403, @"tiny.fileURL: a file outside the page's folder needs \"readAccess\" in tinyjs.json");
     return;
   }
-  NSString *path = task.request.URL.path; // percent-decoded
   char real[PATH_MAX], root[PATH_MAX];
   struct stat st;
   if (!path.length || !realpath(path.fileSystemRepresentation, real) ||
@@ -5636,18 +5710,40 @@ static NSString *tiny_media_file_mime(NSString *path) {
     fail(404, @"tiny.fileURL: no such file");
     return;
   }
-  std::string f = real, r = realpath(g_read_access.c_str(), root) ? root : "";
-  bool under = !r.empty() && (r == "/" || f == r ||
-               f.compare(0, r.size() + 1, r + "/") == 0);
+  auto inside = [](const std::string &f, const std::string &r) {
+    return !r.empty() && (r == "/" || f == r || f.compare(0, r.size() + 1, r + "/") == 0);
+  };
+  std::string f = real;
+  std::string r = !g_read_access.empty() && realpath(g_read_access.c_str(), root) ? root : "";
+  bool under = inside(f, r) || inside(f, pageRoot);
   if (!under) {
     fprintf(stderr, "tinyjs: tiny-media file refused: %s is outside readAccess (%s)\n",
             real, g_read_access.c_str());
     fail(403, @"tiny.fileURL: file is outside the app's readAccess root");
     return;
   }
+  NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"Content-Type": tiny_media_file_mime(path),
+    @"Cache-Control": @"no-cache",
+    // Never a document: a page that could navigate here would otherwise
+    // run a file from disk (a download, say) as the app's own origin.
+    @"Content-Security-Policy": @"sandbox",
+  }];
+  if (cors) {
+    h[@"Access-Control-Allow-Origin"] = @"*";
+    h[@"Access-Control-Allow-Headers"] = @"*";
+    h[@"Access-Control-Expose-Headers"] = @"*";
+  }
+  [self stream:f size:st.st_size headers:h task:task];
+}
+// Send one regular file (already resolved and allowed) as the response,
+// honouring a single byte range. h: the headers to send besides the
+// length/range ones.
+- (void)stream:(std::string)f size:(long long)fsize headers:(NSMutableDictionary *)h
+          task:(id<WKURLSchemeTask>)task {
   // One byte range (bytes=a-b, a-, -n) — all a media element sends. A
   // multi-range request just gets the whole file.
-  long long size = st.st_size, start = 0, end = size - 1;
+  long long size = fsize, start = 0, end = size - 1;
   BOOL partial = NO;
   NSString *range = [task.request valueForHTTPHeaderField:@"Range"];
   if ([range hasPrefix:@"bytes="] && [range rangeOfString:@","].location == NSNotFound) {
@@ -5664,15 +5760,7 @@ static NSString *tiny_media_file_mime(NSString *path) {
       partial = YES;
     }
   }
-  NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
-    @"Content-Type": tiny_media_file_mime(path),
-    @"Accept-Ranges": @"bytes",
-    @"Cache-Control": @"no-cache",
-    @"Access-Control-Allow-Origin": @"*",
-    @"Access-Control-Allow-Headers": @"*",
-    @"Access-Control-Expose-Headers": @"*",
-    @"Content-Security-Policy": @"sandbox",
-  }];
+  h[@"Accept-Ranges"] = @"bytes";
   if (partial && (start > end || start >= size)) {
     h[@"Content-Range"] = [NSString stringWithFormat:@"bytes */%lld", size];
     h[@"Content-Length"] = @"0";
@@ -5741,7 +5829,115 @@ static NSString *tiny_media_file_mime(NSString *path) {
     [err release];
   });
 }
+// --- app://localhost/ (pageOrigin "app", #123) ---------------------------
+// The app's own frontend, served from g_app_root under a real origin. Rules:
+//  - only host "localhost"; a request carrying an Origin header must come
+//    from app://localhost itself (no cross-origin reads, no ACAO), and one
+//    without must belong to a window whose top document is app://localhost
+//    — a remote page the app navigated to can't pull these files in;
+//  - "/" and "/dir/" are their index.html; paths are realpath'd and must
+//    stay under the root (no ../ or symlink escapes);
+//  - a /shared/… path missing from the root falls back to the root's
+//    sibling shared/ folder (src/shared, app/shared in a build: code a
+//    no-build page imports as ../shared/x.js, which resolves to /shared/);
+//  - SPA fallback: nothing found and the last segment has no '.' → the
+//    root's index.html with 200, so a history-mode router can reload on
+//    /settings. Anything else missing is a real 404;
+//  - /__tiny/file/<abs path> is tiny.fileURL under this origin: readAccess
+//    root, never a document (refused for text/html, and CSP sandbox).
+static void tiny_app_status(id<WKURLSchemeTask> task, NSInteger code, NSString *msg) {
+  NSData *body = [msg dataUsingEncoding:NSUTF8StringEncoding];
+  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
+      initWithURL:task.request.URL statusCode:code HTTPVersion:@"HTTP/1.1"
+     headerFields:@{@"Content-Type": @"text/plain; charset=utf-8",
+                    @"Content-Length": [NSString stringWithFormat:@"%lu",
+                                        (unsigned long)body.length],
+                    @"Cache-Control": @"no-cache"}] autorelease];
+  @try {
+    [task didReceiveResponse:r];
+    [task didReceiveData:body];
+    [task didFinish];
+  } @catch (NSException *e) {}
+}
+static bool tiny_under(const std::string &f, const std::string &r) {
+  return !r.empty() && (f == r || f.compare(0, r.size() + 1, r + "/") == 0);
+}
+// realpath of root+rel if it is a regular file under root ("" otherwise).
+static std::string tiny_app_resolve(const std::string &root, const std::string &rel,
+                                    struct stat *st) {
+  std::string cand = root + rel;
+  char real[PATH_MAX];
+  if (!realpath(cand.c_str(), real)) return "";
+  if (!tiny_under(real, root)) return "";
+  if (stat(real, st) != 0) return "";
+  if (S_ISDIR(st->st_mode)) {
+    std::string idx = std::string(real) + "/index.html";
+    if (!realpath(idx.c_str(), real) || !tiny_under(real, root) ||
+        stat(real, st) != 0)
+      return "";
+  }
+  return S_ISREG(st->st_mode) ? std::string(real) : "";
+}
+- (void)serveApp:(id<WKURLSchemeTask>)task {
+  NSURL *u = task.request.URL;
+  NSString *org = [task.request valueForHTTPHeaderField:@"Origin"];
+  std::string who = org ? std::string(org.UTF8String)
+                        : url_origin_str(task.request.mainDocumentURL);
+  if (![u.host.lowercaseString isEqualToString:@"localhost"] ||
+      who != TINY_APP_ORIGIN) {
+    fprintf(stderr, "tinyjs: app:// refused %s for %s (not the app's own pages)\n",
+            u.absoluteString.UTF8String, who.c_str());
+    tiny_app_status(task, 403, @"app://: not the app's own pages");
+    return;
+  }
+  NSString *path = u.path.length ? u.path : @"/"; // percent-decoded
+  if ([u.absoluteString hasSuffix:@"/"] && ![path hasSuffix:@"/"])
+    path = [path stringByAppendingString:@"/"]; // NSURL drops a trailing '/'
+  if ([path hasPrefix:@"/__tiny/file/"]) {
+    NSString *acc = [task.request valueForHTTPHeaderField:@"Accept"];
+    if (acc && [acc rangeOfString:@"text/html"].location != NSNotFound) {
+      tiny_app_status(task, 403, @"tiny.fileURL: not loadable as a page");
+      return;
+    }
+    NSString *p = [path substringFromIndex:@"/__tiny/file".length];
+    // Windows-shaped spelling can't happen here; keep the path absolute.
+    [self serveFile:task path:p cors:NO];
+    return;
+  }
+  if ([path rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location !=
+      NSNotFound) {
+    tiny_app_status(task, 400, @"bad path");
+    return;
+  }
+  std::string rel = path.UTF8String;
+  struct stat st;
+  std::string f = tiny_app_resolve(g_app_root, rel, &st);
+  if (f.empty() && rel.rfind("/shared/", 0) == 0) {
+    char real[PATH_MAX];
+    std::string sib = g_app_root.substr(0, g_app_root.rfind('/')) + "/shared";
+    if (realpath(sib.c_str(), real))
+      f = tiny_app_resolve(real, rel.substr(7), &st);
+  }
+  if (f.empty()) {
+    std::string last = rel.substr(rel.rfind('/') + 1);
+    if (last.find('.') == std::string::npos)
+      f = tiny_app_resolve(g_app_root, "/index.html", &st);
+  }
+  if (f.empty()) {
+    tiny_app_status(task, 404, @"Not found");
+    return;
+  }
+  NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"Content-Type": tiny_media_file_mime([NSString stringWithUTF8String:f.c_str()]),
+    @"Cache-Control": @"no-cache",
+  }];
+  [self stream:f size:st.st_size headers:h task:task];
+}
 - (void)webView:(WKWebView *)wv startURLSchemeTask:(id<WKURLSchemeTask>)task {
+  if ([task.request.URL.scheme.lowercaseString isEqualToString:@"app"]) {
+    [self serveApp:task];
+    return;
+  }
   // Who may use it (#30): a proxied response carries ACAO:*, so whoever can
   // fetch it can read any URL the launcher can reach, CORS bypassed. The
   // requester's origin is the Origin header WebKit stamps on every request
@@ -5906,6 +6102,8 @@ static id tiny_wk_init(id self, SEL _cmd, CGRect frame, id config) {
         if (![config urlSchemeHandlerForURLScheme:TINY_MEDIA_SCHEME])
           [config setURLSchemeHandler:g_media_handler
                          forURLScheme:TINY_MEDIA_SCHEME];
+        if (g_app_origin && ![config urlSchemeHandlerForURLScheme:@"app"])
+          [config setURLSchemeHandler:g_media_handler forURLScheme:@"app"];
       } @catch (NSException *e) {}
     }
   }
@@ -7676,6 +7874,8 @@ static void do_winopen(webview_t w, void *arg) {
         req->page.rfind("https://", 0) == 0) {
       // Dev-server pages (devUrl mode); the bridge shim injects the same way.
       [wv loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:ns(req->page)]]];
+    } else if (NSURL *au = tiny_app_url(req->page)) {
+      [wv loadRequest:[NSURLRequest requestWithURL:au]];
     } else {
       NSURL *url = [NSURL fileURLWithPath:ns(req->page)];
       [wv loadFileURL:url allowingReadAccessToURL:tiny_read_access_url(url)];
@@ -7840,7 +8040,8 @@ static void tiny_nav_event(WKWebView *wv, const char *kind, NSURL *url,
   // Internal schemes stay off the wire (the tiny-media proxy, about:blank
   // during popup setup); file/http(s) are the app's actual documents.
   if (!u.empty() && u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0 &&
-      u.rfind("file://", 0) != 0 && u != "about:blank")
+      u.rfind("file://", 0) != 0 && u != "about:blank" &&
+      !(g_app_origin && u.rfind("app://", 0) == 0))
     return;
   std::string j = "{\"window\":" + json_escape(tiny_winid_for_webview(wv)) +
                   ",\"kind\":\"" + kind + "\",\"url\":" + json_escape(u);
@@ -7866,6 +8067,8 @@ static bool tiny_other_scheme(const std::string &u) {
                                "blob", "javascript", "tiny-media"};
   for (const char *m : mine)
     if (sch == m) return false;
+  // pageOrigin "app": the app's own pages, never handed to the OS.
+  if (g_app_origin && sch == "app") return false;
   return true;
 }
 
@@ -10679,6 +10882,24 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef __APPLE__
+  // pageOrigin "app" (#123): serve the main page's folder at
+  // app://localhost/. Dev via env, packaged via the plist key; decided
+  // before the scheme hook, which registers "app" only when it's on.
+  {
+    const char *po = getenv("TINYJS_PAGE_ORIGIN");
+    NSString *s = po ? [NSString stringWithUTF8String:po]
+                     : [[NSBundle mainBundle]
+                           objectForInfoDictionaryKey:@"TinyjsPageOrigin"];
+    char real[PATH_MAX];
+    if ([s isEqualToString:@"app"] && !target.empty() &&
+        target.rfind("http://", 0) != 0 && target.rfind("https://", 0) != 0 &&
+        realpath(target.c_str(), real)) {
+      std::string r = real;
+      g_app_root = r.substr(0, r.rfind('/'));
+      if (g_app_root.empty()) g_app_root = "/";
+      g_app_origin = true;
+    }
+  }
   // Must precede webview_create: it swizzles WKWebView init so the main
   // webview's config gets the tiny-media scheme handler before it's built.
   install_media_scheme_hook();

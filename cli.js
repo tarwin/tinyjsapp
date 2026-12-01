@@ -1280,6 +1280,9 @@ async function loadConfig() {
     fail('tinyjs.json "activation" must be "regular" or "accessory"');
   }
   if (cfg.mainWindow !== undefined && typeof cfg.mainWindow !== 'boolean') fail('tinyjs.json "mainWindow" must be a boolean');
+  if (cfg.pageOrigin != null && !['file', 'app'].includes(cfg.pageOrigin)) {
+    fail('tinyjs.json "pageOrigin" must be "file" or "app" (got ' + JSON.stringify(cfg.pageOrigin) + ')');
+  }
   if (cfg.mainWindow === false && cfg.url) fail('tinyjs.json "url" needs a main window to load into — drop "mainWindow": false');
   cfg.resources = await validateResources(cfg.resources);
   // The app icon: "icon" if set, else assets/icon.png, else icon.png at the
@@ -1572,6 +1575,7 @@ const app = await createApp({
   offscreenRescue: ${JSON.stringify(cfg.offscreenRescue ?? null)},
   rememberWindows: ${JSON.stringify(cfg.rememberWindows ?? false)},
   embedHosts: ${JSON.stringify(cfg.embedHosts ?? null)},
+  pageOrigin: ${JSON.stringify(cfg.pageOrigin ?? 'file')},
 });
 if (appMod.init) appMod.init(app);
 `;
@@ -2983,9 +2987,16 @@ async function cmdBuild() {
     // Origins that get mic/camera without WebKit's per-site prompt (#24):
     // LaunchServices starts the launcher, not the bridge, so the env the
     // bridge sets in dev can't reach it — the plist carries the same lines.
-    const { mediaTrustLines } = await import(TOOL_DIR + 'runtime/bridge.js');
+    const { mediaTrustLines, APP_ORIGIN } = await import(TOOL_DIR + 'runtime/bridge.js');
+    const own = ['file://'];
+    if (cfg.pageOrigin === 'app' && !cfg.url) own.push(APP_ORIGIN);
     extraKeys += `
-  <key>TinyjsMediaOrigins</key>  <string>${escXml(mediaTrustLines(cfg.api ?? null, ['file://']))}</string>`;
+  <key>TinyjsMediaOrigins</key>  <string>${escXml(mediaTrustLines(cfg.api ?? null, own))}</string>`;
+  }
+  if (cfg.pageOrigin === 'app' && !cfg.url) {
+    // Serve the frontend at app://localhost/ instead of file:// (#123).
+    extraKeys += `
+  <key>TinyjsPageOrigin</key>    <string>app</string>`;
   }
   if (cfg.popups) {
     // "popups": external | window | deny (window.open / target=_blank).

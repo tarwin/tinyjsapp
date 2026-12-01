@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sub page</title>
+<p>secondary window</p>
+<script>
+  // Reports where it was loaded from; the backend checks it.
+  const go = () => window.tiny ? tiny.api.call('subReport', { href: location.href, origin: location.origin })
+                               : setTimeout(go, 100);
+  go();
+</script>

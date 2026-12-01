@@ -4,6 +4,24 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`"pageOrigin": "app"` serves the app's pages from `app://localhost/`**
+  (#123). Opt-in in tinyjs.json. Pages get a real origin instead of
+  `file://`: `location.href` is `app://localhost/` with no install path, and
+  history-mode routers (`createWebHistory()`, `BrowserRouter`) work as they
+  do on a web server, because a path with no file behind it and no `.` in
+  its last segment gets `index.html`. Files go out with real content types
+  (module scripts, `application/wasm`) and byte ranges. `tiny.fileURL`
+  returns `app://localhost/__tiny/file/…` URLs on such pages. Only the
+  app's own pages can read from it; remote pages and remote iframes are
+  refused. On Linux, `<video>` and `<audio>` sources are served from a
+  private `127.0.0.1` address that only the app's own pages know, because
+  WebKitGTK can't play media from a custom scheme; `src` still reads back
+  the `app://` URL. Switching an existing app over starts it with empty
+  `localStorage` and IndexedDB, because the origin changes. Default stays
+  `"file"`.
+
 ## 0.77.0 — 2026-11-30
 
 - **Windows: frameless windows keep their close, minimize and maximize

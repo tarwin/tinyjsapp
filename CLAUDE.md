@@ -46,6 +46,9 @@ screen-relative placement, stable screen ids, remembered placement):
 TODO-screens.md, planned 2026-10-19.
 Opening a window hidden (`win.open({ show: false })`, #102):
 TODO-win-open-hidden.md, planned 2026-11-01.
+Serving pages from `app://localhost/` instead of `file://` (#123,
+`"pageOrigin": "app"`, SPA fallback, security-sensitive trust paths):
+TODO-page-origin.md, planned 2026-11-30.
 Site wrappers (a hosted third-party page as the app's main frame — JS
 dialogs, downloads, navigation policy, popups, find, and the tinyjs.json
 `"api"` capability gate): TODO-site-wrapper.md, shipped on all three

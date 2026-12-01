@@ -85,6 +85,11 @@ tinyjs.json          { name, title, size, id, version, icon?,
                        openFolders?: true, readAccess?: true | "/path",
                        userAgent?: "…", activation?: "accessory",
                        mainWindow?: false,  // no main window/WebView (tray agents)
+                       pageOrigin?: "app",  // pages at app://localhost/, not file://:
+                                            // real origin, history-mode routers
+                                            // (build with base '/'), fetch('/x.json').
+                                            // Switching EMPTIES localStorage/IndexedDB
+                                            // (new origin): move data to tiny.store first
                        offscreenRescue?: false, windowPlacement?: true,
                        contextMenu?: false, audioTap?: "app" | "system",
                        audioTapReason?: "why", about?: "menu",

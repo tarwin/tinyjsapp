@@ -88,19 +88,93 @@ namespace detail {
 // WebView2Loader.dll does — the built-in loader ignores it, and tinyjs needs
 // --allow-file-access-from-files so local media isn't CORS-tainted in the
 // WebAudio graph (parity with WKWebView on macOS).
-class tinyjs_env_options : public ICoreWebView2EnvironmentOptions {
+//
+// tinyjs patch, pageOrigin "app" (#123): with TINYJS_PAGE_ORIGIN=app the
+// options also carry a custom scheme registration for app:// (secure, with
+// an authority, only app://localhost may request it), which has to exist
+// when the environment is created. The runtime QIs for Options4.
+class tinyjs_app_scheme : public ICoreWebView2CustomSchemeRegistration {
 public:
-  std::wstring args;
   ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
   ULONG STDMETHODCALLTYPE Release() override { return 1; } // static lifetime
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
     if (!ppv) return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
+    if (riid == IID_IUnknown || riid == IID_ICoreWebView2CustomSchemeRegistration) {
       *ppv = this;
       return S_OK;
     }
     *ppv = nullptr;
     return E_NOINTERFACE;
+  }
+  static LPWSTR dup(const wchar_t *s) {
+    size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+    LPWSTR out = (LPWSTR)CoTaskMemAlloc(n);
+    if (out) memcpy(out, s, n);
+    return out;
+  }
+  HRESULT STDMETHODCALLTYPE get_SchemeName(LPWSTR *v) override {
+    *v = dup(L"app");
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_TreatAsSecure(BOOL *v) override {
+    *v = TRUE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE put_TreatAsSecure(BOOL) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE GetAllowedOrigins(UINT32 *count, LPWSTR **origins) override {
+    *origins = (LPWSTR *)CoTaskMemAlloc(sizeof(LPWSTR));
+    if (!*origins) {
+      *count = 0;
+      return E_OUTOFMEMORY;
+    }
+    (*origins)[0] = dup(L"app://localhost");
+    *count = 1;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetAllowedOrigins(UINT32, LPCWSTR *) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE get_HasAuthorityComponent(BOOL *v) override {
+    *v = TRUE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE put_HasAuthorityComponent(BOOL) override { return S_OK; }
+};
+
+class tinyjs_env_options : public ICoreWebView2EnvironmentOptions,
+                           public ICoreWebView2EnvironmentOptions4 {
+public:
+  std::wstring args;
+  bool app_scheme = false;
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; } // static lifetime
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
+      *ppv = static_cast<ICoreWebView2EnvironmentOptions *>(this);
+      return S_OK;
+    }
+    if (app_scheme && riid == IID_ICoreWebView2EnvironmentOptions4) {
+      *ppv = static_cast<ICoreWebView2EnvironmentOptions4 *>(this);
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  HRESULT STDMETHODCALLTYPE GetCustomSchemeRegistrations(
+      UINT32 *count, ICoreWebView2CustomSchemeRegistration ***regs) override {
+    static tinyjs_app_scheme app;
+    *regs = (ICoreWebView2CustomSchemeRegistration **)CoTaskMemAlloc(
+        sizeof(ICoreWebView2CustomSchemeRegistration *));
+    if (!*regs) {
+      *count = 0;
+      return E_OUTOFMEMORY;
+    }
+    (*regs)[0] = &app;
+    *count = 1;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetCustomSchemeRegistrations(
+      UINT32, ICoreWebView2CustomSchemeRegistration **) override {
+    return S_OK;
   }
   static LPWSTR dup(const wchar_t *s) {
     size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
@@ -135,10 +209,13 @@ inline ICoreWebView2EnvironmentOptions *tinyjs_environment_options() {
   wchar_t buf[2048];
   DWORD n = GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
                                     buf, 2048);
-  if (n == 0 || n >= 2048)
+  wchar_t po[8];
+  DWORD pn = GetEnvironmentVariableW(L"TINYJS_PAGE_ORIGIN", po, 8);
+  opts.app_scheme = pn > 0 && pn < 8 && wcscmp(po, L"app") == 0;
+  if ((n == 0 || n >= 2048) && !opts.app_scheme)
     return nullptr; // unset: keep stock behavior (options = null)
-  opts.args = buf;
-  return &opts;
+  opts.args = n > 0 && n < 2048 ? buf : L"";
+  return static_cast<ICoreWebView2EnvironmentOptions *>(&opts);
 }
 // end tinyjs patch
 

@@ -8,6 +8,99 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #123 — `"pageOrigin": "app"` (`feat/123-page-origin`, 2026-11-30)
+
+The app's pages load from `app://localhost/` instead of `file://`: a
+scheme handler in each launcher serves the frontend folder (macOS
+WKURLSchemeHandler, Linux webkit_web_context_register_uri_scheme, Windows
+a custom scheme registered on the environment options in win32_edge.hh +
+WebResourceRequested). Plan and rules: TODO-page-origin.md. Self-driving
+app: `cd test/page-origin/app && tinyjs dev` (README there), then the same
+from `tinyjs build`'s output. Every line should be PASS or INFO.
+
+macOS 27.2 arm64, 2026-11-30 (seen):
+- [x] dev: 26 PASS, no FAIL (origin, secure context, WebGPU present,
+      modules, ../shared/, MIME, wasm streaming, Range 206, 404 vs SPA
+      fallback, symlink + %2e%2e escapes, fileURL + its document refusal,
+      pushState route survives reload, win.open sub page at app://)
+- [x] packaged .app (TinyjsPageOrigin plist key): same, except the
+      escape.json symlink, which the build copies as a file (INFO line)
+- [x] hostile loopback window: every app:// request refused (stderr names
+      each); hostile iframe inside the app page: cors fetch refused,
+      no-cors `<script>` loads (accepted, see TODO-page-origin.md)
+- [x] an existing `file://` app (test/win-open-hidden) unchanged
+
+Linux, Ubuntu 24.04 arm64 VM, WebKitGTK 2.52.6, Wayland session, 2026-11-30 (seen):
+- [x] compiles on 22.04 (arm64 container, g++-12, webkit2gtk-4.1 2.50.4,
+      setup.sh's defines): clean, GLIBC floor 2.34; again after the media
+      server (libsoup 3.0.7, -Wall clean). x86_64 CI leg not run.
+- [x] test/page-origin dev: 26 PASS, no FAIL. `isSecureContext` true,
+      cors `fetch()` on app://, Range 206, module script content type,
+      wasm streaming, SPA fallback + pushState reload, symlink and %2e%2e
+      escapes, fileURL (403 as a document), win.open sub page.
+      `navigator.gpu` absent (INFO; WebKitGTK has no WebGPU)
+- [x] built app (`tinyjs build` → dist/pageorigin): same, plus the
+      escape.json INFO line as on the packaged mac app
+- [x] hostile window + iframe: same split as macOS. Window: every app://
+      request refused (stderr names 5). Iframe: cors fetch refused, no-cors
+      `<script>` loads
+- [x] byte ranges through fetch: `bytes=100-`, `bytes=-50`, `bytes=0-0` →
+      206 with the right Content-Range; past EOF → 416 `bytes */N`
+- [x] **`<video>` / `<audio>` from app:// — failed, fixed and seen
+      2026-11-30.** Before: MEDIA_ERR 4, `MediaPlayerPrivateGStreamer …
+      loadingFailed: FormatError` within ~10 ms, no request ever reached the
+      scheme handler (WebKitGTK's GStreamer player loads only http(s)/blob
+      through WebKit). A blob: of the same file played (control). Fix: the
+      loopback media server (TODO-page-origin.md, "Linux media"). After, a
+      37 s .webm seeked 3x and played through each path: property src,
+      setAttribute, parser `<source>`, innerHTML, `tiny.fileURL`; blob:
+      untouched; `new Audio(url)` loads (instanceof Audio and
+      HTMLAudioElement); a MediaElementSource tap of a 0.5 sine read peak
+      0.50-0.51 (crossorigin defaulted to anonymous); `src` reads back the
+      app:// URL, `currentSrc` the loopback one. test/page-origin dev 29 PASS,
+      built 28 PASS (+ the escape.json INFO), 0 FAIL
+- [x] media server probed like a hostile client (curl, live app): 403 for
+      no secret, a wrong one, the secret with no path, the secret plus a
+      char, a foreign Host (rebinding), Origin `http://127.0.0.1:8123` and
+      `null`, `Accept: text/html`, `.html` and `.js` files, `%2e%2e` and
+      `../`; 405 for POST; 404 for a missing file and an SPA route. 200 with
+      `Origin: app://localhost`; 206/416 ranges right; HEAD 200 empty;
+      `Vary: Origin`, nosniff, `CSP: sandbox`; listens on 127.0.0.1 only.
+      `__tiny/file/etc/passwd` is served as octet-stream to a holder of the
+      secret: no wider than the page's own `fetch(tiny.fileURL(...))`
+- [x] the remote window and the remote iframe inside the app page are not
+      told the secret: `typeof __TINY_MEDIA_BASE` is `undefined` in both
+- [ ] native Wayland vs XWayland and an x86_64 build: only this arm64
+      Wayland session was run
+- [x] an existing `file://` app unchanged (the control above)
+
+Windows 11 arm64 (launcher x64 via WinLibs g++, emulated), 2026-11-30 (seen).
+Two launcher bugs found and fixed on the way, both in launcher-win.cc:
+the app's OWN first load was refused (`app://localhost/ for null`: the
+document request has no Origin and get_Source is still about:blank, so
+NavStartHandler now records the main-frame url and serve_app accepts that
+exact DOCUMENT request, like macOS's mainDocumentURL); and open-ended ranges
+sent the file from byte 0 under a correct 206 header (WebView2 rewinds the
+stream; now an OffsetStream over [start, size)).
+- [x] the environment accepts the Options4 custom scheme registration
+- [x] test/page-origin dev: 25 PASS, no FAIL; `location.origin` is
+      `app://localhost`, `isSecureContext` true, navigator.gpu present.
+      escape.json is INFO, not a symlink test: git here has
+      core.symlinks=false (a text file), and creating one needs admin. A
+      directory JUNCTION out of the root was probed instead over CDP:
+      `/jout/tinyjs.json` 404; also `..%5C` 404, `::$DATA` and `%00` 400
+- [x] built app: same
+- [x] hostile window + iframe: refused (stderr names each). Stricter than
+      macOS: the iframe's no-cors `<script>`/`<img>` are refused too
+- [x] Range over a 5.9 MB file: `bytes=N-`, `bytes=-1000`, `bytes=0-` all
+      206 with the right length and bytes (scratch CDP probe vs the file)
+- [x] an existing `file://` app (test/win-open-hidden) unchanged
+- [ ] arm64 build (llvm-mingw, CI)
+- [x] a real `<video>` seek, watched: an 11.8 MB 60s H.264 clip (burned-in
+      timestamp) from app://, seeks 40 → 12.5 → 55 → 3 → 40 all `seeked`,
+      then played on to the last frame (59.967, frame 1799, CDP screenshot).
+      Plays well by eye (user)
+
 ## #116 — Windows caption buttons on frameless windows (`feat/116-win-caption-buttons`, 2026-11-30)
 
 Windows-only launcher change (cap_* in launcher-win.cc): a frameless window

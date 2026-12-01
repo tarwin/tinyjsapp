@@ -263,6 +263,25 @@ What `window.open` and `target="_blank"` links do: `external` opens them in the 
 
 Replaces the webview's user agent, for sites that sniff it.
 
+### `pageOrigin` {#pageOrigin}
+
+`"file"` (default) or `"app"`
+
+Where the app's own pages load from. With `"file"` they're `file:///…/index.html` documents, as before. With `"app"` the app serves its frontend folder at `app://localhost/`, so pages get a real origin and a short URL:
+
+- `location.href` is `app://localhost/` for `index.html` and `app://localhost/settings.html` for a page beside it, with no install path in it.
+- History-mode routers work as they do on a web server. A path with no file behind it and no `.` in its last segment, like `/settings/profile`, gets `index.html`, so Vue Router's `createWebHistory()` or React Router's `BrowserRouter` can reload on any route. Build with an absolute base (Vite: `base: '/'`, not `'./'`). A missing path with an extension, like `/app.js`, is a real 404.
+- `fetch('/data.json')`, `crossorigin` module scripts and `WebAssembly.instantiateStreaming` work without any `file://` workarounds. Files are sent with real content types and support byte ranges, so `<video>` can seek.
+- The page is a secure context, as a `file://` page is.
+- A `shared/` folder beside the frontend folder, imported as `../shared/x.js`, is served at `/shared/`.
+- [`tiny.fileURL(path)`](./api#fileURL) returns an `app://localhost/__tiny/file/…` URL instead of a `file://` one.
+- Only the app's own pages can read from `app://localhost`. A remote page, or a remote iframe's `fetch`, is refused.
+- On Linux, `<video>` and `<audio>` can't load a custom URL scheme, so tinyjs serves their files from a private address on `127.0.0.1` that only the app's own pages are told, and points media `src` values at it for you. `src` still reads back the `app://` URL; `currentSrc` shows the `127.0.0.1` one. If your page sets a Content Security Policy, allow `media-src 'self' http://127.0.0.1:*`.
+
+**Switching an existing app to `"app"` starts it with empty `localStorage`, IndexedDB and cookies.** Browsers keep those per origin, and the origin changes from `file://` to `app://localhost`. Copy anything you need into the backend's [store](./store) before you switch.
+
+Ignored when the main window is a remote page ([`url`](#url)) or a dev server ([`frontend.devUrl`](#frontend)), which already have a real origin. Windows can't run service workers on `app://`.
+
 ### `readAccess` {#readAccess}
 
 `true` or a folder path · macOS

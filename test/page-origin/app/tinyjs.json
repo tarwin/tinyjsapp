@@ -1,0 +1,9 @@
+{
+  "name": "pageorigin",
+  "title": "pageOrigin test",
+  "size": "600x400",
+  "id": "app.tinyjs.test.pageorigin",
+  "version": "0.1.0",
+  "pageOrigin": "app",
+  "readAccess": "/"
+}

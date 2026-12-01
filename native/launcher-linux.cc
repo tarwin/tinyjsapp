@@ -49,6 +49,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -676,6 +677,12 @@ static void assign_call_token(WebKitWebView* wv, const std::string& winid) {
                                       nullptr, nullptr, nullptr);
 }
 
+// pageOrigin "app" media server (Linux media over loopback, below).
+static SoupServer* g_media_srv = nullptr;
+static std::string g_media_host;    // "127.0.0.1:<port>"
+static std::string g_media_secret;  // 32 hex chars
+static std::string g_media_base;    // "http://" + host + "/" + secret
+
 // Isolated script world holding the last DOM contextmenu point (make_ucm).
 #define CTX_POS_WORLD "tinyjs-ctxpos"
 
@@ -690,6 +697,21 @@ static WebKitUserContentManager* make_ucm(const std::string& winid) {
     webkit_user_script_unref(s);
   };
   add(tiny_shim_js(winid));
+  // pageOrigin "app": where tiny.js sends media elements (media_srv_cb).
+  // Only app://localhost top documents learn the secret: the allow-list
+  // keeps the script off every other page, and the script checks the
+  // (unforgeable) location.origin itself as well.
+  if (!g_media_base.empty()) {
+    const char* allow[] = {"app://localhost/*", nullptr};
+    std::string js = "if (location.origin === 'app://localhost') "
+                     "Object.defineProperty(window, '__TINY_MEDIA_BASE', { value: " +
+                     json_escape(g_media_base) + " });";
+    WebKitUserScript* s = webkit_user_script_new(
+        js.c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow, nullptr);
+    webkit_user_content_manager_add_script(ucm, s);
+    webkit_user_script_unref(s);
+  }
   add(TINY_CLIENT_JS);
   // #118: a keyboard-opened context menu (Shift+F10, Menu key) reaches
   // on_context_menu as a key press with no position, but WebKit has already
@@ -935,6 +957,14 @@ static gboolean on_button_press(GtkWidget*, GdkEventButton* ev, gpointer) {
 // is denied: there's no prompt to fall back to. The origin is the webview's
 // main-frame URI — frame-blind, like CALL stamping (TODO-site-wrapper.md),
 // so a third-party iframe inside a trusted page still rides the page's grant.
+// pageOrigin "app" (#123): the app's own pages load from app://localhost/
+// instead of file://; app_scheme_cb serves g_app_root (realpath of the main
+// page's folder) there. TINYJS_PAGE_ORIGIN=app turns it on (spawn env; Linux
+// has no packaged-attach mode). Off: the scheme isn't registered at all.
+static bool g_app_origin = false;
+static std::string g_app_root;
+#define TINY_APP_ORIGIN "app://localhost"
+
 static bool media_glob(const char* p, const char* s) {
   if (!*p) return !*s;
   if (*p == '*') {
@@ -948,6 +978,7 @@ static bool media_glob(const char* p, const char* s) {
 
 static bool media_trusted(const std::string& kind, const std::string& origin) {
   if (origin == "file://") return true;
+  if (g_app_origin && origin == TINY_APP_ORIGIN) return true;
   static std::vector<std::pair<std::string, std::string>> rules = [] {
     std::vector<std::pair<std::string, std::string>> r;
     const char* env = g_getenv("TINYJS_MEDIA_ORIGINS");
@@ -1153,6 +1184,463 @@ static void media_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
       g_object_unref(req);
     }, req);
   g_object_unref(msg);
+}
+
+// ------------------------------------------------- app://localhost/ ------
+// pageOrigin "app" (#123). Same rules as the macOS launcher's serveApp:
+//  - host "localhost" only; a request with an Origin header must come from
+//    app://localhost, one without must belong to a webview whose main frame
+//    is app://localhost (a remote page the app navigated to, or a remote
+//    window, can't pull these files in). No ACAO: same-origin only;
+//  - "/" and "/dir/" are their index.html; realpath'd, must stay under the
+//    root; a missing /shared/… falls back to the root's sibling shared/;
+//  - SPA fallback: nothing found and no '.' in the last segment → the
+//    root's index.html, 200. Anything else missing is a 404;
+//  - /__tiny/file/<abs path> is tiny.fileURL under this origin: any local
+//    file (as for a file:// page here), never a document (refused for
+//    Accept: text/html, CSP sandbox on the response).
+// Range: one byte range per request, as media elements send.
+static bool path_under(const std::string& f, const std::string& r) {
+  if (r.empty()) return false;
+  if (r == "/") return !f.empty() && f[0] == '/';
+  return f == r || f.compare(0, r.size() + 1, r + "/") == 0;
+}
+
+static std::string real_path(const std::string& p) {
+  char* r = realpath(p.c_str(), nullptr);
+  if (!r) return "";
+  std::string out = r;
+  free(r);
+  return out;
+}
+
+// The app://localhost/ URI of a page file under g_app_root, or "" (app mode
+// off, or outside the root: it loads as file:// like before). The root's
+// index.html is "/" itself, so a history router starts on its "/" route.
+static std::string app_uri_for(const std::string& path) {
+  if (!g_app_origin || g_app_root.empty()) return "";
+  std::string f = real_path(path);
+  if (f.empty() || !path_under(f, g_app_root) || f == g_app_root) return "";
+  std::string rel = g_app_root == "/" ? f : f.substr(g_app_root.size());
+  if (rel == "/index.html") rel = "/";
+  char* esc = g_uri_escape_string(rel.c_str(), "/", FALSE);
+  std::string out = std::string(TINY_APP_ORIGIN) + (esc ? esc : "/");
+  g_free(esc);
+  return out;
+}
+
+// realpath of root+rel if it is a regular file under root ("" otherwise);
+// a directory means its index.html.
+static std::string app_resolve(const std::string& root, const std::string& rel,
+                               struct stat* st) {
+  std::string f = real_path(root + rel);
+  if (f.empty() || !path_under(f, root) || stat(f.c_str(), st) != 0) return "";
+  if (S_ISDIR(st->st_mode)) {
+    f = real_path(f + "/index.html");
+    if (f.empty() || !path_under(f, root) || stat(f.c_str(), st) != 0) return "";
+  }
+  return S_ISREG(st->st_mode) ? f : "";
+}
+
+static std::string app_mime(const std::string& path) {
+  size_t dot = path.rfind('.'), sl = path.rfind('/');
+  std::string ext = dot == std::string::npos || (sl != std::string::npos && dot < sl)
+                        ? "" : path.substr(dot + 1);
+  for (auto& c : ext) c = (char)g_ascii_tolower(c);
+  // Module scripts need a JavaScript type (strict MIME check), streaming
+  // wasm compile needs application/wasm, text is UTF-8; media types are
+  // pinned where the shared-mime database spells them differently.
+  static const std::map<std::string, std::string> pinned = {
+    {"html", "text/html; charset=utf-8"}, {"htm", "text/html; charset=utf-8"},
+    {"js", "text/javascript; charset=utf-8"}, {"mjs", "text/javascript; charset=utf-8"},
+    {"cjs", "text/javascript; charset=utf-8"}, {"css", "text/css; charset=utf-8"},
+    {"json", "application/json; charset=utf-8"}, {"map", "application/json; charset=utf-8"},
+    {"webmanifest", "application/manifest+json; charset=utf-8"},
+    {"txt", "text/plain; charset=utf-8"}, {"md", "text/markdown; charset=utf-8"},
+    {"xml", "application/xml; charset=utf-8"}, {"svg", "image/svg+xml"},
+    {"wasm", "application/wasm"}, {"png", "image/png"}, {"jpg", "image/jpeg"},
+    {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"},
+    {"avif", "image/avif"}, {"ico", "image/x-icon"}, {"woff", "font/woff"},
+    {"woff2", "font/woff2"}, {"ttf", "font/ttf"}, {"otf", "font/otf"},
+    {"mp3", "audio/mpeg"}, {"m4a", "audio/mp4"}, {"aac", "audio/aac"},
+    {"flac", "audio/flac"}, {"wav", "audio/wav"}, {"ogg", "audio/ogg"},
+    {"oga", "audio/ogg"}, {"opus", "audio/ogg"}, {"mp4", "video/mp4"},
+    {"m4v", "video/mp4"}, {"webm", "video/webm"}, {"mov", "video/quicktime"},
+  };
+  auto it = pinned.find(ext);
+  if (it != pinned.end()) return it->second;
+  std::string out = "application/octet-stream";
+  if (char* ct = g_content_type_guess(path.c_str(), nullptr, 0, nullptr)) {
+    if (char* m = g_content_type_get_mime_type(ct)) { out = m; g_free(m); }
+    g_free(ct);
+  }
+  return out;
+}
+
+// The file behind a decoded app:// path, or "". /__tiny/file/<abs> is any
+// local regular file (as a file:// page here could already load: WebKitGTK
+// allows file→file reads; "readAccess" only widens macOS). Anything else is
+// under g_app_root, then the root's sibling shared/ for /shared/…, then (spa)
+// the root's index.html for an extensionless path.
+static std::string app_lookup(const std::string& path, struct stat* st, bool spa) {
+  if (path.rfind("/__tiny/file/", 0) == 0) {
+    std::string f = real_path(path.substr(12));
+    if (f.empty() || stat(f.c_str(), st) != 0 || !S_ISREG(st->st_mode)) return "";
+    return f;
+  }
+  std::string f = app_resolve(g_app_root, path, st);
+  if (f.empty() && path.rfind("/shared/", 0) == 0) {
+    std::string sib = real_path(g_app_root.substr(0, g_app_root.rfind('/')) + "/shared");
+    if (!sib.empty()) f = app_resolve(sib, path.substr(7), st);
+  }
+  if (spa && f.empty() && path.substr(path.rfind('/') + 1).find('.') == std::string::npos)
+    f = app_resolve(g_app_root, "/index.html", st);
+  return f;
+}
+
+static void app_finish_status(WebKitURISchemeRequest* req, int code, const char* msg) {
+  size_t n = strlen(msg);
+  GInputStream* s = g_memory_input_stream_new_from_data(g_strdup(msg), (gssize)n, g_free);
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)n);
+  webkit_uri_scheme_response_set_status(r, code, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, "text/plain; charset=utf-8");
+  webkit_uri_scheme_request_finish_with_response(req, r);
+  g_object_unref(r);
+  g_object_unref(s);
+}
+
+// One "bytes=a-b" / "bytes=a-" / "bytes=-n" range against a file of `size`
+// bytes; anything else (several ranges, other units) means the whole file.
+struct ByteRange {
+  gint64 start = 0, end = -1;   // inclusive
+  bool partial = false;
+  bool unsatisfiable = false;   // answer 416 "bytes */size"
+};
+
+static ByteRange parse_range(const std::string& range, gint64 size) {
+  ByteRange r;
+  r.end = size - 1;
+  if (range.rfind("bytes=", 0) != 0 || range.find(',') != std::string::npos) return r;
+  std::string spec = range.substr(6);
+  size_t dash = spec.find('-');
+  if (dash == std::string::npos) return r;
+  std::string a = spec.substr(0, dash), b = spec.substr(dash + 1);
+  if (a.empty() && !b.empty()) {
+    r.start = std::max<gint64>(0, size - g_ascii_strtoll(b.c_str(), nullptr, 10));
+  } else {
+    r.start = g_ascii_strtoll(a.c_str(), nullptr, 10);
+    if (!b.empty()) r.end = std::min<gint64>(g_ascii_strtoll(b.c_str(), nullptr, 10), size - 1);
+  }
+  r.partial = true;
+  r.unsatisfiable = r.start > r.end || r.start >= size || r.start < 0;
+  return r;
+}
+
+static void app_stream(WebKitURISchemeRequest* req, const std::string& file,
+                       gint64 size, const std::string& range, bool sandbox) {
+  ByteRange br = parse_range(range, size);
+  gint64 start = br.start, end = br.end;
+  bool partial = br.partial;
+  SoupMessageHeaders* h = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+  soup_message_headers_append(h, "Accept-Ranges", "bytes");
+  soup_message_headers_append(h, "Cache-Control", "no-cache");
+  if (sandbox) soup_message_headers_append(h, "Content-Security-Policy", "sandbox");
+  if (br.unsatisfiable) {
+    std::string cr = "bytes */" + std::to_string(size);
+    soup_message_headers_append(h, "Content-Range", cr.c_str());
+    GInputStream* s = g_memory_input_stream_new();
+    WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, 0);
+    webkit_uri_scheme_response_set_status(r, 416, nullptr);
+    webkit_uri_scheme_response_set_http_headers(r, h);  // takes ownership
+    webkit_uri_scheme_request_finish_with_response(req, r);
+    g_object_unref(r);
+    g_object_unref(s);
+    return;
+  }
+  gint64 len = size > 0 ? end - start + 1 : 0;
+  GFile* gf = g_file_new_for_path(file.c_str());
+  GError* err = nullptr;
+  GFileInputStream* in = g_file_read(gf, nullptr, &err);
+  g_object_unref(gf);
+  if (!in) {
+    soup_message_headers_unref(h);
+    webkit_uri_scheme_request_finish_error(req, err);
+    g_clear_error(&err);
+    return;
+  }
+  GInputStream* body = G_INPUT_STREAM(in);
+  if (start > 0) g_seekable_seek(G_SEEKABLE(in), start, G_SEEK_SET, nullptr, nullptr);
+  if (partial && end < size - 1) {
+    // A bounded range ends before EOF: hand WebKit exactly those bytes.
+    gchar* buf = (gchar*)g_malloc(len > 0 ? (gsize)len : 1);
+    gsize got = 0;
+    g_input_stream_read_all(body, buf, (gsize)len, &got, nullptr, nullptr);
+    g_object_unref(in);
+    body = g_memory_input_stream_new_from_data(buf, (gssize)got, g_free);
+    len = (gint64)got;
+  }
+  if (partial) {
+    std::string cr = "bytes " + std::to_string(start) + "-" + std::to_string(start + len - 1) +
+                     "/" + std::to_string(size);
+    soup_message_headers_append(h, "Content-Range", cr.c_str());
+  }
+  std::string mime = app_mime(file);
+  soup_message_headers_append(h, "Content-Type", mime.c_str());
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(body, len);
+  webkit_uri_scheme_response_set_status(r, partial ? 206 : 200, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, mime.c_str());
+  webkit_uri_scheme_response_set_http_headers(r, h);  // takes ownership
+  webkit_uri_scheme_request_finish_with_response(req, r);
+  g_object_unref(r);
+  g_object_unref(body);
+}
+
+static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
+  std::string who, accept, range;
+#if WEBKIT_CHECK_VERSION(2, 36, 0)
+  if (SoupMessageHeaders* rh = webkit_uri_scheme_request_get_http_headers(req)) {
+    if (const char* o = soup_message_headers_get_one(rh, "Origin")) who = o;
+    if (const char* a = soup_message_headers_get_one(rh, "Accept")) accept = a;
+    if (const char* g = soup_message_headers_get_one(rh, "Range")) range = g;
+  }
+#endif
+  if (who.empty()) {
+    WebKitWebView* wv = webkit_uri_scheme_request_get_web_view(req);
+    who = origin_from_uri(wv ? webkit_web_view_get_uri(wv) : nullptr);
+  }
+  const char* uri = webkit_uri_scheme_request_get_uri(req);
+  std::string host;
+  if (GUri* u = uri ? g_uri_parse(uri, G_URI_FLAGS_NONE, nullptr) : nullptr) {
+    if (const char* hh = g_uri_get_host(u)) host = hh;
+    g_uri_unref(u);
+  }
+  for (auto& c : host) c = (char)g_ascii_tolower(c);
+  if (host != "localhost" || who != TINY_APP_ORIGIN) {
+    fprintf(stderr, "tinyjs: app:// refused %s for %s (not the app's own pages)\n",
+            uri ? uri : "", who.c_str());
+    app_finish_status(req, 403, "app://: not the app's own pages");
+    return;
+  }
+  // The path as sent (percent-encoded); an escaped NUL or '/' inside a
+  // segment makes g_uri_unescape_string fail, which is a 400.
+  const char* raw = webkit_uri_scheme_request_get_path(req);
+  char* dec = g_uri_unescape_string(raw && *raw ? raw : "/", "/");
+  if (!dec) {
+    app_finish_status(req, 400, "bad path");
+    return;
+  }
+  std::string path = dec;
+  g_free(dec);
+  bool tiny_file = path.rfind("/__tiny/file/", 0) == 0;
+  if (tiny_file && accept.find("text/html") != std::string::npos) {
+    app_finish_status(req, 403, "tiny.fileURL: not loadable as a page");
+    return;
+  }
+  struct stat st;
+  std::string f = app_lookup(path, &st, true);
+  if (f.empty()) {
+    app_finish_status(req, 404, tiny_file ? "tiny.fileURL: no such file" : "Not found");
+    return;
+  }
+  app_stream(req, f, st.st_size, range, tiny_file);
+}
+
+// ------------------------------------------ app:// media over loopback ---
+// WebKitGTK's GStreamer player only loads http(s) and blob: URLs through
+// WebKit's loader. Any other scheme fails with MEDIA_ERR_SRC_NOT_SUPPORTED
+// before a request is made (WebKitGTK 2.52, measured 2026-11-30), so
+// <video>/<audio> can't play from app:// at all. With pageOrigin "app" this
+// server serves the same files at http://127.0.0.1:<port>/<secret>/<path>,
+// and tiny.js points the app page's media elements there
+// (TODO-page-origin.md, "Linux media"). Rules:
+//  - the secret (128 random bits) is the gate. Only app://localhost top
+//    documents are told it (make_ucm); remote pages and iframes never are;
+//  - Host must be our own 127.0.0.1:<port> (DNS rebinding); an Origin
+//    header must be app://localhost (crossorigin media, for Web Audio); a
+//    document load (Accept: text/html) is refused;
+//  - only what a media element plays: audio/*, video/*, application/ogg,
+//    application/octet-stream. Never anything a browser would render or run;
+//  - GET/HEAD, one byte range, streamed from the file in chunks (no copy of
+//    the whole file, no mmap a truncated file could SIGBUS);
+//    ACAO app://localhost, nosniff, CSP sandbox.
+// (g_media_srv / _host / _secret / _base are declared above make_ucm.)
+
+static void media_srv_status(SoupServerMessage* msg, guint code, const char* text) {
+  soup_server_message_set_status(msg, code, nullptr);
+  soup_server_message_set_response(msg, "text/plain; charset=utf-8", SOUP_MEMORY_COPY,
+                                   text, strlen(text));
+}
+
+static bool media_playable_mime(const std::string& m) {
+  return m.rfind("audio/", 0) == 0 || m.rfind("video/", 0) == 0 ||
+         m == "application/ogg" || m == "application/octet-stream";
+}
+
+// One response body, fed to libsoup a chunk at a time as each is written.
+struct MediaSend {
+  int fd = -1;
+  gint64 pos = 0, left = 0;
+  bool done = false;
+};
+
+static void media_send_next(SoupServerMessage* msg, gpointer data) {
+  MediaSend* s = (MediaSend*)data;
+  if (s->done) return;
+  SoupMessageBody* body = soup_server_message_get_response_body(msg);
+  if (s->left > 0) {
+    gsize want = (gsize)std::min<gint64>(s->left, 256 * 1024);
+    char* buf = (char*)g_malloc(want);
+    ssize_t got = pread(s->fd, buf, want, (off_t)s->pos);
+    if (got > 0) {
+      soup_message_body_append_take(body, (guchar*)buf, (gsize)got);
+      s->pos += got;
+      s->left -= got;
+    } else {
+      g_free(buf);
+      s->left = 0;  // file shrank under us: end early (libsoup drops the connection)
+    }
+  }
+  if (s->left <= 0) {
+    s->done = true;
+    soup_message_body_complete(body);
+  }
+}
+
+static void media_srv_cb(SoupServer*, SoupServerMessage* msg, const char*, GHashTable*,
+                         gpointer) {
+  const char* method = soup_server_message_get_method(msg);
+  bool head = !strcmp(method, "HEAD");
+  if (!head && strcmp(method, "GET") != 0) {
+    media_srv_status(msg, 405, "GET only");
+    return;
+  }
+  SoupMessageHeaders* rq = soup_server_message_get_request_headers(msg);
+  const char* host = soup_message_headers_get_one(rq, "Host");
+  const char* origin = soup_message_headers_get_one(rq, "Origin");
+  const char* accept = soup_message_headers_get_one(rq, "Accept");
+  const char* range = soup_message_headers_get_one(rq, "Range");
+  GUri* uri = soup_server_message_get_uri(msg);
+  std::string raw = uri && g_uri_get_path(uri) ? g_uri_get_path(uri) : "";
+  // The secret, compared without an early exit.
+  std::string pre = "/" + g_media_secret + "/";
+  unsigned diff = raw.size() > pre.size() ? 0u : 1u;
+  for (size_t i = 0; i < pre.size(); i++)
+    diff |= (unsigned)(unsigned char)(i < raw.size() ? raw[i] : 0) ^ (unsigned char)pre[i];
+  const char* why = nullptr;
+  if (!host || g_media_host != host) why = "wrong Host";
+  else if (diff) why = "wrong secret";
+  else if (origin && strcmp(origin, TINY_APP_ORIGIN) != 0) why = "foreign Origin";
+  else if (accept && strstr(accept, "text/html")) why = "document load";
+  if (why) {
+    fprintf(stderr, "tinyjs: app:// media server refused a request (%s%s%s)\n", why,
+            origin ? ", Origin " : "", origin ? origin : "");
+    media_srv_status(msg, 403, "forbidden");
+    return;
+  }
+  // The rest of the path, percent-encoded as sent, then decoded as app://
+  // decodes it (a '/' or NUL escaped inside a segment is a 400).
+  char* dec = g_uri_unescape_string(raw.c_str() + pre.size() - 1, "/");
+  if (!dec) {
+    media_srv_status(msg, 400, "bad path");
+    return;
+  }
+  std::string path = dec;
+  g_free(dec);
+  struct stat st;
+  std::string f = app_lookup(path, &st, false);
+  if (f.empty()) {
+    media_srv_status(msg, 404, "Not found");
+    return;
+  }
+  std::string mime = app_mime(f);
+  if (!media_playable_mime(mime)) {
+    fprintf(stderr, "tinyjs: app:// media server refused %s (%s is not a media type)\n",
+            path.c_str(), mime.c_str());
+    media_srv_status(msg, 403, "not a media type");
+    return;
+  }
+  int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0 || fstat(fd, &st) != 0) {
+    if (fd >= 0) close(fd);
+    media_srv_status(msg, 404, "Not found");
+    return;
+  }
+  gint64 size = st.st_size;
+  ByteRange br = parse_range(range ? range : "", size);
+  SoupMessageHeaders* rs = soup_server_message_get_response_headers(msg);
+  soup_message_headers_replace(rs, "Access-Control-Allow-Origin", TINY_APP_ORIGIN);
+  soup_message_headers_replace(rs, "Vary", "Origin");
+  soup_message_headers_replace(rs, "Accept-Ranges", "bytes");
+  soup_message_headers_replace(rs, "Cache-Control", "no-cache");
+  soup_message_headers_replace(rs, "X-Content-Type-Options", "nosniff");
+  soup_message_headers_replace(rs, "Content-Security-Policy", "sandbox");
+  if (br.unsatisfiable) {
+    close(fd);
+    std::string cr = "bytes */" + std::to_string(size);
+    soup_message_headers_replace(rs, "Content-Range", cr.c_str());
+    media_srv_status(msg, 416, "range not satisfiable");
+    return;
+  }
+  gint64 len = size > 0 ? br.end - br.start + 1 : 0;
+  if (br.partial) {
+    std::string cr = "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) +
+                     "/" + std::to_string(size);
+    soup_message_headers_replace(rs, "Content-Range", cr.c_str());
+  }
+  soup_message_headers_set_content_type(rs, mime.c_str(), nullptr);
+  soup_message_headers_set_encoding(rs, SOUP_ENCODING_CONTENT_LENGTH);
+  soup_message_headers_set_content_length(rs, len);
+  soup_server_message_set_status(msg, br.partial ? 206 : 200, nullptr);
+  SoupMessageBody* body = soup_server_message_get_response_body(msg);
+  soup_message_body_set_accumulate(body, FALSE);
+  if (head || len == 0) {
+    close(fd);
+    soup_message_body_complete(body);
+    return;
+  }
+  MediaSend* s = new MediaSend;
+  s->fd = fd;
+  s->pos = br.start;
+  s->left = len;
+  g_signal_connect(msg, "wrote-chunk", G_CALLBACK(media_send_next), s);
+  g_signal_connect(msg, "finished", G_CALLBACK(+[](SoupServerMessage*, gpointer d) {
+    MediaSend* s = (MediaSend*)d;
+    close(s->fd);
+    delete s;
+  }), s);
+  media_send_next(msg, s);
+}
+
+// Starts the server; on any failure media stays broken as before (logged).
+static void media_srv_start() {
+  unsigned char rnd[16];
+  if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) {
+    fprintf(stderr, "tinyjs: no randomness for the app:// media server; media from app:// won't play\n");
+    return;
+  }
+  char hex[33];
+  for (size_t i = 0; i < sizeof rnd; i++) snprintf(hex + 2 * i, 3, "%02x", rnd[i]);
+  SoupServer* s = soup_server_new("server-header", nullptr, nullptr);
+  soup_server_add_handler(s, nullptr, media_srv_cb, nullptr, nullptr);
+  GError* err = nullptr;
+  if (!soup_server_listen_local(s, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &err)) {
+    fprintf(stderr, "tinyjs: app:// media server: %s; media from app:// won't play\n",
+            err ? err->message : "listen failed");
+    g_clear_error(&err);
+    g_object_unref(s);
+    return;
+  }
+  GSList* uris = soup_server_get_uris(s);
+  int port = uris ? g_uri_get_port((GUri*)uris->data) : -1;
+  g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+  if (port <= 0) {
+    g_object_unref(s);
+    return;
+  }
+  g_media_srv = s;
+  g_media_secret = hex;
+  g_media_host = "127.0.0.1:" + std::to_string(port);
+  g_media_base = "http://" + g_media_host + "/" + g_media_secret;
 }
 
 // --------------------------------------------------------------- chrome -----
@@ -6194,6 +6682,11 @@ static void load_target_into(WebKitWebView* wv, const std::string& target) {
     webkit_web_view_load_uri(wv, target.c_str());
     return;
   }
+  std::string au = app_uri_for(target);
+  if (!au.empty()) {
+    webkit_web_view_load_uri(wv, au.c_str());
+    return;
+  }
   char* uri = g_filename_to_uri(target.c_str(), nullptr, nullptr);
   if (uri) {
     webkit_web_view_load_uri(wv, uri);
@@ -6449,7 +6942,8 @@ static void nav_event(WebKitWebView* wv, const char* kind, const char* url,
   // Internal schemes stay off the wire (tiny-media, popup setup noise);
   // file/http(s)/about:blank are the app's actual documents.
   if (!u.empty() && u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0 &&
-      u.rfind("file://", 0) != 0 && u != "about:blank")
+      u.rfind("file://", 0) != 0 && u != "about:blank" &&
+      !(g_app_origin && u.rfind("app://", 0) == 0))
     return;
   std::string j = "{\"window\":" + json_escape(tiny_winid_for_wv(wv)) +
                   ",\"kind\":\"" + kind + "\",\"url\":" + json_escape(u);
@@ -6731,6 +7225,8 @@ static bool other_scheme(const char* u) {
                                "blob", "javascript", "tiny-media"};
   for (const char* m : mine)
     if (sch == m) return false;
+  // pageOrigin "app": the app's own pages, never handed to the OS.
+  if (g_app_origin && sch == "app") return false;
   return true;
 }
 
@@ -8015,6 +8511,28 @@ int main(int argc, char** argv) {
   // before any webview exists
   webkit_web_context_register_uri_scheme(webkit_web_context_get_default(),
       "tiny-media", media_scheme_cb, nullptr, nullptr);
+
+  // pageOrigin "app" (#123): serve the main page's folder at
+  // app://localhost/. Secure (WebGPU, clipboard, getUserMedia need a secure
+  // context) and CORS-enabled (WebKitGTK refuses fetch() on a scheme that
+  // isn't); the handler itself only answers app://localhost.
+  if (const char* po = getenv("TINYJS_PAGE_ORIGIN"); po && !strcmp(po, "app") &&
+      !g_target_is_url && !g_target.empty()) {
+    std::string f = real_path(g_target);
+    if (!f.empty()) {
+      g_app_root = f.substr(0, f.rfind('/'));
+      if (g_app_root.empty()) g_app_root = "/";
+      g_app_origin = true;
+      WebKitWebContext* ctx = webkit_web_context_get_default();
+      webkit_web_context_register_uri_scheme(ctx, "app", app_scheme_cb, nullptr, nullptr);
+      WebKitSecurityManager* sm = webkit_web_context_get_security_manager(ctx);
+      webkit_security_manager_register_uri_scheme_as_secure(sm, "app");
+      webkit_security_manager_register_uri_scheme_as_cors_enabled(sm, "app");
+      // <video>/<audio> can't load a custom scheme here; serve them over
+      // loopback instead (media_srv_cb). Before the first make_ucm.
+      media_srv_start();
+    }
+  }
 
   // Browser affordances config (TODO-site-wrapper.md). Linux is spawn-mode
   // always, so the env is the whole story — same as Windows.
