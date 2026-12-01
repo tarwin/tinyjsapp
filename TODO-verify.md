@@ -30,14 +30,32 @@ macOS 27.2 arm64, 2026-11-30 (seen):
       no-cors `<script>` loads (accepted, see TODO-page-origin.md)
 - [x] an existing `file://` app (test/win-open-hidden) unchanged
 
-Linux (written, never compiled — no Docker/VM on the day):
-- [ ] compiles on the 22.04 CI image (webkit2gtk-4.1)
-- [ ] test/page-origin dev: all PASS; in particular `isSecureContext`,
-      `fetch()` on app:// (needs the cors-enabled registration), Range 206
-      through webkit_uri_scheme_response, module scripts' content type
-- [ ] built app (spawn env, not plist): same
-- [ ] hostile window + iframe: refused as on macOS
-- [ ] `<video>` from app:// seeks (bounded and open-ended ranges)
+Linux, Ubuntu 24.04 arm64 VM, WebKitGTK 2.52.6, Wayland session, 2026-11-30 (seen):
+- [x] compiles on 22.04 (arm64 container, g++-12, webkit2gtk-4.1 2.50.4,
+      setup.sh's defines): clean, GLIBC floor 2.34. x86_64 CI leg not run.
+- [x] test/page-origin dev: 26 PASS, no FAIL. `isSecureContext` true,
+      cors `fetch()` on app://, Range 206, module script content type,
+      wasm streaming, SPA fallback + pushState reload, symlink and %2e%2e
+      escapes, fileURL (403 as a document), win.open sub page.
+      `navigator.gpu` absent (INFO; WebKitGTK has no WebGPU)
+- [x] built app (`tinyjs build` → dist/pageorigin): same, plus the
+      escape.json INFO line as on the packaged mac app
+- [x] hostile window + iframe: same split as macOS. Window: every app://
+      request refused (stderr names 5). Iframe: cors fetch refused, no-cors
+      `<script>` loads
+- [x] byte ranges through fetch: `bytes=100-`, `bytes=-50`, `bytes=0-0` →
+      206 with the right Content-Range; past EOF → 416 `bytes */N`
+- [ ] **FAILS: `<video>` / `<audio>` with an app:// src (and
+      `tiny.fileURL` on an app page) don't play at all.** MEDIA_ERR 4,
+      `MediaPlayerPrivateGStreamer … loadingFailed: FormatError` within
+      ~10 ms; the scheme handler never sees a request. WebKitGTK's
+      GStreamer player only routes http(s)/blob through WebKit's loader
+      (webkitwebsrc); any other scheme goes to playbin, which has no `app:`
+      source. Controls in the same run: the same .webm from a blob: URL on
+      the app:// page plays and seeks (3 seeks + play), and the same page
+      as a `file://` app plays/seeks both the relative src and fileURL.
+      Not fixed: needs a design call (see TODO-page-origin.md)
+- [x] an existing `file://` app unchanged (the control above)
 
 Windows 11 arm64 (launcher x64 via WinLibs g++, emulated), 2026-11-30 (seen).
 Two launcher bugs found and fixed on the way, both in launcher-win.cc:
