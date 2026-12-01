@@ -26,6 +26,7 @@ const rep = (k, v) => fetch('/report?' + new URLSearchParams({ ctx: new URLSearc
   s.onerror = () => rep('script', 'error');
   s.src = 'app://localhost/lib/mod.js';
   document.head.appendChild(s);
+  rep('media-base', typeof window.__TINY_MEDIA_BASE);
 })();
 </script>`;
 let server = null;
@@ -68,6 +69,9 @@ export const api = {
     check(win.length && !leaked(win), 'remote window cannot read app:// files with fetch');
     check(win.length && win.every((r) => !/loaded|type opaque status 0|type basic/.test(r.v) || r.k === 'nocors-fetch'),
       'remote window loads nothing from app:// (img/script)');
+    const base = evilReports.filter((r) => r.k === 'media-base');
+    check(base.length === 2 && base.every((r) => r.v === 'undefined'),
+      'remote window and iframe are not told the Linux media server (' + base.map((r) => r.ctx + ':' + r.v).join(' ') + ')');
     out('INFO', 'done');
   },
 };

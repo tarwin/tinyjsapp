@@ -1356,4 +1356,94 @@
       })
       .catch(() => {});
   }
+
+  // pageOrigin "app" on Linux (#123). WebKitGTK's media stack can't load a
+  // custom scheme at all (MEDIA_ERR_SRC_NOT_SUPPORTED before any request), so
+  // the launcher serves the same files on a loopback port behind a per-run
+  // secret and tells only app://localhost top documents where
+  // (__TINY_MEDIA_BASE; absent everywhere else, so this is a no-op on macOS,
+  // Windows, file:// pages and remote pages). Media src values that resolve
+  // to app://localhost are pointed there: property and setAttribute writes,
+  // new Audio(url), and elements the parser or innerHTML makes (a
+  // MutationObserver). `src` reads back the app:// URL that was set;
+  // currentSrc shows the loopback one. crossorigin defaults to "anonymous"
+  // so Web Audio can tap them (the server answers ACAO app://localhost).
+  (() => {
+    let base = null;
+    try { if (location.protocol === 'app:') base = window.__TINY_MEDIA_BASE || null; } catch {}
+    if (!base) return;
+    const isMedia = (el) => el instanceof HTMLMediaElement || el instanceof HTMLSourceElement;
+    const toLoopback = (v) => {
+      if (v == null || v === '') return null;
+      let u;
+      try { u = new URL(String(v), document.baseURI); } catch { return null; }
+      if (u.protocol !== 'app:' || u.host !== 'localhost') return null;
+      return { url: u.href, mapped: base + u.pathname + u.search + u.hash };
+    };
+    const asSet = new WeakMap(); // element -> { url, mapped }
+    const setAttr = Element.prototype.setAttribute;
+    const prep = (el, m) => {
+      asSet.set(el, m);
+      const media = el instanceof HTMLMediaElement ? el
+        : el.parentElement instanceof HTMLMediaElement ? el.parentElement : null;
+      if (media && !media.hasAttribute('crossorigin')) setAttr.call(media, 'crossorigin', 'anonymous');
+    };
+    for (const proto of [HTMLMediaElement.prototype, HTMLSourceElement.prototype]) {
+      const d = Object.getOwnPropertyDescriptor(proto, 'src');
+      if (!d || !d.get || !d.set) continue;
+      Object.defineProperty(proto, 'src', {
+        configurable: true, enumerable: d.enumerable,
+        get() {
+          const m = asSet.get(this);
+          return m && this.getAttribute('src') === m.mapped ? m.url : d.get.call(this);
+        },
+        set(v) {
+          const m = toLoopback(v);
+          if (m) { prep(this, m); d.set.call(this, m.mapped); } else d.set.call(this, v);
+        },
+      });
+    }
+    Element.prototype.setAttribute = function setAttribute(name, value) {
+      if (isMedia(this) && String(name).toLowerCase() === 'src') {
+        const m = toLoopback(value);
+        if (m) { prep(this, m); return setAttr.call(this, name, m.mapped); }
+      }
+      return setAttr.call(this, name, value);
+    };
+    // new Audio(url) sets its src natively, past both hooks above.
+    const NativeAudio = window.Audio;
+    const Audio = function Audio(src) {
+      if (!new.target) throw new TypeError("Failed to construct 'Audio': Please use the 'new' operator");
+      const a = new NativeAudio();
+      if (src !== undefined) a.src = src;
+      return a;
+    };
+    Audio.prototype = NativeAudio.prototype;
+    window.Audio = Audio;
+    // Markup: the parser and innerHTML set attributes directly. Media loading
+    // starts from a task, after this microtask, so the rewrite lands first; a
+    // <video> whose <source> children changed reloads only if it has nothing
+    // loaded yet (never interrupting playback).
+    const fix = (el, reload) => {
+      if (!isMedia(el)) return;
+      const m = toLoopback(el.getAttribute('src'));
+      if (!m) return;
+      prep(el, m);
+      setAttr.call(el, 'src', m.mapped);
+      const p = el instanceof HTMLSourceElement ? el.parentElement : null;
+      if (p instanceof HTMLMediaElement && !p.hasAttribute('src') && p.readyState === 0) reload.add(p);
+    };
+    new MutationObserver((recs) => {
+      const reload = new Set();
+      for (const r of recs) {
+        if (r.type === 'attributes') { fix(r.target, reload); continue; }
+        for (const n of r.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          fix(n, reload);
+          if (n.querySelectorAll) for (const c of n.querySelectorAll('video,audio,source')) fix(c, reload);
+        }
+      }
+      for (const p of reload) p.load();
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+  })();
 })();

@@ -46,6 +46,48 @@ if (phase === '1') {
   const sub = await tryf(async () => (await fetch('/sub/')).status);
   check(sub === 404 || sub === 200, 'directory without index.html (' + sub + ')');
 
+  // <audio> from app:// (on Linux it rides the loopback media server): plays,
+  // seeks, and a Web Audio tap hears it (tone.ogg is a 440 Hz sine at 0.5;
+  // its duration is an Ogg estimate, 2.5-3.0 s).
+  const au = await tryf(async () => {
+    const a = document.createElement('audio');
+    a.src = 'tone.ogg';
+    a.loop = true;
+    document.body.appendChild(a);
+    const ev = (e) => new Promise((res, rej) => {
+      a.addEventListener(e, res, { once: true });
+      a.addEventListener('error', () => rej(new Error('media error ' + a.error?.code)), { once: true });
+      setTimeout(() => rej(new Error(e + ' timed out')), 8000);
+    });
+    if (a.readyState < 1) await ev('loadedmetadata');
+    const seeked = ev('seeked');
+    a.currentTime = 2;
+    await seeked;
+    const ctx = new AudioContext();
+    const an = ctx.createAnalyser();
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    ctx.createMediaElementSource(a).connect(an);
+    an.connect(mute).connect(ctx.destination);
+    await ctx.resume();
+    await a.play();
+    await new Promise((r) => setTimeout(r, 1000));
+    const buf = new Float32Array(an.fftSize);
+    an.getFloatTimeDomainData(buf);
+    a.pause();
+    let peak = 0;
+    for (const v of buf) peak = Math.max(peak, Math.abs(v));
+    return 'dur ' + a.duration.toFixed(1) + ' src ' + a.src + ' peak ' + peak.toFixed(2);
+  });
+  check(/^dur [0-9.]+ src app:\/\/localhost\/tone\.ogg peak 0\.[3-6]/.test(au), '<audio> from app:// plays, seeks, Web Audio hears it (' + au + ')');
+  const na = await tryf(() => new Promise((res) => {
+    const a = new Audio('/tone.ogg');
+    a.onloadedmetadata = () => res('ok ' + a.duration.toFixed(1));
+    a.onerror = () => res('error ' + a.error?.code);
+    setTimeout(() => res('timeout'), 8000);
+  }));
+  check(/^ok /.test(na), 'new Audio("/tone.ogg") loads (' + na + ')');
+
   localStorage.setItem('po', 'kept');
   check(localStorage.getItem('po') === 'kept', 'localStorage works');
 

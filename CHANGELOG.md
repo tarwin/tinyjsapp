@@ -15,7 +15,10 @@ https://tinyjs.app/changelog.
   (module scripts, `application/wasm`) and byte ranges. `tiny.fileURL`
   returns `app://localhost/__tiny/file/…` URLs on such pages. Only the
   app's own pages can read from it; remote pages and remote iframes are
-  refused. Switching an existing app over starts it with empty
+  refused. On Linux, `<video>` and `<audio>` sources are served from a
+  private `127.0.0.1` address that only the app's own pages know, because
+  WebKitGTK can't play media from a custom scheme; `src` still reads back
+  the `app://` URL. Switching an existing app over starts it with empty
   `localStorage` and IndexedDB, because the origin changes. Default stays
   `"file"`.
 

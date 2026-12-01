@@ -461,6 +461,10 @@ audio.src = tiny.fileURL(path);  // file:// URL for a disk path — ALWAYS this,
 // file:// media loads only under the frontend dir by default — widen with
 // "readAccess": true | "/path" in tinyjs.json. macOS: a path on ANOTHER disk
 // than the page (/Volumes/…) comes back as tiny-media://file/… (0.70.2+).
+// "pageOrigin": "app" pages: app://localhost/__tiny/file/<path> on every OS.
+// Linux plays <audio>/<video> from a private 127.0.0.1 address instead (set
+// src as usual, tiny.js rewrites it; a page CSP needs media-src
+// http://127.0.0.1:*). Media in iframes isn't rewritten.
 await tiny.app.paths();   // { home, data, cache, logs, temp, downloads,
                           //   desktop, documents, resources, executables } — per-OS correct; backend
                           //   twin: await app.paths() (same shape). data/cache/logs

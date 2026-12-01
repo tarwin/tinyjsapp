@@ -8,11 +8,13 @@ lists its own checks. The page reloads itself once (phase 2 checks a
 Covers: the main page at `app://localhost/`, `location.origin`,
 `isSecureContext`, module imports, the `../shared/` fallback, JS/wasm MIME
 types, byte ranges, 404 vs the SPA fallback, symlink and `%2e%2e` escapes,
-`tiny.fileURL` (served under `/__tiny/file/`, never as a document), a
+`tiny.fileURL` (served under `/__tiny/file/`, never as a document), `<audio>`
+and `new Audio()` from app:// with a Web Audio level check (on Linux through
+the loopback media server), a
 `win.open` page at `app://localhost/sub/page.html`, and two hostile
 contexts served from a loopback server (an iframe inside the app's page,
 and a window whose main frame is that server) trying to read the app's
-files.
+files (and, on Linux, that neither is told the media server's secret).
 
 Known and accepted: the remote iframe INSIDE the app's own page can load
 app:// files as no-cors subresources (an `<img>`, a `<script>`); it can't

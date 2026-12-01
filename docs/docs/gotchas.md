@@ -39,6 +39,8 @@ tjs.spawn(argv, { stdout: 'ignore', stderr: 'ignore' });
 
 ## Linux {#linux}
 
+**With [`"pageOrigin": "app"`](./config#pageOrigin), media plays from `127.0.0.1`.** WebKitGTK can't play `<audio>` or `<video>` from a custom scheme, so tinyjs serves them from a private loopback address and rewrites their `src` for you. A Content Security Policy on the page has to allow it: `media-src 'self' http://127.0.0.1:*`. Media inside an iframe isn't rewritten.
+
 **Web Audio crackles.** Audio sent to `ctx.destination` under WebKitGTK is rendered on a normal-priority thread and stutters under load. That's measured, not theoretical, and it's why tinyjs has native [audio filters](./audio) and [sound effects](./sampler) instead of relying on Web Audio there.
 
 **Wayland limits what an app can do** with windows and input: no placing windows yourself (see [`windowPlacement`](./config#windowPlacement)), global hotkeys through a system prompt ([hotkeys](./hotkeys)), and no global cursor position without permission ([window](./window#cursor)).

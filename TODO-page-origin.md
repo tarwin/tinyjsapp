@@ -2,7 +2,9 @@
 
 Planned 2026-11-30. Status: implemented on `feat/123-page-origin`; macOS
 verified (dev + packaged), Windows verified (dev + packaged, x64 launcher;
-two launcher fixes, see TODO-verify.md), Linux written but not compiled. Per-OS ticks in TODO-verify.md.
+two launcher fixes, see TODO-verify.md), Linux verified (dev + built,
+arm64; `<video>`/`<audio>` needed a loopback media server, "Linux media"
+below). Per-OS ticks in TODO-verify.md.
 
 ## Why
 
@@ -88,6 +90,47 @@ Decided against:
   so status and headers can be set (needs WebKitGTK ≥ 2.36; check the
   22.04 floor).
 
+#### Linux media (loopback server) — security code
+WebKitGTK's GStreamer player loads only http(s) and blob: URLs through
+WebKit's loader; for any other scheme it fails with
+MEDIA_ERR_SRC_NOT_SUPPORTED (`MediaPlayerPrivateGStreamer … FormatError`)
+before a request is made. Measured on 2.52.6, 2026-11-30: `<video>`,
+`<audio>` and `tiny.fileURL` media on an app:// page never reached the
+scheme handler, while a blob: of the same file played and seeked. So no
+scheme-handler or GStreamer-plugin fix exists; the launcher serves media
+over loopback instead (`media_srv_*` in launcher-linux.cc, `pageOrigin:
+"app"` only, Linux only, automatic):
+- libsoup `SoupServer` on 127.0.0.1:<random port>; every path starts with a
+  per-run 128-bit secret from getrandom (`/<secret>/v.webm`,
+  `/<secret>/__tiny/file/<abs>`). Same lookup as app:// (`app_lookup`)
+  minus the SPA fallback.
+- Who learns the secret: a document-start user script, top frame only,
+  allow-listed to `app://localhost/*`, which also checks `location.origin`
+  itself before defining `window.__TINY_MEDIA_BASE` (non-writable). Remote
+  windows and remote iframes inside the app page never get it (measured,
+  test/page-origin).
+- The server refuses (403, logged): the wrong secret (compared without an
+  early exit), a Host other than its own `127.0.0.1:<port>` (DNS
+  rebinding), an Origin other than `app://localhost`, `Accept: text/html`,
+  and any type a media element wouldn't play (only audio/*, video/*,
+  application/ogg, application/octet-stream). GET/HEAD only. Responses carry
+  ACAO `app://localhost`, `Vary: Origin`, nosniff and `CSP: sandbox`.
+  Bodies stream from the file 256 KiB at a time (pread on `wrote-chunk`):
+  no whole-file copy, no mmap a truncated file could SIGBUS.
+- tiny.js points media at it: `src` setters on HTMLMediaElement and
+  HTMLSourceElement, `setAttribute('src')`, `new Audio(url)`, and a
+  MutationObserver for markup (parser, innerHTML). Only URLs that resolve to
+  `app://localhost` change; blob:, http(s) and data: are left alone. `src`
+  reads back the app:// URL; `currentSrc` is the loopback one. A media
+  element without `crossorigin` gets `anonymous`, so Web Audio
+  (MediaElementSource) taps it untainted.
+- What the secret grants is no more than the app page already has: it can
+  `fetch(tiny.fileURL(any file))` on app:// anyway.
+- Not covered: media inside an app:// iframe (tiny.js is top-frame only),
+  markup inside shadow roots set without the property/setAttribute paths,
+  and an app CSP whose `media-src` doesn't allow
+  `http://127.0.0.1:*` (docs say so).
+
 ### Windows (WebView2)
 - No custom scheme exists on Windows today (tiny-media is mac/linux only).
 - `ICoreWebView2CustomSchemeRegistration` for `app`:
@@ -164,6 +207,8 @@ hosts, and not other schemes.
   `/index.html`), so a router starts on its `/` route.
 - Responses are text with charset=utf-8 for html/js/css/json, which
   `file://` never declared.
+- Linux media rides a loopback server ("Linux media" above): WebKitGTK's
+  media stack can't load a custom scheme at all.
 - Left for later: COOP/COEP headers, a custom scheme name, Windows
   service workers (unsupported on custom schemes).
 

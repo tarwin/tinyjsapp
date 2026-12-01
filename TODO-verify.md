@@ -32,7 +32,8 @@ macOS 27.2 arm64, 2026-11-30 (seen):
 
 Linux, Ubuntu 24.04 arm64 VM, WebKitGTK 2.52.6, Wayland session, 2026-11-30 (seen):
 - [x] compiles on 22.04 (arm64 container, g++-12, webkit2gtk-4.1 2.50.4,
-      setup.sh's defines): clean, GLIBC floor 2.34. x86_64 CI leg not run.
+      setup.sh's defines): clean, GLIBC floor 2.34; again after the media
+      server (libsoup 3.0.7, -Wall clean). x86_64 CI leg not run.
 - [x] test/page-origin dev: 26 PASS, no FAIL. `isSecureContext` true,
       cors `fetch()` on app://, Range 206, module script content type,
       wasm streaming, SPA fallback + pushState reload, symlink and %2e%2e
@@ -45,16 +46,32 @@ Linux, Ubuntu 24.04 arm64 VM, WebKitGTK 2.52.6, Wayland session, 2026-11-30 (see
       `<script>` loads
 - [x] byte ranges through fetch: `bytes=100-`, `bytes=-50`, `bytes=0-0` →
       206 with the right Content-Range; past EOF → 416 `bytes */N`
-- [ ] **FAILS: `<video>` / `<audio>` with an app:// src (and
-      `tiny.fileURL` on an app page) don't play at all.** MEDIA_ERR 4,
-      `MediaPlayerPrivateGStreamer … loadingFailed: FormatError` within
-      ~10 ms; the scheme handler never sees a request. WebKitGTK's
-      GStreamer player only routes http(s)/blob through WebKit's loader
-      (webkitwebsrc); any other scheme goes to playbin, which has no `app:`
-      source. Controls in the same run: the same .webm from a blob: URL on
-      the app:// page plays and seeks (3 seeks + play), and the same page
-      as a `file://` app plays/seeks both the relative src and fileURL.
-      Not fixed: needs a design call (see TODO-page-origin.md)
+- [x] **`<video>` / `<audio>` from app:// — failed, fixed and seen
+      2026-11-30.** Before: MEDIA_ERR 4, `MediaPlayerPrivateGStreamer …
+      loadingFailed: FormatError` within ~10 ms, no request ever reached the
+      scheme handler (WebKitGTK's GStreamer player loads only http(s)/blob
+      through WebKit). A blob: of the same file played (control). Fix: the
+      loopback media server (TODO-page-origin.md, "Linux media"). After, a
+      37 s .webm seeked 3x and played through each path: property src,
+      setAttribute, parser `<source>`, innerHTML, `tiny.fileURL`; blob:
+      untouched; `new Audio(url)` loads (instanceof Audio and
+      HTMLAudioElement); a MediaElementSource tap of a 0.5 sine read peak
+      0.50-0.51 (crossorigin defaulted to anonymous); `src` reads back the
+      app:// URL, `currentSrc` the loopback one. test/page-origin dev 29 PASS,
+      built 28 PASS (+ the escape.json INFO), 0 FAIL
+- [x] media server probed like a hostile client (curl, live app): 403 for
+      no secret, a wrong one, the secret with no path, the secret plus a
+      char, a foreign Host (rebinding), Origin `http://127.0.0.1:8123` and
+      `null`, `Accept: text/html`, `.html` and `.js` files, `%2e%2e` and
+      `../`; 405 for POST; 404 for a missing file and an SPA route. 200 with
+      `Origin: app://localhost`; 206/416 ranges right; HEAD 200 empty;
+      `Vary: Origin`, nosniff, `CSP: sandbox`; listens on 127.0.0.1 only.
+      `__tiny/file/etc/passwd` is served as octet-stream to a holder of the
+      secret: no wider than the page's own `fetch(tiny.fileURL(...))`
+- [x] the remote window and the remote iframe inside the app page are not
+      told the secret: `typeof __TINY_MEDIA_BASE` is `undefined` in both
+- [ ] native Wayland vs XWayland and an x86_64 build: only this arm64
+      Wayland session was run
 - [x] an existing `file://` app unchanged (the control above)
 
 Windows 11 arm64 (launcher x64 via WinLibs g++, emulated), 2026-11-30 (seen).
