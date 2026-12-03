@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.79.0 — 2026-12-03
 
 - **`tiny.macos.quickLook(paths, { maxWidth, maxHeight })` caps the Quick
   Look panel** (#127). The panel sizes itself to each file, so a large image
