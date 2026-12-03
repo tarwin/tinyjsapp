@@ -84,7 +84,7 @@
         },
         "audioTap": { "type": ["string", "boolean", "null"], "description": "Turns on tiny.audioTap: \"app\" (the app's own audio; true means the same) or \"system\". Without it start() fails with not-declared." },
         "audioTapReason": { "$ref": "#/$defs/optionalString", "description": "macOS: the reason in the audio capture prompt. Default: \"<title> reads audio output for metering and visualization.\"" },
-        "windowPlacement": { "$ref": "#/$defs/optionalBoolean", "description": "On Linux, prefer X11/XWayland for app-controlled window placement." },
+        "windowPlacement": { "$ref": "#/$defs/optionalBoolean", "description": "Linux only: run through X11/XWayland so setPosition/center work under Wayland, which forbids app window placement. Placement always works on macOS and Windows; they ignore this key." },
         "offscreenRescue": { "$ref": "#/$defs/optionalBoolean", "description": "false disables automatic offscreen window recovery." },
         "rememberWindows": { "$ref": "#/$defs/optionalBoolean", "description": "Restore each window's position, size and maximized/fullscreen state per screen layout (main is shown once restored)." },
         "embedHosts": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Extra hostnames tiny.embedURL may frame, on top of YouTube and Vimeo." },

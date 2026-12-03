@@ -203,9 +203,9 @@ When the screens have changed since the last run (a display unplugged), windows 
 
 ### `windowPlacement` {#windowPlacement}
 
-`boolean` · Linux
+`boolean` · Linux only (not needed elsewhere)
 
-`true` if the app places its own windows (`setPosition`, `center`). Wayland doesn't let apps do that, so on Linux this runs the app through X11 (XWayland) when it's available. Does nothing on macOS and Windows.
+Window placement (`setPosition`, `center`) works on every platform except a Linux Wayland session, which doesn't let apps place their own windows. `true` runs the app through X11 (XWayland) there when it's available, so placement works. macOS and Windows always allow placement and ignore this key.
 
 ### `activation` {#activation}
 
