@@ -737,6 +737,12 @@ declare interface TinyCapture {
   height: number;
 }
 
+/** tiny.macos.quickLook() options; sizes are in points, each optional */
+declare interface TinyQuickLookOptions {
+  maxWidth?: number;
+  maxHeight?: number;
+}
+
 declare interface TinyOcrBlock {
   text: string;
   confidence: number;
@@ -1248,8 +1254,10 @@ declare interface Tiny {
      *  resolves the result as a string, null if it isn't text; rejects
      *  with the script error message */
     applescript(source: string): Promise<string | null>;
-    /** Quick Look panel for the path(s); no args closes it */
-    quickLook(paths?: string | string[] | null): Promise<void>;
+    /** Quick Look panel for the path(s); no args closes it. maxWidth /
+     *  maxHeight cap the panel, in points (it otherwise sizes itself to
+     *  each file); full screen is never capped */
+    quickLook(paths?: string | string[] | null, opts?: TinyQuickLookOptions): Promise<void>;
      /** on-device OCR via Vision (accurate mode); box normalized 0..1 */
     ocr(path: string): Promise<TinyOcrResult>;
     /** record a display to an .mp4 (macOS 14+, needs the 'screen' permission;
@@ -1728,7 +1736,10 @@ declare interface TinyApp {
    *  throw on Windows and Linux, except ai.availability() ('unsupported'). */
   macos: {
     applescript(source: string): Promise<string | null>;
-    quickLook(paths?: string | string[] | null): boolean;
+    /** Quick Look panel for the path(s); no args closes it. maxWidth /
+     *  maxHeight cap the panel, in points (it otherwise sizes itself to
+     *  each file); full screen is never capped */
+    quickLook(paths?: string | string[] | null, opts?: TinyQuickLookOptions): boolean;
     /** on-device OCR via Vision (accurate mode); box normalized 0..1 */
     ocr(path: string): Promise<TinyOcrResult>;
     /** record a display to an .mp4 (macOS 14+, needs the 'screen' permission;

@@ -4,6 +4,16 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`tiny.macos.quickLook(paths, { maxWidth, maxHeight })` caps the Quick
+  Look panel** (#127). The panel sizes itself to each file, so a large image
+  could fill most of the screen. With a cap, in points, it is scaled down to
+  fit and keeps its shape, including when the arrow keys move to the next
+  file. Each option is optional and lasts until the next `quickLook()` call.
+  Full screen is never capped. Same options on `app.macos.quickLook` in the
+  backend.
+
 ## 0.78.0 — 2026-11-30
 
 - **`"pageOrigin": "app"` serves the app's pages from `app://localhost/`**

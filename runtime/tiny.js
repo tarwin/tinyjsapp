@@ -776,7 +776,8 @@
       // rejects with the script error. Uses the 'automation' permission.
       applescript: (source) => call('macos.applescript', { source }),
       // Quick Look panel for path(s); quickLook() closes it.
-      quickLook: (paths) => call('macos.quickLook', { paths }),
+      // opts: { maxWidth, maxHeight } caps the panel, in points.
+      quickLook: (paths, opts) => call('macos.quickLook', { paths, opts }),
       // On-device OCR -> { text, blocks: [{ text, confidence, box }] }
       // (box normalized 0..1, top-left origin).
       ocr: (path) => call('macos.ocr', { path }),

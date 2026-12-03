@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Quick Look cap test</title>
+<style>
+  body { font: 14px -apple-system, system-ui, sans-serif; margin: 20px; color: #222; }
+  @media (prefers-color-scheme: dark) { body { background: #1e1e1e; color: #ddd; } }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  fieldset { border: 1px solid #8884; border-radius: 6px; margin: 0 0 12px; }
+  label { display: inline-block; margin: 4px 10px 4px 0; }
+  input[type=number] { width: 70px; }
+  button { margin: 4px 6px 4px 0; padding: 4px 10px; }
+  #files { font-size: 12px; opacity: .8; white-space: pre; max-height: 90px; overflow: auto; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; }
+</style></head>
+<body>
+<h1>Quick Look cap (#127)</h1>
+<fieldset><legend>Cap (points, blank = none)</legend>
+  <label>maxWidth <input id=mw type=number value=500></label>
+  <label>maxHeight <input id=mh type=number value=400></label>
+  <div>
+    <button data-cap="500,400">500×400</button>
+    <button data-cap="300,">width 300</button>
+    <button data-cap=",250">height 250</button>
+    <button data-cap=",">none</button>
+  </div>
+</fieldset>
+<fieldset><legend>Files</legend>
+  <button id=pick>Choose files…</button>
+  <div id=files></div>
+</fieldset>
+<button id=open><b>Open Quick Look</b></button>
+<button id=close>Close</button>
+<p style="font-size:12px;opacity:.8">With the panel open: press ← / → to move between files and check it stays
+inside the cap. Then use the panel's full-screen button: it should fill the screen,
+and leaving full screen should bring it back inside the cap.</p>
+<div id=log></div>
+<script type="module" src="app.js"></script>
+</body></html>

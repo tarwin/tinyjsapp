@@ -40,9 +40,12 @@ Scripting another app needs the user's permission to control it — macOS asks t
 tiny.macos.quickLook('/Users/me/photo.heic');
 tiny.macos.quickLook([a, b, c]);   // the arrow keys move between them
 tiny.macos.quickLook();            // close the panel
+tiny.macos.quickLook(path, { maxWidth: 640, maxHeight: 480 });
 ```
 
 The preview panel Finder shows on the space bar, for one path or a list. Called with nothing (or `null`), it closes the panel if it's open.
+
+The panel sizes itself to each file, so a large image or a long document can fill most of the screen. `maxWidth` and `maxHeight`, in points, cap it. Each is optional, and the panel is scaled down to fit inside them without changing its shape. The cap lasts until the next `quickLook()` call, so leaving the options out removes it. A panel that is already open stays at its current size until the next file is shown. Full screen, which the user picks from the panel, is never capped. The panel is still a separate floating window, not part of your page.
 
 ## text recognition {#ocr}
 

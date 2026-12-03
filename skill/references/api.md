@@ -693,7 +693,7 @@ Full packaging/manifests: references/release.md.
 
 ## macOS-only: tiny.macos.*
 
-`quickLook(path|paths)`, `applescript(src)` ('automation' TCC, in-process),
+`quickLook(path|paths, { maxWidth?, maxHeight? }?)` (cap in points), `applescript(src)` ('automation' TCC, in-process),
 `ocr(png)` (Vision; normalises lookalike glyphs — never string-equal test;
 give edge margin), `recorder.start/stop` (display → H.264 mp4),
 `selectedText()`, `otherWindows()`, `moveWindow(pid, rect)` (Accessibility),
