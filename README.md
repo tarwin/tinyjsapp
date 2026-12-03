@@ -790,6 +790,7 @@ const { language, languages, system, region, timeZone } = await tiny.system.loca
 // an array pages with the arrow keys, no args closes it
 tiny.macos.quickLook('/path/to/photo.heic');
 tiny.macos.quickLook([a, b, c]);   tiny.macos.quickLook();
+tiny.macos.quickLook(path, { maxWidth: 640, maxHeight: 480 });  // cap the panel
 
 // screenshot a display (id from screens(); default primary) — png in the
 // temp dir, you own the file. Needs the 'screen' permission;

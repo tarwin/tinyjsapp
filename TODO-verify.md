@@ -8,6 +8,27 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #127 — Quick Look `maxWidth` / `maxHeight` (`feat/127-quicklook-max-size`, 2026-12-03)
+
+macOS-only (Windows and Linux reject `quickLook` as before). The cap is an
+override of `-setFrame:display:animate:` on QLPreviewPanel
+(launcher-macos.cc, `ql_clamped_setframe`). `maxSize`, `contentMaxSize`
+and the delegate's `windowWillResize:toSize:` were all measured to do
+nothing. If a macOS update makes Quick Look resize some other way, the cap
+just stops applying, so re-run this after major macOS updates.
+
+macOS 27.2 arm64, 2026-12-03 (seen, sizes from CGWindowList):
+- [x] cap 500x400 on a 4000x3000 png → 447x371; HEIC → 386x400 (shape kept)
+- [x] width-only cap 300 → 300x233 (open panel) / 300x310 (fresh open)
+- [x] bad values (-1, 'x') reject with a TypeError message; no opts = no cap
+- [x] arrow keys between files with a cap set stay capped (by hand,
+      test/quicklook-cap). First build re-centred each capped frame and the
+      panel crept down the screen per key; now it keeps Quick Look's
+      top-left corner — 12 file changes, corner fixed at the same point
+- [x] the panel's full-screen button still fills the screen with a cap set
+      (by hand, test/quicklook-cap)
+- [ ] macOS 14 (the floor) — not run
+
 ## #123 — `"pageOrigin": "app"` (`feat/123-page-origin`, 2026-11-30)
 
 The app's pages load from `app://localhost/` instead of `file://`: a

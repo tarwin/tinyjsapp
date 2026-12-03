@@ -199,8 +199,11 @@
 //                         SHARE[@win] <x>\t<y>\t<text>\t<url>\t<path>…
 //                                                    native share sheet
 //                                                    anchored at page coords
-//                         QUICKLOOK [<path>\t…]      Quick Look panel for the
-//                                                    file(s); bare = close
+//                         QUICKLOOK [max:<w>:<h>\t][<path>\t…]
+//                                                    Quick Look panel for the
+//                                                    file(s); bare = close;
+//                                                    max: fits the panel in
+//                                                    w x h points (0 = no cap)
 //                         PICKCOLOR <qid>            system eyedropper; GOT
 //                                                    {ok, color '#rrggbb' |
 //                                                    null on cancel}
@@ -3574,6 +3577,7 @@ static void do_share(webview_t, void *arg) { delete static_cast<ShareReq *>(arg)
 
 struct QLReq {
   std::vector<std::string> paths;
+  double maxW = 0, maxH = 0; // points; 0 = no cap (#127)
 };
 struct CaptureReq {
   std::string qid;
@@ -3596,6 +3600,59 @@ struct CaptureReq {
 
 static TinyQLSource *g_ql_source = nil;
 
+// Size cap for the panel (#127). QLPreviewPanel sizes itself to each item
+// and ignores maxSize/contentMaxSize, and its resizes never reach the
+// delegate's windowWillResize:toSize: — all measured. Every resize it makes
+// goes through -setFrame:display:animate:, so we add an override of that on
+// QLPreviewPanel (not NSWindow) that scales the requested frame down to fit,
+// keeping its shape; with no cap set it passes the frame through untouched.
+// If a later macOS resizes some other way the cap silently stops applying
+// (nothing breaks) — TODO-verify.md has the check.
+static double g_ql_max_w = 0, g_ql_max_h = 0;
+static IMP g_ql_orig_setframe = nullptr;
+static void ql_clamped_setframe(id self, SEL cmd, NSRect r, BOOL display,
+                                BOOL animate) {
+  NSRect c = r;
+  // full screen is the user's explicit ask — never cap it. One scale for
+  // both sides keeps the shape Quick Look picked for the file: capping a
+  // side on its own turned a width-only cap into a 300x1014 sliver.
+  if (!([(NSWindow *)self styleMask] & NSWindowStyleMaskFullScreen) &&
+      r.size.width > 0 && r.size.height > 0) {
+    double k = 1;
+    if (g_ql_max_w > 0) k = std::min(k, g_ql_max_w / r.size.width);
+    if (g_ql_max_h > 0) k = std::min(k, g_ql_max_h / r.size.height);
+    c.size.width = std::floor(r.size.width * k);
+    c.size.height = std::floor(r.size.height * k);
+    // Moving to another file, Quick Look resizes from the panel's current
+    // top-left corner: keep that corner, or re-centring walks the panel
+    // down the screen a little on every arrow key. A fresh placement
+    // (different corner) is centred where Quick Look meant to put it.
+    NSRect cur = [(NSWindow *)self frame];
+    bool sameCorner = std::fabs(r.origin.x - cur.origin.x) < 1 &&
+                      std::fabs(NSMaxY(r) - NSMaxY(cur)) < 1;
+    if (sameCorner) {
+      c.origin.y = NSMaxY(r) - c.size.height;
+    } else {
+      c.origin.x += (r.size.width - c.size.width) / 2;
+      c.origin.y += (r.size.height - c.size.height) / 2;
+    }
+  }
+  ((void (*)(id, SEL, NSRect, BOOL, BOOL))g_ql_orig_setframe)(self, cmd, c,
+                                                              display, animate);
+}
+static void ql_install_clamp() {
+  if (g_ql_orig_setframe) return;
+  SEL sel = @selector(setFrame:display:animate:);
+  Method m = class_getInstanceMethod([QLPreviewPanel class], sel);
+  if (!m) return;
+  g_ql_orig_setframe = method_getImplementation(m);
+  // adds the override on QLPreviewPanel itself; only if the class already
+  // defines its own does it replace that one in place
+  if (!class_addMethod([QLPreviewPanel class], sel, (IMP)ql_clamped_setframe,
+                       method_getTypeEncoding(m)))
+    method_setImplementation(m, (IMP)ql_clamped_setframe);
+}
+
 static void do_quicklook(webview_t, void *arg) {
   QLReq *req = static_cast<QLReq *>(arg);
   @autoreleasepool {
@@ -3611,7 +3668,13 @@ static void do_quicklook(webview_t, void *arg) {
           [QLPreviewPanel sharedPreviewPanel].visible)
         [[QLPreviewPanel sharedPreviewPanel] orderOut:nil];
     } else {
+      g_ql_max_w = req->maxW;
+      g_ql_max_h = req->maxH;
+      if (g_ql_max_w > 0 || g_ql_max_h > 0) ql_install_clamp();
       QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+      // already open at a bigger size: shrink it now, not on the next item
+      if (panel.visible && (g_ql_max_w > 0 || g_ql_max_h > 0))
+        [panel setFrame:panel.frame display:YES animate:NO];
       panel.dataSource = g_ql_source;
       [panel reloadData];
       [panel makeKeyAndOrderFront:nil];
@@ -10186,9 +10249,18 @@ static void sock_read_loop() {
       } else if (line == "QUICKLOOK" || line.rfind("QUICKLOOK ", 0) == 0) {
         QLReq *req = new QLReq;
         if (line.size() > 10)
-          for (auto &p : split_tabs(line.substr(10)))
+          for (auto &p : split_tabs(line.substr(10))) {
+            if (p.rfind("max:", 0) == 0 && req->paths.empty()) {
+              double w = 0, h = 0;
+              if (sscanf(p.c_str() + 4, "%lf:%lf", &w, &h) == 2) {
+                req->maxW = w > 0 ? w : 0;
+                req->maxH = h > 0 ? h : 0;
+              }
+              continue;
+            }
             if (!p.empty())
               req->paths.push_back(wire_unescape(p));
+          }
         launcher_dispatch(g_w, do_quicklook, req);
       } else if (line.rfind("CAPTURE ", 0) == 0) {
         size_t sp = line.find(' ', 8);

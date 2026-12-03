@@ -3136,10 +3136,23 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       },
       // Quick Look (the Finder-spacebar preview panel, no qlmanage spawn).
       // Path or array of paths (arrow keys page through); quickLook() closes.
-      quickLook(paths) {
+      // opts.maxWidth / maxHeight cap the panel, in points (#127).
+      quickLook(paths, opts) {
         appMacosOnly('quickLook');
         const list = paths == null ? [] : [].concat(paths);
-        send('QUICKLOOK' + (list.length ? ' ' + list.map(esc).join('\t') : ''));
+        const dim = (k) => {
+          const v = opts?.[k];
+          if (v == null) return 0;
+          if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)
+            throw new TypeError(`quickLook: ${k} must be a positive number`);
+          return Math.round(v);
+        };
+        const w = dim('maxWidth'), h = dim('maxHeight');
+        // a path that itself reads 'max:…' goes as './max:…' (same file) so
+        // the launcher can't take it for the cap field
+        const fields = list.map((p) => esc(/^max:/.test(String(p)) ? './' + p : p));
+        if (list.length && (w || h)) fields.unshift(`max:${w}:${h}`);
+        send('QUICKLOOK' + (fields.length ? ' ' + fields.join('\t') : ''));
         return true;
       },
       // On-device OCR (Vision, accurate mode) -> { text, blocks: [{ text,
@@ -4185,7 +4198,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     'sound.play': async ({ target }) => app.playSound(target),
     'win.share': async (p, _a, m) => forWin(m).share(p),
     'system.idleTime': async () => app.system.idleTime(),
-    'macos.quickLook': async ({ paths }) => (macosOnly('quickLook'), app.macos.quickLook(paths)),
+    'macos.quickLook': async ({ paths, opts }) => (macosOnly('quickLook'), app.macos.quickLook(paths, opts)),
     'app.captureScreen': async ({ screenId }) => app.captureScreen(screenId),
     'app.pickColor': async () => app.pickColor(),
     'app.mouseTracking.start': async () => mouseTrackingStart(),
