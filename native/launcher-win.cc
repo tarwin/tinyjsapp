@@ -10936,6 +10936,17 @@ static int run(int argc, char **argv) {
   }
 
   webview_set_title(g_w, title.c_str());
+  // Main opens CENTERED, as on macOS ([mw center]) and Linux
+  // (GTK_WIN_POS_CENTER). The webview library creates it at CW_USEDEFAULT —
+  // the shell's cascade spot, top-left on a fresh session — and its first
+  // set_size SHOWS it there, so an app calling app.center() from init flashed
+  // top-left first (#125). Cloak across size + move so the first frame the
+  // user sees is already in place; a start_cloaked window stays cloaked for
+  // the hide below.
+  if (!start_cloaked) {
+    BOOL on = TRUE;
+    DwmSetWindowAttribute(g_hwnd, DWMWA_CLOAK, &on, sizeof(on));
+  }
   // Size so the PAGE gets exactly the declared size, whatever the frame turns
   // out to be. webview_set_size runs AdjustWindowRect for the window's style,
   // but a frameless main window then has those insets taken straight back off
@@ -10954,6 +10965,24 @@ static int run(int argc, char **argv) {
     if (want_w != o.right - o.left || want_h != o.bottom - o.top)
       SetWindowPos(g_hwnd, nullptr, 0, 0, want_w, want_h,
                    SWP_NOMOVE | SWP_NOZORDER);
+    // Center on the monitor the shell put us on (its work area, so the
+    // taskbar is excluded); a window bigger than that pins to its top-left
+    // so the title bar stays reachable.
+    MONITORINFO mi = {sizeof(mi)};
+    if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST),
+                        &mi)) {
+      const RECT &wa = mi.rcWork;
+      LONG x = wa.left + ((wa.right - wa.left) - want_w) / 2;
+      LONG y = wa.top + ((wa.bottom - wa.top) - want_h) / 2;
+      if (x < wa.left) x = wa.left;
+      if (y < wa.top) y = wa.top;
+      SetWindowPos(g_hwnd, nullptr, x, y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+  if (!start_cloaked) {
+    BOOL off = FALSE;
+    DwmSetWindowAttribute(g_hwnd, DWMWA_CLOAK, &off, sizeof(off));
   }
 
   // Window icon from a png (dev: the project's icon.png via TINYJS_ICON;

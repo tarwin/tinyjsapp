@@ -4,6 +4,14 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Windows: the main window opens centred** (#125), as on macOS and Linux.
+  It used to open wherever Windows cascades new windows, often the top-left
+  corner, and calling `app.center()` at startup made it visibly jump. It now
+  appears in place on the screen Windows opens it on, and nothing is drawn
+  until it's there. `rememberWindows` still restores the saved spot instead.
+
 ## 0.79.0 — 2026-12-03
 
 - **`tiny.macos.quickLook(paths, { maxWidth, maxHeight })` caps the Quick
