@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.79.1 — 2026-12-03
 
 - **Windows: the main window opens centred** (#125), as on macOS and Linux.
   It used to open wherever Windows cascades new windows, often the top-left
