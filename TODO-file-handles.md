@@ -56,6 +56,27 @@ PGlite (10,000 rows + 200 single-row commits):
 | indexed lookup | 0.10 ms | 0.14 ms (0 requests) | 0.10 ms |
 | reopen after kill -9 | – | 0.54 s, 10,200/10,200 rows | – |
 
+### Held handles on macOS (2026-12-04)
+
+The spike now holds one fd per path (`spike_open`/`spike_forget`, as on
+Linux), for `fs/` reads, writes, create and fsync and `f/` PUT/POST. `f/`
+GET still goes through the shared Range `stream:` code, which opens per
+request. `TINYJS_SPIKE_NOCACHE=1` opens and closes per request, as before.
+Alternating runs, same machine:
+
+| 300 × 8 KB pages | open/close per request | held |
+|---|---|---|
+| app:// async, writes/s | 3,400–3,900 | 5,100–5,300 |
+| app:// Worker sync XHR, writes/s | 3,100–3,750 | 5,000 |
+| reads/s (both; `f/` GET not cached) | 5,450–5,650 | 4,900–5,250 |
+
+Bulk 50 MB is the same (~20–25 ms each way). PGlite is the same: initdb
+2.26 s held vs 2.06 s not (both 10,754 requests), commit 5.75 vs 5.39 ms
+(F_FULLFSYNC dominates), reopen after kill -9 0.53 vs 0.52 s, 10,200/10,200
+rows both. So on APFS open/close costs ~0.1 ms per write and nothing that
+matters to PGlite; WebKit's per-request IPC (~0.2 ms) is the floor, as on
+Linux. Holding handles is still right for the API (Windows needs it).
+
 One 50 MB app:// read failed once ("Load failed") with COI headers on; not
 seen again in two more runs. Watch for it.
 
@@ -298,9 +319,8 @@ for the rules), Windows `taskkill /F /IM launcher-win.exe`.
 - [x] macOS: request bodies, Worker sync XHR, bench, PGlite pg1/pg2 (2026-12-03)
 - [x] Windows: port spike endpoints to launcher-win.cc, run bench + pg1/pg2
       (2026-12-04; held handles needed, see above)
-- [ ] macOS: hold handles open too, and re-measure (macOS opened and
-      closed per request). Linux held them from the start: no difference
-      there (NOCACHE measured the same)
+- [x] macOS: hold handles open too, and re-measure (2026-12-04): page
+      writes +35–60%, everything else unchanged (see "Held handles on macOS")
 - [x] Windows: shared-buffer transport (2026-12-04): ~100× app:// per op,
       PGlite initdb 13.3 s → 1.3 s. Needs a doorbell instead of idle polling
 - [ ] Windows on real x64/ARM64 hardware with a native launcher (numbers

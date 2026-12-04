@@ -338,6 +338,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <map>
+#include <memory>   // shared_ptr (SPIKE(file-handles))
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -6078,6 +6079,35 @@ static bool spike_rel_ok(NSString *rel) {
   @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
   @catch (NSException *e) {}
 }
+// Held fds per path (SPIKE(file-handles)): Windows showed open+close per
+// write is the trap; TINYJS_SPIKE_NOCACHE=1 opens and closes per request.
+struct SpikeFd { int fd; explicit SpikeFd(int f) : fd(f) {} ~SpikeFd() { if (fd >= 0) close(fd); } };
+using SpikeFdP = std::shared_ptr<SpikeFd>;
+static std::mutex g_spike_mx;
+static std::map<std::string, SpikeFdP> g_spike_fds;
+static bool spike_nocache() { static int v = -1; if (v < 0) v = getenv("TINYJS_SPIKE_NOCACHE") ? 1 : 0; return v; }
+static SpikeFdP spike_open(const std::string &p, bool create) {
+  if (!spike_nocache()) {
+    std::lock_guard<std::mutex> lk(g_spike_mx);
+    auto it = g_spike_fds.find(p);
+    if (it != g_spike_fds.end()) return it->second;
+  }
+  int fd = open(p.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
+  if (fd < 0) return nullptr;
+  auto h = std::make_shared<SpikeFd>(fd);
+  if (spike_nocache()) return h;
+  std::lock_guard<std::mutex> lk(g_spike_mx);
+  if (g_spike_fds.size() >= 512) g_spike_fds.clear();
+  return g_spike_fds.emplace(p, h).first->second;
+}
+static void spike_forget(const std::string &p) {
+  std::lock_guard<std::mutex> lk(g_spike_mx);
+  for (auto it = g_spike_fds.begin(); it != g_spike_fds.end();) {
+    const std::string &k = it->first;
+    if (k == p || (k.size() > p.size() && !k.compare(0, p.size(), p) && k[p.size()] == '/')) it = g_spike_fds.erase(it);
+    else ++it;
+  }
+}
 - (void)serveSpikeFS:(id<WKURLSchemeTask>)task rel:(NSString *)rel {
   NSURLRequest *req = task.request;
   const char *dirEnv = getenv("TINYJS_SPIKE_DIR");
@@ -6098,9 +6128,8 @@ static bool spike_rel_ok(NSString *rel) {
     if ([method isEqualToString:@"GET"]) {
       long long at = [q[@"at"] longLongValue], len = [q[@"len"] longLongValue];
       NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)MAX(0LL, len)];
-      int fd = open(p.c_str(), O_RDONLY);
-      ssize_t n = fd < 0 ? 0 : pread(fd, d.mutableBytes, d.length, at);
-      if (fd >= 0) close(fd);
+      SpikeFdP h = len > 0 ? spike_open(p, false) : nullptr;
+      ssize_t n = h ? pread(h->fd, d.mutableBytes, d.length, at) : 0;
       d.length = (NSUInteger)MAX((ssize_t)0, n);
       dispatch_async(dispatch_get_main_queue(), ^{ [self spikeBytes:task data:d]; });
       return;
@@ -6110,10 +6139,9 @@ static bool spike_rel_ok(NSString *rel) {
     if ([method isEqualToString:@"PUT"]) {
       NSString *how = nil;
       NSData *body = spike_body(req, &how);
-      int fd = open(p.c_str(), O_WRONLY | O_CREAT, 0644);
-      ssize_t w = fd < 0 ? -1 : pwrite(fd, body.bytes, body.length, [q[@"at"] longLongValue]);
+      SpikeFdP h = spike_open(p, true);
+      ssize_t w = h ? pwrite(h->fd, body.bytes, body.length, [q[@"at"] longLongValue]) : -1;
       if (w < 0) e = errno;
-      if (fd >= 0) close(fd);
       out = e ? @{@"err": spike_errno(e)} : @{@"n": @(w)};
     } else {
       NSString *op = q[@"op"] ?: @"stat";
@@ -6134,17 +6162,15 @@ static bool spike_rel_ok(NSString *rel) {
           out = @{@"names": names};
         }
       } else if ([op isEqualToString:@"mkdir"]) { if (mkdir(p.c_str(), 0755)) e = errno; }
-      else if ([op isEqualToString:@"rmdir"]) { if (rmdir(p.c_str())) e = errno; }
-      else if ([op isEqualToString:@"unlink"]) { if (unlink(p.c_str())) e = errno; }
-      else if ([op isEqualToString:@"rename"]) { if (!to || rename(p.c_str(), toP.c_str())) e = to ? errno : EINVAL; }
+      else if ([op isEqualToString:@"rmdir"]) { spike_forget(p); if (rmdir(p.c_str())) e = errno; }
+      else if ([op isEqualToString:@"unlink"]) { spike_forget(p); if (unlink(p.c_str())) e = errno; }
+      else if ([op isEqualToString:@"rename"]) { spike_forget(p); if (!toP.empty()) spike_forget(toP); if (!to || rename(p.c_str(), toP.c_str())) e = to ? errno : EINVAL; }
       else if ([op isEqualToString:@"create"]) {
-        int fd = open(p.c_str(), O_WRONLY | O_CREAT, 0644);
-        if (fd < 0) e = errno; else close(fd);
+        if (!spike_open(p, true)) e = errno;
       } else if ([op isEqualToString:@"truncate"]) { if (truncate(p.c_str(), [q[@"n"] longLongValue])) e = errno; }
       else if ([op isEqualToString:@"fsync"]) {
-        int fd = open(p.c_str(), O_RDONLY);
-        if (fd < 0 || fcntl(fd, F_FULLFSYNC)) e = errno;
-        if (fd >= 0) close(fd);
+        SpikeFdP h = spike_open(p, false);
+        if (!h || fcntl(h->fd, F_FULLFSYNC)) e = errno;
       } else e = EINVAL;
       if (!out) out = e ? @{@"err": spike_errno(e)} : @{};
     }
@@ -6203,20 +6229,20 @@ static bool spike_rel_ok(NSString *rel) {
       out = @{@"method": method, @"how": how ?: @"none", @"len": @(body.length),
               @"ctype": [req valueForHTTPHeaderField:@"Content-Type"] ?: @""};
     } else if ([method isEqualToString:@"PUT"]) {
-      int fd = open(file.c_str(), O_RDWR | O_CREAT, 0644);
+      SpikeFdP h = spike_open(file, true);
+      int fd = h ? h->fd : -1;
       long long off = at.longLongValue;
       ssize_t w = fd < 0 ? -1 : pwrite(fd, body.bytes, body.length, off);
       struct stat st; if (fd >= 0) fstat(fd, &st);
-      if (fd >= 0) close(fd);
       if (w < 0) code = 500;
       out = @{@"how": how ?: @"none", @"written": @(w), @"size": @(fd >= 0 ? st.st_size : -1)};
     } else { // POST ?op=
-      int fd = open(file.c_str(), O_RDWR | O_CREAT, 0644);
+      SpikeFdP h = spike_open(file, true);
+      int fd = h ? h->fd : -1;
       int rc = 0;
       if ([op isEqualToString:@"fsync"]) rc = fcntl(fd, F_FULLFSYNC);
       else if ([op isEqualToString:@"truncate"]) rc = ftruncate(fd, nArg.longLongValue);
-      struct stat st; fstat(fd, &st);
-      close(fd);
+      struct stat st = {}; if (fd >= 0) fstat(fd, &st);
       out = @{@"op": op ?: @"size", @"rc": @(rc), @"size": @(st.st_size)};
     }
     dispatch_async(dispatch_get_main_queue(), ^{
