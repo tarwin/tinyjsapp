@@ -1,4 +1,5 @@
 // SPIKE(file-handles) page. See ../../../README.md.
+import { getSharedBuffer, SBClient } from './sbclient.js';
 const logEl = document.getElementById('log');
 const R = [];
 const line = (k, m) => { R.push([k, m]); logEl.textContent += k + ' ' + m + '\n'; tiny.api?.call('line', [k, m]).catch(() => {}); };
@@ -40,17 +41,93 @@ function fromB64(s) {
   return u8;
 }
 
+// Windows shared-buffer bench: the page spins synchronously (the UI freezes
+// for each op; fine for a measurement), then the buffer moves to a Worker.
+async function sbBench() {
+  let ab;
+  await step('get shared buffer', async () => {
+    ab = await getSharedBuffer(64);
+    check(ab instanceof ArrayBuffer, `shared buffer arrived: ${ab?.constructor?.name} ${ab?.byteLength} bytes`);
+  }, 10);
+  if (!ab) return;
+  const sb = new SBClient(ab);
+  const PAGE = 8192, FILE = 64 * MB, N = 300;
+  const offs = Array.from({ length: N }, (_, i) => ((i * 2654435761) % (FILE / PAGE)) * PAGE);
+  await step('sb echo', async () => {
+    const r = sb.json('POST', 'sb-probe.bin?op=create');
+    check(!r.err, 'sb round trip: ' + JSON.stringify(r));
+  }, 10);
+  // single round trip latency, no disk (stat of the root)
+  await step('sb latency', async () => {
+    const t0 = performance.now();
+    for (let i = 0; i < 2000; i++) sb.json('POST', '?op=stat');
+    info(`sb: stat round trip ${((performance.now() - t0) / 2000 * 1000).toFixed(1)} µs`);
+  }, 30);
+  for (const size of [1, 10, 50]) {
+    const name = `sb-bulk-${size}.bin`;
+    const data = fill(size * MB, size);
+    const want = await sha(data);
+    await step(`bulk sb ${size}MB`, async () => {
+      sb.json('POST', `${name}?op=truncate&n=0`);
+      let t0 = performance.now();
+      const r = sb.json('PUT', `${name}?at=0`, data);
+      const w = ms(t0);
+      if (r.err) throw new Error(r.err);
+      const d = await call('digest', { name });
+      t0 = performance.now();
+      const n = sb.call('GET', `${name}?at=0&len=${data.length}`);
+      const back = sb.data(n).slice(); // out of the buffer, as a caller would
+      const rd = ms(t0);
+      const ok = d.sha === want && (await sha(back)) === want;
+      check(ok, `bulk sb ${size}MB: write ${w}ms (${(size / (Math.max(1, w) / 1000)).toFixed(0)} MB/s) read ${rd}ms (${(size / (Math.max(1, rd) / 1000)).toFixed(0)} MB/s)`);
+    }, 30);
+  }
+  await step('pages sb main thread', async () => {
+    const name = 'sb-pages.bin';
+    sb.json('POST', `${name}?op=create`);
+    sb.json('POST', `${name}?op=truncate&n=${FILE}`);
+    const pg = fill(PAGE, 7);
+    let t0 = performance.now();
+    for (const o of offs) sb.call('PUT', `${name}?at=${o}`, pg);
+    const w = performance.now() - t0;
+    t0 = performance.now();
+    let bad = 0;
+    for (const o of offs) { const n = sb.call('GET', `${name}?at=${o}&len=${PAGE}`); if (n !== PAGE || sb.data(n)[100] !== pg[100]) bad++; }
+    const r = performance.now() - t0;
+    check(bad === 0, `pages sb main thread: ${(N / (w / 1000)).toFixed(0)} writes/s, ${(N / (r / 1000)).toFixed(0)} reads/s (8KB, ${bad} bad)`);
+  }, 30);
+  await step('sb to a Worker', () => new Promise((resolve) => {
+    const w = new Worker('/sb-worker.js', { type: 'module' });
+    w.onmessage = (e) => { if (e.data.line) line(...e.data.line); if (e.data.end) resolve(); };
+    w.onerror = (e) => { line('FAIL', 'sb worker error: ' + (e.message || 'unknown')); resolve(); };
+    w.postMessage({ ab, offs, PAGE, FILE }, [ab]);
+    info(`after transfer the page's buffer is ${ab.byteLength} bytes (0 = detached)`);
+  }), 40);
+}
+
 await until(() => window.tiny?.api);
 line('STEP', 'page loaded, calling setup');
 const S = await call('setup');
 if (!S.dir) { line('FAIL', 'TINYJS_SPIKE_DIR is not set'); await call('report', R); throw new Error('no dir'); }
+if (S.phase === 'sb') { // Windows: the shared-buffer transport (sbclient.js)
+  await sbBench();
+  await call('report', R);
+  throw new Error('sb phase finished');
+}
 if (S.phase.startsWith('pg')) {
-  // step 3: PGlite on real files (pg-worker.js)
+  // step 3: PGlite on real files (pg-worker.js). pgsb1/pgsb2: the same with
+  // TinyFS over the Windows shared buffer instead of sync XHR.
+  const viaSB = S.phase.startsWith('pgsb');
+  let ab = null;
+  if (viaSB) {
+    try { ab = await getSharedBuffer(64); } catch (e) { line('FAIL', 'shared buffer: ' + e.message); }
+  }
   await new Promise((resolve) => {
     const w = new Worker('/pg-worker.js', { type: 'module' });
     w.onmessage = (e) => { if (e.data.line) line(...e.data.line); if (e.data.end) resolve(); };
     w.onerror = (e) => { line('FAIL', 'pg worker error: ' + (e.message || 'unknown')); resolve(); };
-    w.postMessage({ phase: S.phase, durable: S.durable });
+    const phase = viaSB ? 'pg' + S.phase.slice(4) : S.phase;
+    w.postMessage({ phase, durable: S.durable, sb: ab }, ab ? [ab] : []);
   });
   await call('report', R);
   throw new Error('pg phase finished'); // stop here; the rest is the bench

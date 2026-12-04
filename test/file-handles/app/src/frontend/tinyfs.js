@@ -2,6 +2,7 @@
 // disk, reached with synchronous XHR to the launcher's /__tiny/spike/fs/.
 // Runs only in a Worker (blocking XHR). Every PGlite path is under dataDir.
 import { BaseFilesystem } from './vendor/pglite/fs/base.js';
+import { SBClient } from './sbclient.js';
 
 const ERRNO = { EBADF: 8, EEXIST: 20, EINVAL: 28, EISDIR: 31, ENOENT: 44, ENOTDIR: 54, ENOTEMPTY: 55 };
 class FsErr extends Error {
@@ -10,8 +11,12 @@ class FsErr extends Error {
 const S_IFDIR = 0o040000, S_IFREG = 0o100000;
 
 export class TinyFS extends BaseFilesystem {
-  constructor(dataDir, { durable = 'wal', debug = false } = {}) {
+  constructor(dataDir, { durable = 'wal', debug = false, sb = null } = {}) {
     super(dataDir, { debug });
+    // Windows spike: an ArrayBuffer from the launcher's shared-buffer
+    // transport replaces sync XHR (same ops, same answers; sbclient.js).
+    this.sb = sb ? new SBClient(sb) : null;
+    this.rel = dataDir.replace(/^\/+/, '');
     this.base = '/__tiny/spike/fs/' + dataDir;
     this.durable = durable;       // 'none' | 'wal' (fsync pg_wal on sync) | 'all'
     this.stats = { xhr: 0, reads: 0, writes: 0, meta: 0, fsyncs: 0, readBytes: 0, writeBytes: 0 };
@@ -25,6 +30,11 @@ export class TinyFS extends BaseFilesystem {
   #url(path, q) { return this.base + path + (q ? '?' + q : ''); }
   #post(path, q) {
     this.stats.xhr++; this.stats.meta++;
+    if (this.sb) {
+      const r = this.sb.json('POST', this.rel + path + (q ? '?' + q : ''));
+      if (r.err) throw new FsErr(r.err);
+      return r;
+    }
     const x = new XMLHttpRequest();
     x.open('POST', this.#url(path, q), false);
     x.send();
@@ -77,6 +87,12 @@ export class TinyFS extends BaseFilesystem {
   read(fd, buffer, offset, length, position) {
     const path = this.#fdPath(fd);
     this.stats.xhr++; this.stats.reads++;
+    if (this.sb) {
+      const n = this.sb.call('GET', `${this.rel}${path}?at=${position}&len=${length}`);
+      new Uint8Array(buffer.buffer, buffer.byteOffset + offset, n).set(this.sb.data(n));
+      this.stats.readBytes += n;
+      return n;
+    }
     const x = new XMLHttpRequest();
     x.open('GET', this.#url(path, `at=${position}&len=${length}`), false);
     x.responseType = 'arraybuffer';
@@ -91,11 +107,16 @@ export class TinyFS extends BaseFilesystem {
   write(fd, buffer, offset, length, position) {
     const path = this.#fdPath(fd);
     this.stats.xhr++; this.stats.writes++;
-    const x = new XMLHttpRequest();
-    x.open('PUT', this.#url(path, `at=${position}`), false);
-    // A copy: WebKit won't send a view over the (growable) WASM memory.
-    x.send(new Uint8Array(buffer, offset, length).slice());
-    const r = JSON.parse(x.responseText || '{}');
+    let r;
+    if (this.sb) {
+      r = this.sb.json('PUT', `${this.rel}${path}?at=${position}`, new Uint8Array(buffer, offset, length));
+    } else {
+      const x = new XMLHttpRequest();
+      x.open('PUT', this.#url(path, `at=${position}`), false);
+      // A copy: WebKit won't send a view over the (growable) WASM memory.
+      x.send(new Uint8Array(buffer, offset, length).slice());
+      r = JSON.parse(x.responseText || '{}');
+    }
     if (r.err) throw new FsErr(r.err);
     this.stats.writeBytes += r.n;
     const st = this.cache.get(path);

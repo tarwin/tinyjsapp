@@ -28,7 +28,7 @@ async function workload(db, label, fs) {
   return n;
 }
 
-self.onmessage = async ({ data: { phase, durable } }) => {
+self.onmessage = async ({ data: { phase, durable, sb } }) => {
   try {
     if (phase === 'pg1') {
       // baseline: same workload, in memory
@@ -38,7 +38,7 @@ self.onmessage = async ({ data: { phase, durable } }) => {
       await workload(mem, 'memory');
       await mem.close();
 
-      const fs = new TinyFS('db', { durable });
+      const fs = new TinyFS('db', { durable, sb });
       t0 = performance.now();
       const db = await PGlite.create({ fs });
       line('INFO', `disk: open on an empty folder (initdb) ${ms(t0)} ms — ${fsStats(fs)}`);
@@ -47,7 +47,7 @@ self.onmessage = async ({ data: { phase, durable } }) => {
       line(n === 10200 ? 'PASS' : 'FAIL', `disk: ${n} rows before the kill (want 10200)`);
       line('KILLME', 'pg1 done; kill the app now, without closing the database');
     } else {
-      const fs = new TinyFS('db', { durable });
+      const fs = new TinyFS('db', { durable, sb });
       const t0 = performance.now();
       const db = await PGlite.create({ fs });
       line('INFO', `disk: reopen after the kill ${ms(t0)} ms — ${fsStats(fs)}`);

@@ -86,10 +86,59 @@ app runs unchanged; every probe and check passes.
 - Bulk app:// is slow: ~30–50 MB/s writes, ~65–70 MB/s reads. The backend
   loopback beats it 2–5× on bulk (it loses on small requests, as on macOS).
   Both the body IStream copy and the response IStream are cross-process.
-- Untried: WebView2's `CreateSharedBuffer` / `PostSharedBufferToScript`
-  (shared memory between host and page) plus SAB/Atomics in a Worker could
-  skip the per-request IPC entirely. That's the next experiment if
-  ~1.2 ms/op turns out to matter (it mostly hits PGlite's initdb).
+- **Shared buffer beats app:// ~100× per op** (tried the same day, below).
+
+### Windows shared-buffer transport (`TINYJS_SPIKE_PHASE=sb|pgsb1|pgsb2`)
+
+`fetch('/__tiny/spike/sb?mb=64')` makes the launcher `CreateSharedBuffer`
+(64 MiB + a 4 KiB header) and `PostSharedBufferToScript` it to the page
+(`chrome.webview` "sharedbufferreceived"). A launcher thread spins on a
+request counter in the buffer and runs the same `spike_fs` ops in place;
+the page spins on the response counter with `Atomics.load`. No IPC per op.
+Layout in launcher-win.cc (`spike_sb_thread`), client in
+`test/file-handles/app/src/frontend/sbclient.js`; TinyFS takes `{ sb }`.
+
+- The buffer arrives as a plain `ArrayBuffer` (not a SAB). `Atomics.load`/
+  `store` on it work, and no other synchronisation was needed: 0 bad pages.
+- **It can be transferred to a Worker** (`postMessage(ab, [ab])`): the page's
+  copy detaches, and the Worker's still reaches the launcher. So PGlite can
+  run in a Worker on it, with no sync XHR at all.
+- A round trip with no disk work (stat) is **12–14 µs**, against ~1.2 ms for app://.
+- 8 KB pages: 36–39k writes/s and 107–143k reads/s on the main thread; 30k
+  writes/s and 143k reads/s in a Worker (app:// 750–940 / 850–910).
+- Bulk 50 MB: write 70–78 ms (~700 MB/s), read 41–47 ms (~1.1 GB/s),
+  including the copies in and out of the buffer.
+- PGlite over it, in a Worker, durable=wal:
+
+  | | app:// sync XHR | shared buffer | macOS app:// |
+  |---|---|---|---|
+  | initdb (10,754 ops) | 13.3–13.6 s | **1.33 s** | 2.9 s |
+  | create + 10k-row insert | 299 ms | 134 ms | 75 ms |
+  | single-row commit (fsync) | 2.7 ms | **0.93 ms** | 5.2 ms |
+  | reopen after `taskkill /F` | 2.5 s | **0.55 s**, 10,200/10,200 rows | 0.54 s |
+
+Costs and open questions before this could be the real thing:
+
+- **CPU.** The launcher thread busy-spins (pause, then SwitchToThread for
+  1 s after the last op, then Sleep(1)), and the page side spins too. Fine
+  in a Worker that has nothing else to do, but it freezes the UI on the main
+  thread. Sleep(1) polling while idle is ~1,000 wakeups a second, too much
+  for a laptop. The real thing needs a doorbell: e.g. the page rings the
+  host (postMessage, or one app:// request) only when the host thread has
+  parked, and the host stays awake in a short spin window after each op.
+  The first op after an idle second waits for a Sleep(1) tick (1–15 ms).
+- **Windows only.** WKWebView and WebKitGTK have no shared memory with the
+  host, so the API must keep app:// (or sync XHR) as the common transport
+  and use this as a Windows fast path behind the same calls.
+- **Security.** Anything in that webview's main frame that gets the buffer
+  can drive it (the spike posts it to whoever asked, with no gate). The
+  host copies the query and lengths before using them (the page can rewrite
+  the buffer while the host reads it), and bounds-checks every length
+  against the buffer. A real version would post one buffer per granted
+  handle or directory, resolve paths against that grant only, and release
+  it (`ICoreWebView2SharedBuffer::Close`) on navigation and window close.
+  Never post one to a remote/site-wrapper origin.
+- Needs WebView2 runtime 1.0.1661+ (`ICoreWebView2_17`); fall back to app:// below that.
 
 ### Windows numbers (Windows 11 ARM64 in a VM on Apple Silicon, x64 launcher emulated, Defender on, 2026-12-04)
 
@@ -170,7 +219,9 @@ TINYJS_SPIKE_PHASE=pg2 TINYJS_SPIKE_DIR=… tinyjs dev   # reopen + verify
 ```
 
 Extra knobs: `TINYJS_SPIKE_DURABLE=none|wal|all` (fsync policy),
-`TINYJS_SPIKE_COI=1`. Results print as `file-handles: PASS|FAIL|INFO|STEP …`
+`TINYJS_SPIKE_COI=1`. Windows only: `TINYJS_SPIKE_PHASE=sb` (shared-buffer
+bench) and `pgsb1`/`pgsb2` (PGlite over the shared buffer);
+`TINYJS_SPIKE_NOCACHE=1`, `TINYJS_SPIKE_INLINE=1`. Results print as `file-handles: PASS|FAIL|INFO|STEP …`
 in the dev console as they happen; each step has a deadline, so a hang
 names itself. Use a NEW empty dir per pg1 run. Windows PowerShell:
 `$env:TINYJS_SPIKE_DIR='C:\…'; tinyjs dev`. Kill: macOS
@@ -184,6 +235,8 @@ for the rules), Windows `taskkill /F /IM launcher-win.exe`.
       (2026-12-04; held handles needed, see above)
 - [ ] macOS + Linux: hold handles open too, and re-measure (macOS opened and
       closed per request; a held handle may move its numbers as well)
+- [x] Windows: shared-buffer transport (2026-12-04): ~100× app:// per op,
+      PGlite initdb 13.3 s → 1.3 s. Needs a doorbell instead of idle polling
 - [ ] Windows on real x64/ARM64 hardware with a native launcher (numbers
       above are from a VM with an emulated launcher)
 - [ ] Linux: port spike endpoints to launcher-linux.cc (check WebKitGTK body API

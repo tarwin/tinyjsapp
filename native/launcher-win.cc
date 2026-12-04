@@ -5155,6 +5155,11 @@ struct SpikeJob {
   std::map<std::string, std::string> q;
   std::string body;
   std::wstring root;
+  // shared-buffer transport (spike_sb_thread): body/result in place, no copies
+  const char *bodyp = nullptr;
+  size_t bodyn = 0;
+  char *outp = nullptr;
+  size_t outcap = 0, outn = 0;
   // result
   int code = 200;
   bool bytes = false;                       // out is raw bytes, not JSON
@@ -5169,6 +5174,19 @@ static std::string spike_q_decode(const std::string &s) {
     } else out += s[i] == '+' ? ' ' : s[i];
   }
   return out;
+}
+static void spike_parse_q(std::string qstr, std::map<std::string, std::string> &q) {
+  size_t hs = qstr.find('#');
+  if (hs != std::string::npos) qstr.erase(hs);
+  size_t i = 0;
+  while (i < qstr.size()) {
+    size_t amp = qstr.find('&', i);
+    if (amp == std::string::npos) amp = qstr.size();
+    std::string kv = qstr.substr(i, amp - i);
+    size_t eq = kv.find('=');
+    if (eq != std::string::npos) q[spike_q_decode(kv.substr(0, eq))] = spike_q_decode(kv.substr(eq + 1));
+    i = amp + 1;
+  }
 }
 static bool spike_rel_ok(const std::string &rel) {
   if (rel.empty()) return true;
@@ -5297,11 +5315,14 @@ static void spike_fs(SpikeJob *j) {
   std::string err;
   if (j->method == "GET") {
     long long len = std::max(0LL, std::min(qn("len"), 256LL << 20)), at = qn("at");
-    j->out.assign((size_t)len, '\0');
+    if (j->outp) len = std::min(len, (long long)j->outcap); // straight into the shared buffer
+    else j->out.assign((size_t)len, '\0');
+    char *dst = j->outp ? j->outp : (len ? &j->out[0] : nullptr);
     HANDLE h = spike_open(p, GENERIC_READ, OPEN_EXISTING);
-    long long n = h == INVALID_HANDLE_VALUE ? 0 : spike_pread(h, &j->out[0], len, at);
+    long long n = h == INVALID_HANDLE_VALUE || !len ? 0 : spike_pread(h, dst, len, at);
     if (h != INVALID_HANDLE_VALUE) spike_close(h);
-    j->out.resize((size_t)n);
+    if (j->outp) j->outn = (size_t)n;
+    else j->out.resize((size_t)n);
     j->bytes = true;
     return;
   }
@@ -5310,7 +5331,8 @@ static void spike_fs(SpikeJob *j) {
     long long w = -1;
     if (h == INVALID_HANDLE_VALUE) err = spike_err(GetLastError(), p);
     else {
-      w = spike_pwrite(h, j->body.data(), (long long)j->body.size(), qn("at"));
+      w = j->bodyp ? spike_pwrite(h, j->bodyp, (long long)j->bodyn, qn("at"))
+                   : spike_pwrite(h, j->body.data(), (long long)j->body.size(), qn("at"));
       if (w < 0) err = spike_err(GetLastError(), p);
       spike_close(h);
     }
@@ -5422,6 +5444,104 @@ static void spike_finish(webview_t, void *a) {
 static void CALLBACK spike_pool(PTP_CALLBACK_INSTANCE, void *a) {
   spike_work((SpikeJob *)a);
   tiny_dispatch(spike_finish, a);
+}
+
+// SPIKE(file-handles) — the same fs ops over a WebView2 shared buffer
+// (CreateSharedBuffer + PostSharedBufferToScript): no request IPC at all.
+// The page writes a request into the buffer and bumps REQ; this thread spins
+// on REQ, runs spike_fs in place, and sets RESP = REQ; the page spins on RESP
+// (Atomics.load). Layout (Int32, little-endian), each counter on its own
+// cache line:
+//   @0 REQ seq · @64 RESP seq · @128 method (0 GET, 1 PUT, 2 POST), qlen,
+//   body len · @192 out len, out is bytes (1) or JSON (0)
+//   @256 "rel?query" UTF-8 (rel under $TINYJS_SPIKE_DIR, as /__tiny/spike/fs/)
+//   @4096 data: the PUT body in, the GET bytes / JSON out
+// Polling: pause-spin, then SwitchToThread, then Sleep(1) once idle for 1 s.
+// Throwaway: one thread per buffer, never stopped, the buffer never freed.
+enum { SB_REQ = 0, SB_RESP = 64, SB_METHOD = 128, SB_QLEN = 132, SB_BLEN = 136,
+       SB_OUTLEN = 192, SB_OUTBYTES = 196, SB_QUERY = 256, SB_DATA = 4096 };
+struct SpikeSB {
+  BYTE *p;
+  size_t size;
+  std::wstring root;
+};
+static DWORD WINAPI spike_sb_thread(void *a) {
+  SpikeSB *s = (SpikeSB *)a;
+  volatile LONG *req = (volatile LONG *)(s->p + SB_REQ), *resp = (volatile LONG *)(s->p + SB_RESP);
+  auto i32 = [&](int off) { return *(volatile LONG *)(s->p + off); };
+  LONG last = *req;
+  unsigned spins = 0;
+  DWORD idle = GetTickCount();
+  for (;;) {
+    LONG seq = *req;
+    if (seq == last) {
+      if (++spins < 20000) YieldProcessor();
+      else if (GetTickCount() - idle < 1000) SwitchToThread();
+      else Sleep(1);
+      continue;
+    }
+    MemoryBarrier(); // acquire: the request body is visible after REQ
+    last = seq;
+    spins = 0;
+    SpikeJob j;
+    j.root = s->root;
+    LONG m = i32(SB_METHOD), qlen = i32(SB_QLEN), blen = i32(SB_BLEN);
+    j.method = m == 0 ? "GET" : m == 1 ? "PUT" : "POST";
+    std::string qs = qlen > 0 && qlen <= SB_DATA - SB_QUERY ? std::string((char *)s->p + SB_QUERY, qlen) : "";
+    size_t qm = qs.find('?');
+    j.rel = qs.substr(0, qm);
+    if (qm != std::string::npos) spike_parse_q(qs.substr(qm + 1), j.q);
+    size_t cap = s->size - SB_DATA;
+    j.bodyp = (const char *)s->p + SB_DATA;
+    j.bodyn = blen > 0 ? std::min((size_t)blen, cap) : 0;
+    j.outp = (char *)s->p + SB_DATA;
+    j.outcap = cap;
+    auto to = j.q.find("to");
+    if (!spike_rel_ok(j.rel) || (to != j.q.end() && !spike_rel_ok(to->second))) j.out = "{\"err\":\"EACCES\"}";
+    else spike_fs(&j);
+    size_t n = j.bytes ? j.outn : std::min(j.out.size(), cap);
+    if (!j.bytes) memcpy(s->p + SB_DATA, j.out.data(), n);
+    *(volatile LONG *)(s->p + SB_OUTLEN) = (LONG)n;
+    *(volatile LONG *)(s->p + SB_OUTBYTES) = j.bytes ? 1 : 0;
+    MemoryBarrier(); // release: the result is visible before RESP
+    *resp = seq;
+    idle = GetTickCount();
+  }
+  return 0;
+}
+// Make a shared buffer of `mb` MiB of data for this webview, start its
+// thread, and post it to the page ("sharedbufferreceived", additionalData
+// {"spike":"sb"}). Returns "" or what failed.
+static std::string spike_sb_start(ICoreWebView2 *wv, ICoreWebView2Environment *env,
+                                  const std::wstring &root, int mb) {
+  ICoreWebView2Environment12 *env12 = nullptr;
+  ICoreWebView2_17 *wv17 = nullptr;
+  ICoreWebView2SharedBuffer *buf = nullptr;
+  std::string err;
+  UINT64 size = SB_DATA + ((UINT64)std::max(1, std::min(mb, 512)) << 20);
+  BYTE *p = nullptr;
+  if (!wv || FAILED(env->QueryInterface(IID_ICoreWebView2Environment12, (void **)&env12)) || !env12)
+    err = "no ICoreWebView2Environment12";
+  else if (FAILED(wv->QueryInterface(IID_ICoreWebView2_17, (void **)&wv17)) || !wv17)
+    err = "no ICoreWebView2_17";
+  else if (FAILED(env12->CreateSharedBuffer(size, &buf)) || !buf)
+    err = "CreateSharedBuffer failed";
+  else if (FAILED(buf->get_Buffer(&p)) || !p)
+    err = "get_Buffer failed";
+  else {
+    memset(p, 0, SB_DATA);
+    SpikeSB *s = new SpikeSB{p, (size_t)size, root};
+    HANDLE th = CreateThread(nullptr, 0, spike_sb_thread, s, 0, nullptr);
+    if (th) CloseHandle(th);
+    HRESULT hr = wv17->PostSharedBufferToScript(buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
+                                                L"{\"spike\":\"sb\"}");
+    if (FAILED(hr)) { char b[64]; snprintf(b, sizeof b, "PostSharedBufferToScript 0x%08lx", (unsigned long)hr); err = b; }
+    buf = nullptr; // leaked on purpose: the thread uses its memory forever
+  }
+  if (buf) buf->Release();
+  if (wv17) wv17->Release();
+  if (env12) env12->Release();
+  return err;
 }
 
 // UNC media un-tainting: file://server/share/… has a HOST, so it's a
@@ -5608,7 +5728,7 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     return f;
   }
   // SPIKE(file-handles): see SpikeJob above. path is decoded, u is the raw url.
-  void serve_spike(ICoreWebView2WebResourceRequest *req,
+  void serve_spike(ICoreWebView2 *sender, ICoreWebView2WebResourceRequest *req,
                    ICoreWebView2WebResourceRequestedEventArgs *args,
                    const std::string &u, const std::string &path,
                    const std::string &range) {
@@ -5620,19 +5740,25 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     j->root = root;
     // query (raw url, so an encoded '/' in to= survives until decoded here)
     size_t qs = u.find('?');
-    if (qs != std::string::npos) {
-      std::string qstr = u.substr(qs + 1);
-      size_t hs = qstr.find('#');
-      if (hs != std::string::npos) qstr.erase(hs);
-      size_t i = 0;
-      while (i < qstr.size()) {
-        size_t amp = qstr.find('&', i);
-        if (amp == std::string::npos) amp = qstr.size();
-        std::string kv = qstr.substr(i, amp - i);
-        size_t eq = kv.find('=');
-        if (eq != std::string::npos) j->q[spike_q_decode(kv.substr(0, eq))] = spike_q_decode(kv.substr(eq + 1));
-        i = amp + 1;
+    if (qs != std::string::npos) spike_parse_q(u.substr(qs + 1), j->q);
+    if (path == "/__tiny/spike/sb") { // shared-buffer transport, see spike_sb_thread
+      int mb = j->q.count("mb") ? atoi(j->q["mb"].c_str()) : 64;
+      delete j;
+      if (root.empty()) {
+        respond_status(args, 403, L"Forbidden", "spike: no TINYJS_SPIKE_DIR");
+        return;
       }
+      std::string err = spike_sb_start(sender, env, root, mb);
+      std::string out = err.empty() ? "{\"ok\":true}" : "{\"err\":" + spike_jstr(err) + "}";
+      IStream *s = SHCreateMemStream((const BYTE *)out.data(), (UINT)out.size());
+      ICoreWebView2WebResourceResponse *resp = nullptr;
+      if (s && SUCCEEDED(env->CreateWebResourceResponse(s, 200, L"OK",
+              L"Content-Type: application/json\nCache-Control: no-cache", &resp)) && resp) {
+        args->put_Response(resp);
+        resp->Release();
+      }
+      if (s) s->Release();
+      return;
     }
     LPWSTR m = nullptr;
     j->method = SUCCEEDED(req->get_Method(&m)) && m ? narrow(m) : "GET";
@@ -5769,7 +5895,7 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
       return;
     }
     if (path.rfind("/__tiny/spike/", 0) == 0) { // SPIKE(file-handles) — throwaway
-      serve_spike(req, args, u, path, range);
+      serve_spike(sender, req, args, u, path, range);
       return;
     }
     if (path.rfind("/__tiny/file/", 0) == 0) {

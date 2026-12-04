@@ -13,4 +13,5 @@ cd test/file-handles/app && TINYJS_SPIKE_DIR=/empty/dir tinyjs dev
 - `app/src/frontend/app.js`: probes, bulk + 8 KB page benchmarks.
 - `app/src/frontend/worker.js`: the same through Worker sync XHR.
 - `app/src/frontend/tinyfs.js`: PGlite filesystem on `/__tiny/spike/fs/`.
+- `app/src/frontend/sbclient.js`, `sb-worker.js`: Windows shared-buffer transport (phases `sb`, `pgsb1`, `pgsb2`).
 - `app/src/frontend/pg-worker.js`: PGlite pg1 (create, write, then kill) / pg2 (reopen, verify).
