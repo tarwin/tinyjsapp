@@ -59,10 +59,71 @@ PGlite (10,000 rows + 200 single-row commits):
 One 50 MB app:// read failed once ("Load failed") with COI headers on; not
 seen again in two more runs. Watch for it.
 
+## What the Windows port showed (WebView2, 2026-12-04)
+
+Spike endpoints ported to launcher-win.cc (`SPIKE(file-handles)`, in
+`UncHandler::serve_spike` + the `spike_*` helpers above it). The same test
+app runs unchanged; every probe and check passes.
+
+- Request bodies arrive whole through `get_Content()` for ArrayBuffer,
+  Uint8Array, string, **and Blob** (unlike WebKit). Read on the UI thread,
+  since the IStream belongs to WebView2.
+- Worker sync XHR to app:// works. Dedicated-worker requests do raise
+  WebResourceRequested, and the origin check passes for them.
+- Under `TINYJS_SPIKE_COI=1`, `crossOriginIsolated` is true and
+  **SharedArrayBuffer + Atomics.wait exist**, in the page and the Worker.
+- **Open + write + close per request is the trap**: ~6 ms each here
+  (Defender scans a modified file when its handle closes): 163 writes/s,
+  against 100k/s on one held handle. Reads open cheaply. The spike now keeps
+  a handle per path open (closed before unlink/rename/rmdir; opt out with
+  `TINYJS_SPIKE_NOCACHE=1`). Without that, app:// page writes were 243/s, no
+  better than the RPC. The real API must hold handles (it will: tokens map
+  to open files), and should do the same on every OS.
+- After that, the cost is WebView2's own per-request IPC, ~1.2–1.7 ms a
+  round trip. Doing the disk work inline on the UI thread
+  (`TINYJS_SPIKE_INLINE=1`) is no faster than the thread pool + deferral, so
+  the thread hop isn't the cost.
+- Bulk app:// is slow: ~30–50 MB/s writes, ~65–70 MB/s reads. The backend
+  loopback beats it 2–5× on bulk (it loses on small requests, as on macOS).
+  Both the body IStream copy and the response IStream are cross-process.
+- Untried: WebView2's `CreateSharedBuffer` / `PostSharedBufferToScript`
+  (shared memory between host and page) plus SAB/Atomics in a Worker could
+  skip the per-request IPC entirely. That's the next experiment if
+  ~1.2 ms/op turns out to matter (it mostly hits PGlite's initdb).
+
+### Windows numbers (Windows 11 ARM64 in a VM on Apple Silicon, x64 launcher emulated, Defender on, 2026-12-04)
+
+Treat these as a floor: the VM, the emulated launcher and AV all cost.
+
+300 random 8 KB pages, one at a time (handle cache on):
+
+| Path | writes/s | reads/s |
+|---|---|---|
+| app:// launcher, async fetch | 750–770 | 850 |
+| app:// launcher, Worker sync XHR | 590–760 | 590–675 |
+| base64 RPC (today) | 180–250 | 820–960 |
+| backend loopback | 185–225 | 500–660 |
+
+Bulk (write + read, verified), 50 MB: app:// 1.3–1.7 s / 0.7–0.8 s;
+loopback 0.5 s / 0.13–0.16 s; RPC 10 MB write 9–10 s, read 1.1 s.
+
+PGlite (same workload as macOS, durable=wal):
+
+| | memory | disk, fsync WAL |
+|---|---|---|
+| open empty folder (initdb) | 1.0 s | 13.3 s (10,754 requests, 44.5 MB) |
+| create + 10k-row insert | 27 ms | 299 ms |
+| single-row commit | 0.21 ms | 2.7 ms (FlushFileBuffers) |
+| indexed lookup | 0.19 ms | 0.16 ms (0 requests) |
+| reopen after `taskkill /F` | – | 2.5 s, 10,200/10,200 rows |
+
+initdb is request-bound (10.7k × ~1.2 ms). An app would do it once, or ship
+a pre-initialised data folder.
+
 ## Spike endpoints (THROWAWAY: no tokens, fixed root only)
 
 All under the app:// handler, on pages served with `"pageOrigin": "app"`,
-marked `SPIKE(file-handles)` in launcher-macos.cc. Port these exactly so
+marked `SPIKE(file-handles)` in launcher-macos.cc and launcher-win.cc. Port these exactly so
 the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 (403) if unset. Path segments must match `[A-Za-z0-9._-]+` and not be
 `.`/`..`. Do disk work off the UI thread.
@@ -89,11 +150,8 @@ the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 
 ### Per-OS notes
 
-- **Windows (WebView2)**: body = `args->get_Request()->get_Content()`
-  (an IStream; null for no body). Check a Blob body there too. Sync XHR from
-  a Worker to the custom scheme is the big unknown. SharedArrayBuffer under
-  COOP/COEP is likely to work in Chromium, which would make Atomics.wait
-  an option.
+- **Windows (WebView2)**: done, see "What the Windows port showed" above.
+  Errors other than the named ones come back as `E<win32 error code>`.
 - **Linux (WebKitGTK)**: body = `webkit_uri_scheme_request_get_http_body()`
   (WebKitGTK 2.40+, a GInputStream). Check the version on the 22.04 floor
   before relying on it. If it's missing there, the existing app:// loopback
@@ -122,7 +180,12 @@ for the rules), Windows `taskkill /F /IM launcher-win.exe`.
 ## Checklist
 
 - [x] macOS: request bodies, Worker sync XHR, bench, PGlite pg1/pg2 (2026-12-03)
-- [ ] Windows: port spike endpoints to launcher-win.cc, run bench + pg1/pg2
+- [x] Windows: port spike endpoints to launcher-win.cc, run bench + pg1/pg2
+      (2026-12-04; held handles needed, see above)
+- [ ] macOS + Linux: hold handles open too, and re-measure (macOS opened and
+      closed per request; a held handle may move its numbers as well)
+- [ ] Windows on real x64/ARM64 hardware with a native launcher (numbers
+      above are from a VM with an emulated launcher)
 - [ ] Linux: port spike endpoints to launcher-linux.cc (check WebKitGTK body API
       on 22.04), run bench + pg1/pg2
 - [ ] Decide the API from all three results (below), then replace the spike
