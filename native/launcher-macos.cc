@@ -345,6 +345,7 @@
 #include <thread>
 
 #include <spawn.h>
+#include <dirent.h>   // opendir (SPIKE(file-handles))
 #include <fcntl.h>    // open (tiny-media://file)
 #include <sys/socket.h>
 #include <sys/stat.h> // stat (tiny-media://file)
@@ -5956,6 +5957,10 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
   NSString *path = u.path.length ? u.path : @"/"; // percent-decoded
   if ([u.absoluteString hasSuffix:@"/"] && ![path hasSuffix:@"/"])
     path = [path stringByAppendingString:@"/"]; // NSURL drops a trailing '/'
+  if ([path hasPrefix:@"/__tiny/spike/"]) { // SPIKE(file-handles) — throwaway
+    [self serveSpike:task path:path];
+    return;
+  }
   if ([path hasPrefix:@"/__tiny/file/"]) {
     NSString *acc = [task.request valueForHTTPHeaderField:@"Accept"];
     if (acc && [acc rangeOfString:@"text/html"].location != NSNotFound) {
@@ -5994,7 +5999,230 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
     @"Content-Type": tiny_media_file_mime([NSString stringWithUTF8String:f.c_str()]),
     @"Cache-Control": @"no-cache",
   }];
+  if (getenv("TINYJS_SPIKE_COI")) { // SPIKE(file-handles): crossOriginIsolated
+    h[@"Cross-Origin-Opener-Policy"] = @"same-origin";
+    h[@"Cross-Origin-Embedder-Policy"] = @"require-corp";
+  }
   [self stream:f size:st.st_size headers:h task:task];
+}
+// SPIKE(file-handles) — throwaway endpoints to measure a binary file path.
+//   /__tiny/spike/echo        any method: what body did WebKit hand us?
+//   /__tiny/spike/f/<name>    GET (Range) reads; PUT writes the body at
+//                             X-At (default 0); POST ?op=size|fsync|truncate&n=
+// Files live in $TINYJS_SPIKE_DIR only; names are [A-Za-z0-9._-]. No tokens.
+static NSData *spike_json(NSDictionary *d) {
+  return [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+}
+- (void)spikeReply:(id<WKURLSchemeTask>)task code:(NSInteger)code json:(NSDictionary *)d {
+  NSData *body = spike_json(d);
+  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
+      initWithURL:task.request.URL statusCode:code HTTPVersion:@"HTTP/1.1"
+     headerFields:@{@"Content-Type": @"application/json",
+                    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
+                    @"Cache-Control": @"no-cache"}] autorelease];
+  if (![_live containsObject:task]) return;
+  [_live removeObject:task];
+  @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
+  @catch (NSException *e) {}
+}
+// The request body, from HTTPBody or by draining HTTPBodyStream (off main).
+static NSData *spike_body(NSURLRequest *req, NSString **how) {
+  if (req.HTTPBody) { *how = @"HTTPBody"; return req.HTTPBody; }
+  NSInputStream *s = req.HTTPBodyStream;
+  if (!s) { *how = @"none"; return nil; }
+  *how = @"HTTPBodyStream";
+  NSMutableData *d = [NSMutableData data];
+  [s open];
+  uint8_t buf[256 * 1024];
+  for (;;) {
+    NSInteger n = [s read:buf maxLength:sizeof buf];
+    if (n <= 0) break;
+    [d appendBytes:buf length:(NSUInteger)n];
+  }
+  [s close];
+  return d;
+}
+// /__tiny/spike/fs/<rel path>?op=… — a directory tree under $TINYJS_SPIKE_DIR
+// for a PGlite filesystem. Every answer is 200; failures are {"err":"ENOENT"}.
+//   GET  ?at=&len=        → raw bytes (short at EOF)
+//   PUT  ?at=             body written there → {"n":written}
+//   POST op=stat|readdir|mkdir|rmdir|unlink|create|truncate&n=|rename&to=|fsync
+static NSString *spike_errno(int e) {
+  switch (e) {
+    case ENOENT: return @"ENOENT"; case EEXIST: return @"EEXIST";
+    case ENOTDIR: return @"ENOTDIR"; case EISDIR: return @"EISDIR";
+    case ENOTEMPTY: return @"ENOTEMPTY"; case EBADF: return @"EBADF";
+    default: return [NSString stringWithFormat:@"E%d", e];
+  }
+}
+// rel must be "" or segments of [A-Za-z0-9._-], never "." or "..".
+static bool spike_rel_ok(NSString *rel) {
+  if (!rel.length) return true;
+  NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
+      @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"] invertedSet];
+  for (NSString *seg in [rel componentsSeparatedByString:@"/"]) {
+    if (!seg.length || [seg isEqualToString:@"."] || [seg isEqualToString:@".."] ||
+        [seg rangeOfCharacterFromSet:bad].location != NSNotFound)
+      return false;
+  }
+  return true;
+}
+- (void)spikeBytes:(id<WKURLSchemeTask>)task data:(NSData *)body {
+  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
+      initWithURL:task.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
+     headerFields:@{@"Content-Type": @"application/octet-stream",
+                    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
+                    @"Cache-Control": @"no-cache"}] autorelease];
+  if (![_live containsObject:task]) return;
+  [_live removeObject:task];
+  @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
+  @catch (NSException *e) {}
+}
+- (void)serveSpikeFS:(id<WKURLSchemeTask>)task rel:(NSString *)rel {
+  NSURLRequest *req = task.request;
+  const char *dirEnv = getenv("TINYJS_SPIKE_DIR");
+  NSURLComponents *c = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
+  NSMutableDictionary *q = [NSMutableDictionary dictionary];
+  for (NSURLQueryItem *qi in c.queryItems) if (qi.value) q[qi.name] = qi.value;
+  NSString *to = q[@"to"];
+  if (!dirEnv || !spike_rel_ok(rel) || (to && !spike_rel_ok(to))) {
+    tiny_app_status(task, 403, @"spike: bad path or no TINYJS_SPIKE_DIR");
+    return;
+  }
+  std::string root = dirEnv;
+  std::string p = rel.length ? root + "/" + rel.UTF8String : root;
+  std::string toP = to ? root + "/" + to.UTF8String : "";
+  NSString *method = req.HTTPMethod ?: @"GET";
+  [_live addObject:task];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    if ([method isEqualToString:@"GET"]) {
+      long long at = [q[@"at"] longLongValue], len = [q[@"len"] longLongValue];
+      NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)MAX(0LL, len)];
+      int fd = open(p.c_str(), O_RDONLY);
+      ssize_t n = fd < 0 ? 0 : pread(fd, d.mutableBytes, d.length, at);
+      if (fd >= 0) close(fd);
+      d.length = (NSUInteger)MAX((ssize_t)0, n);
+      dispatch_async(dispatch_get_main_queue(), ^{ [self spikeBytes:task data:d]; });
+      return;
+    }
+    NSDictionary *out = nil;
+    int e = 0;
+    if ([method isEqualToString:@"PUT"]) {
+      NSString *how = nil;
+      NSData *body = spike_body(req, &how);
+      int fd = open(p.c_str(), O_WRONLY | O_CREAT, 0644);
+      ssize_t w = fd < 0 ? -1 : pwrite(fd, body.bytes, body.length, [q[@"at"] longLongValue]);
+      if (w < 0) e = errno;
+      if (fd >= 0) close(fd);
+      out = e ? @{@"err": spike_errno(e)} : @{@"n": @(w)};
+    } else {
+      NSString *op = q[@"op"] ?: @"stat";
+      struct stat st;
+      if ([op isEqualToString:@"stat"]) {
+        if (stat(p.c_str(), &st) != 0) e = errno;
+        else out = @{@"dir": @(S_ISDIR(st.st_mode)), @"size": @(st.st_size),
+                     @"mode": @(st.st_mode), @"mtime": @(st.st_mtimespec.tv_sec * 1000.0)};
+      } else if ([op isEqualToString:@"readdir"]) {
+        DIR *d = opendir(p.c_str());
+        if (!d) e = errno;
+        else {
+          NSMutableArray *names = [NSMutableArray array];
+          while (struct dirent *de = readdir(d))
+            if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
+              [names addObject:[NSString stringWithUTF8String:de->d_name]];
+          closedir(d);
+          out = @{@"names": names};
+        }
+      } else if ([op isEqualToString:@"mkdir"]) { if (mkdir(p.c_str(), 0755)) e = errno; }
+      else if ([op isEqualToString:@"rmdir"]) { if (rmdir(p.c_str())) e = errno; }
+      else if ([op isEqualToString:@"unlink"]) { if (unlink(p.c_str())) e = errno; }
+      else if ([op isEqualToString:@"rename"]) { if (!to || rename(p.c_str(), toP.c_str())) e = to ? errno : EINVAL; }
+      else if ([op isEqualToString:@"create"]) {
+        int fd = open(p.c_str(), O_WRONLY | O_CREAT, 0644);
+        if (fd < 0) e = errno; else close(fd);
+      } else if ([op isEqualToString:@"truncate"]) { if (truncate(p.c_str(), [q[@"n"] longLongValue])) e = errno; }
+      else if ([op isEqualToString:@"fsync"]) {
+        int fd = open(p.c_str(), O_RDONLY);
+        if (fd < 0 || fcntl(fd, F_FULLFSYNC)) e = errno;
+        if (fd >= 0) close(fd);
+      } else e = EINVAL;
+      if (!out) out = e ? @{@"err": spike_errno(e)} : @{};
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self spikeReply:task code:200 json:out]; });
+  });
+}
+- (void)serveSpike:(id<WKURLSchemeTask>)task path:(NSString *)path {
+  NSURLRequest *req = task.request;
+  if ([path hasPrefix:@"/__tiny/spike/fs"]) {
+    NSString *rel = [path substringFromIndex:@"/__tiny/spike/fs".length];
+    while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+    while ([rel hasSuffix:@"/"]) rel = [rel substringToIndex:rel.length - 1];
+    [self serveSpikeFS:task rel:rel];
+    return;
+  }
+  NSString *method = req.HTTPMethod ?: @"GET";
+  const char *dirEnv = getenv("TINYJS_SPIKE_DIR");
+  std::string file;
+  if ([path hasPrefix:@"/__tiny/spike/f/"]) {
+    NSString *name = [path substringFromIndex:@"/__tiny/spike/f/".length];
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"] invertedSet];
+    if (!dirEnv || !name.length || [name hasPrefix:@"."] ||
+        [name rangeOfCharacterFromSet:bad].location != NSNotFound) {
+      tiny_app_status(task, 403, @"spike: bad name or no TINYJS_SPIKE_DIR");
+      return;
+    }
+    file = std::string(dirEnv) + "/" + name.UTF8String;
+    if ([method isEqualToString:@"GET"]) {
+      struct stat st;
+      if (stat(file.c_str(), &st) != 0) { tiny_app_status(task, 404, @"spike: no file"); return; }
+      NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Content-Type": @"application/octet-stream", @"Cache-Control": @"no-cache"}];
+      [self stream:file size:st.st_size headers:h task:task];
+      return;
+    }
+  } else if (![path isEqualToString:@"/__tiny/spike/echo"]) {
+    tiny_app_status(task, 404, @"spike: unknown");
+    return;
+  }
+  [_live addObject:task];
+  NSString *at = [req valueForHTTPHeaderField:@"X-At"];
+  NSURLComponents *c = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
+  NSString *op = nil, *nArg = nil;
+  for (NSURLQueryItem *qi in c.queryItems) {
+    if ([qi.name isEqualToString:@"op"]) op = qi.value;
+    if ([qi.name isEqualToString:@"n"]) nArg = qi.value;
+  }
+  BOOL echo = file.empty();
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *how = nil;
+    NSData *body = [method isEqualToString:@"GET"] ? nil : spike_body(req, &how);
+    NSDictionary *out;
+    NSInteger code = 200;
+    if (echo) {
+      out = @{@"method": method, @"how": how ?: @"none", @"len": @(body.length),
+              @"ctype": [req valueForHTTPHeaderField:@"Content-Type"] ?: @""};
+    } else if ([method isEqualToString:@"PUT"]) {
+      int fd = open(file.c_str(), O_RDWR | O_CREAT, 0644);
+      long long off = at.longLongValue;
+      ssize_t w = fd < 0 ? -1 : pwrite(fd, body.bytes, body.length, off);
+      struct stat st; if (fd >= 0) fstat(fd, &st);
+      if (fd >= 0) close(fd);
+      if (w < 0) code = 500;
+      out = @{@"how": how ?: @"none", @"written": @(w), @"size": @(fd >= 0 ? st.st_size : -1)};
+    } else { // POST ?op=
+      int fd = open(file.c_str(), O_RDWR | O_CREAT, 0644);
+      int rc = 0;
+      if ([op isEqualToString:@"fsync"]) rc = fcntl(fd, F_FULLFSYNC);
+      else if ([op isEqualToString:@"truncate"]) rc = ftruncate(fd, nArg.longLongValue);
+      struct stat st; fstat(fd, &st);
+      close(fd);
+      out = @{@"op": op ?: @"size", @"rc": @(rc), @"size": @(st.st_size)};
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self spikeReply:task code:code json:out];
+    });
+  });
 }
 - (void)webView:(WKWebView *)wv startURLSchemeTask:(id<WKURLSchemeTask>)task {
   if ([task.request.URL.scheme.lowercaseString isEqualToString:@"app"]) {

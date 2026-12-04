@@ -49,6 +49,9 @@ TODO-win-open-hidden.md, planned 2026-11-01.
 Serving pages from `app://localhost/` instead of `file://` (#123,
 `"pageOrigin": "app"`, SPA fallback, security-sensitive trust paths):
 TODO-page-origin.md, planned 2026-11-30.
+Fast binary file I/O from the page (#128, PGlite on disk; spike endpoints
+in the launchers' app:// handlers, `SPIKE(file-handles)`, never for main):
+TODO-file-handles.md, branch feat/file-handles, macOS spike 2026-12-03.
 Site wrappers (a hosted third-party page as the app's main frame — JS
 dialogs, downloads, navigation policy, popups, find, and the tinyjs.json
 `"api"` capability gate): TODO-site-wrapper.md, shipped on all three
