@@ -161,13 +161,19 @@ const T = {
 };
 
 // --- probes ---------------------------------------------------------------
-info(`origin ${location.origin} secure ${isSecureContext} crossOriginIsolated ${self.crossOriginIsolated} SAB ${typeof SharedArrayBuffer}`);
+{ // did the page's own response carry the COI headers (TINYJS_SPIKE_COI=1)?
+  const h = (await fetch(location.href, { cache: 'no-store' })).headers;
+  info(`origin ${location.origin} secure ${isSecureContext} crossOriginIsolated ${self.crossOriginIsolated} SAB ${typeof SharedArrayBuffer} (page COOP ${h.get('cross-origin-opener-policy')} COEP ${h.get('cross-origin-embedder-policy')})`);
+}
 for (const [label, body] of [
   ['ArrayBuffer 1MB', fill(MB, 1).buffer],
   ['Uint8Array 1MB', fill(MB, 2)],
   ['Blob 1MB', new Blob([fill(MB, 3)])],
   ['string 11B', 'hello world'],
 ]) {
+  // WebKitGTK (2.52): webkit_uri_scheme_request_get_http_body() SEGFAULTS the
+  // launcher on a Blob body, so the probe is opt-in there (TINYJS_SPIKE_BLOB=1).
+  if (label.startsWith('Blob') && S.os === 'linux' && !S.blob) { info('echo Blob skipped on Linux: get_http_body crashes the launcher on a Blob body (TINYJS_SPIKE_BLOB=1 to reproduce)'); continue; }
   await step(`echo ${label}`, async () => {
     const r = await (await fetch('/__tiny/spike/echo', { method: 'PUT', body })).json();
     const want = body.byteLength ?? body.size ?? body.length;

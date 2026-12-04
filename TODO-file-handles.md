@@ -169,10 +169,76 @@ PGlite (same workload as macOS, durable=wal):
 initdb is request-bound (10.7k × ~1.2 ms). An app would do it once, or ship
 a pre-initialised data folder.
 
+## What the Linux port showed (WebKitGTK 2.52.6, 2026-12-04)
+
+Spike endpoints ported to launcher-linux.cc (`SPIKE(file-handles)`,
+`spike_serve` + the `spike_*` helpers above `app_scheme_cb`). Body via
+`webkit_uri_scheme_request_get_http_body()`, drained and the disk work done
+on a GThreadPool, answered on the main thread. Handles held per path from
+the start (`TINYJS_SPIKE_NOCACHE=1` to compare). The same test app runs;
+every probe and check passes, pg1/pg2 included.
+
+- **A Blob body SEGFAULTS the launcher.** The crash is inside
+  `webkit_uri_scheme_request_get_http_body()` itself, on the main thread
+  (gdb, 2026-12-04), so it isn't our thread hop. It's probably the UI
+  process resolving a blob reference it has no registry for. The launcher
+  can't tell a Blob body from bytes before asking, so ANY app:// endpoint
+  that reads bodies lets an app://localhost page crash its own launcher
+  with `fetch(…, { method: 'PUT', body: new Blob([…]) })`. The client must
+  always send bytes (macOS needs that anyway: a Blob arrives empty there).
+  The real API should also require a marker header from its own client
+  before reading a body, and should check whether a fixed WebKitGTK exists
+  (and file it upstream). The test app skips the Blob probe on Linux;
+  `TINYJS_SPIKE_BLOB=1` reproduces the crash.
+- ArrayBuffer, Uint8Array and string bodies arrive whole.
+- Worker sync XHR to app:// works.
+- `TINYJS_SPIKE_COI=1`: the page's response does carry COOP/COEP (the
+  page reads them back), but `crossOriginIsolated` stays false and
+  `SharedArrayBuffer` is undefined, in the page and in Workers. As on
+  macOS: no shared-memory route on WebKit, sync XHR it is.
+- **Held handles change nothing here** (ext4, no AV): NOCACHE pages were
+  3,571 w/s and 4,478 r/s, cached 3,297–3,448 and 4,348–4,478. The cost is
+  WebKit's per-request IPC (~0.25–0.3 ms), not open/close. Hold them anyway
+  (the API's tokens map to open files, and Windows needs it).
+- Bulk reads through app:// are ~120 MB/s against ~500 MB/s writes;
+  that's WebKit pulling the response stream in small chunks. The loopback
+  server reads ~2.5× faster on bulk and loses on small requests, as on
+  every OS.
+- **Floor:** `get_http_body` is 2.40+. Ubuntu 22.04-updates ships 2.50.4
+  (checked 2026-12-04), but 22.04 GA had 2.36, and calling the symbol
+  directly makes the launcher refuse to LOAD on an un-updated system. The
+  spike links it directly (behind `WEBKIT_CHECK_VERSION`, which only
+  protects the build); the real API must `dlsym` it and fall back (e.g.
+  to the loopback media server) when it's missing.
+
+### Linux numbers (Ubuntu 24.04 ARM64 in a Parallels VM on Apple Silicon, 4 vCPU, native arm64 launcher, 2026-12-04)
+
+300 random 8 KB pages, one at a time (handle cache on):
+
+| Path | writes/s | reads/s |
+|---|---|---|
+| app:// launcher, async fetch | 3,300–3,450 | 4,350–4,480 |
+| app:// launcher, Worker sync XHR | 3,160–3,330 | 3,800 |
+| base64 RPC (today) | 620–680 | 1,450–1,500 |
+| backend loopback | 920–1,010 | 1,490–1,610 |
+
+Bulk (write + read, verified), 50 MB: app:// 89–222 ms / 340–410 ms;
+loopback 170 ms / 150–160 ms; RPC 10 MB write 4.2 s, read 0.66 s.
+
+PGlite (same workload, durable=wal):
+
+| | memory | disk, fsync WAL |
+|---|---|---|
+| open empty folder (initdb) | 0.91 s | 4.2 s (10,754 requests, 44.5 MB) |
+| create + 10k-row insert | 30 ms | 95 ms |
+| single-row commit | 0.23 ms | 1.12 ms (fsync) |
+| indexed lookup | 0.19 ms | 0.17 ms (0 requests) |
+| reopen after `kill -9` | – | 0.89 s, 10,200/10,200 rows |
+
 ## Spike endpoints (THROWAWAY: no tokens, fixed root only)
 
 All under the app:// handler, on pages served with `"pageOrigin": "app"`,
-marked `SPIKE(file-handles)` in launcher-macos.cc and launcher-win.cc. Port these exactly so
+marked `SPIKE(file-handles)` in launcher-macos.cc, launcher-win.cc and launcher-linux.cc. Port these exactly so
 the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 (403) if unset. Path segments must match `[A-Za-z0-9._-]+` and not be
 `.`/`..`. Do disk work off the UI thread.
@@ -201,11 +267,9 @@ the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 
 - **Windows (WebView2)**: done, see "What the Windows port showed" above.
   Errors other than the named ones come back as `E<win32 error code>`.
-- **Linux (WebKitGTK)**: body = `webkit_uri_scheme_request_get_http_body()`
-  (WebKitGTK 2.40+, a GInputStream). Check the version on the 22.04 floor
-  before relying on it. If it's missing there, the existing app:// loopback
-  media server could carry `/__tiny/spike/*` instead. Expect the macOS Blob
-  quirk here too (same engine).
+- **Linux (WebKitGTK)**: done, see "What the Linux port showed" above.
+  Body via `webkit_uri_scheme_request_get_http_body()` (2.40+). A Blob body
+  crashes it, so the client must send bytes.
 
 ## Running the test app
 
@@ -219,9 +283,10 @@ TINYJS_SPIKE_PHASE=pg2 TINYJS_SPIKE_DIR=… tinyjs dev   # reopen + verify
 ```
 
 Extra knobs: `TINYJS_SPIKE_DURABLE=none|wal|all` (fsync policy),
-`TINYJS_SPIKE_COI=1`. Windows only: `TINYJS_SPIKE_PHASE=sb` (shared-buffer
+`TINYJS_SPIKE_COI=1`, `TINYJS_SPIKE_NOCACHE=1` (Linux, Windows). Linux only:
+`TINYJS_SPIKE_BLOB=1` (run the Blob probe, which crashes the launcher). Windows only: `TINYJS_SPIKE_PHASE=sb` (shared-buffer
 bench) and `pgsb1`/`pgsb2` (PGlite over the shared buffer);
-`TINYJS_SPIKE_NOCACHE=1`, `TINYJS_SPIKE_INLINE=1`. Results print as `file-handles: PASS|FAIL|INFO|STEP …`
+`TINYJS_SPIKE_INLINE=1`. Results print as `file-handles: PASS|FAIL|INFO|STEP …`
 in the dev console as they happen; each step has a deadline, so a hang
 names itself. Use a NEW empty dir per pg1 run. Windows PowerShell:
 `$env:TINYJS_SPIKE_DIR='C:\…'; tinyjs dev`. Kill: macOS
@@ -233,14 +298,17 @@ for the rules), Windows `taskkill /F /IM launcher-win.exe`.
 - [x] macOS: request bodies, Worker sync XHR, bench, PGlite pg1/pg2 (2026-12-03)
 - [x] Windows: port spike endpoints to launcher-win.cc, run bench + pg1/pg2
       (2026-12-04; held handles needed, see above)
-- [ ] macOS + Linux: hold handles open too, and re-measure (macOS opened and
-      closed per request; a held handle may move its numbers as well)
+- [ ] macOS: hold handles open too, and re-measure (macOS opened and
+      closed per request). Linux held them from the start: no difference
+      there (NOCACHE measured the same)
 - [x] Windows: shared-buffer transport (2026-12-04): ~100× app:// per op,
       PGlite initdb 13.3 s → 1.3 s. Needs a doorbell instead of idle polling
 - [ ] Windows on real x64/ARM64 hardware with a native launcher (numbers
       above are from a VM with an emulated launcher)
-- [ ] Linux: port spike endpoints to launcher-linux.cc (check WebKitGTK body API
-      on 22.04), run bench + pg1/pg2
+- [x] Linux: port spike endpoints to launcher-linux.cc, run bench + pg1/pg2
+      (2026-12-04, ARM64 VM; a Blob body segfaults get_http_body, and the
+      symbol needs dlsym before it ships: see above)
+- [ ] Linux x86_64 (the spike only ran on the arm64 VM)
 - [ ] Decide the API from all three results (below), then replace the spike
       endpoints with it. Spike code must not reach main.
 - [ ] Example app in tinyjsapp-examples using TinyFS on the real API.

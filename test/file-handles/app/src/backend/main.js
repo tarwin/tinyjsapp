@@ -113,7 +113,8 @@ function loopBase() {
 
 export const api = {
   setup() {
-    return { dir: DIR || null, loop: loopBase(), tok, phase: tjs.env.TINYJS_SPIKE_PHASE || 'bench', durable: tjs.env.TINYJS_SPIKE_DURABLE || 'wal' };
+    return { dir: DIR || null, loop: loopBase(), tok, phase: tjs.env.TINYJS_SPIKE_PHASE || 'bench', durable: tjs.env.TINYJS_SPIKE_DURABLE || 'wal',
+      os: tjs.env.OS === 'Windows_NT' ? 'windows' : /linux/i.test(globalThis.navigator?.platform ?? '') ? 'linux' : 'macos', blob: !!tjs.env.TINYJS_SPIKE_BLOB };
   },
   // rpc path
   async rpcWrite({ name, at, b64 }) { return { size: await writeAt(fpath(name), at || 0, fromB64(b64)) }; },

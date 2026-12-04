@@ -50,6 +50,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/random.h>
+#include <dirent.h>   // opendir (SPIKE(file-handles))
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1345,6 +1346,10 @@ static void app_stream(WebKitURISchemeRequest* req, const std::string& file,
   soup_message_headers_append(h, "Accept-Ranges", "bytes");
   soup_message_headers_append(h, "Cache-Control", "no-cache");
   if (sandbox) soup_message_headers_append(h, "Content-Security-Policy", "sandbox");
+  else if (getenv("TINYJS_SPIKE_COI")) { // SPIKE(file-handles): crossOriginIsolated
+    soup_message_headers_append(h, "Cross-Origin-Opener-Policy", "same-origin");
+    soup_message_headers_append(h, "Cross-Origin-Embedder-Policy", "require-corp");
+  }
   if (br.unsatisfiable) {
     std::string cr = "bytes */" + std::to_string(size);
     soup_message_headers_append(h, "Content-Range", cr.c_str());
@@ -1395,6 +1400,324 @@ static void app_stream(WebKitURISchemeRequest* req, const std::string& file,
   g_object_unref(body);
 }
 
+// SPIKE(file-handles) — throwaway endpoints to measure a binary page↔disk
+// path (#128); port of the macOS/Windows spike, spec in TODO-file-handles.md.
+//   /__tiny/spike/echo        any method: what body did WebKitGTK hand us?
+//   /__tiny/spike/f/<name>    GET (Range) reads; PUT writes the body at X-At;
+//                             POST ?op=size|fsync|truncate&n=
+//   /__tiny/spike/fs/<rel>    a tree for PGlite; always 200, {"err":…} on failure
+// Files live under $TINYJS_SPIKE_DIR only; segments are [A-Za-z0-9._-]. No
+// tokens. The body (webkit_uri_scheme_request_get_http_body, 2.40+) is read
+// and the disk work done on a GThreadPool; the answer goes back on the main
+// thread. Handles are held open per path (as on Windows, where open+close
+// per write was the trap); TINYJS_SPIKE_NOCACHE=1 opens and closes instead.
+struct SpikeFd {
+  int fd;
+  explicit SpikeFd(int f) : fd(f) {}
+  ~SpikeFd() { if (fd >= 0) close(fd); }
+};
+using SpikeFdP = std::shared_ptr<SpikeFd>;
+static std::mutex g_spike_mx;
+static std::map<std::string, SpikeFdP> g_spike_fds;
+static bool spike_nocache() {
+  static int v = -1;
+  if (v < 0) v = getenv("TINYJS_SPIKE_NOCACHE") ? 1 : 0;
+  return v;
+}
+// A read/write fd for p (O_CREAT if create); null with errno set on failure.
+// A shared_ptr, so a concurrent spike_forget can't close it mid-pread.
+static SpikeFdP spike_open(const std::string& p, bool create) {
+  if (!spike_nocache()) {
+    std::lock_guard<std::mutex> lk(g_spike_mx);
+    auto it = g_spike_fds.find(p);
+    if (it != g_spike_fds.end()) return it->second;
+  }
+  int fd = open(p.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
+  if (fd < 0) return nullptr;
+  auto h = std::make_shared<SpikeFd>(fd);
+  if (spike_nocache()) return h;
+  std::lock_guard<std::mutex> lk(g_spike_mx);
+  if (g_spike_fds.size() >= 512) g_spike_fds.clear();
+  auto ins = g_spike_fds.emplace(p, h);  // another thread may have won the race
+  return ins.first->second;
+}
+// Drop held fds for p and everything under it (unlink/rmdir/rename).
+static void spike_forget(const std::string& p) {
+  std::lock_guard<std::mutex> lk(g_spike_mx);
+  for (auto it = g_spike_fds.begin(); it != g_spike_fds.end();) {
+    const std::string& k = it->first;
+    if (k == p || (k.size() > p.size() && !k.compare(0, p.size(), p) && k[p.size()] == '/'))
+      it = g_spike_fds.erase(it);
+    else ++it;
+  }
+}
+static bool spike_rel_ok(const std::string& rel) {
+  if (rel.empty()) return true;
+  size_t i = 0;
+  while (i <= rel.size()) {
+    size_t j = rel.find('/', i);
+    if (j == std::string::npos) j = rel.size();
+    std::string seg = rel.substr(i, j - i);
+    if (seg.empty() || seg == "." || seg == "..") return false;
+    for (char c : seg)
+      if (!g_ascii_isalnum(c) && c != '.' && c != '_' && c != '-') return false;
+    i = j + 1;
+  }
+  return true;
+}
+static std::string spike_jstr(const std::string& s) {
+  std::string o = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    else o += c;
+  }
+  return o + "\"";
+}
+static std::string spike_errno(int e) {
+  switch (e) {
+    case ENOENT: return "ENOENT"; case EEXIST: return "EEXIST";
+    case ENOTDIR: return "ENOTDIR"; case EISDIR: return "EISDIR";
+    case ENOTEMPTY: return "ENOTEMPTY"; case EBADF: return "EBADF";
+    default: return "E" + std::to_string(e);
+  }
+}
+static long long spike_pread(int fd, char* buf, long long len, long long at) {
+  long long got = 0;
+  while (got < len) {
+    ssize_t n = pread(fd, buf + got, (size_t)(len - got), at + got);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    got += n;
+  }
+  return got;
+}
+static long long spike_pwrite(int fd, const char* buf, long long len, long long at) {
+  long long done = 0;
+  while (done < len) {
+    ssize_t n = pwrite(fd, buf + done, (size_t)(len - done), at + done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return -1;
+    done += n;
+  }
+  return done;
+}
+struct SpikeJob {
+  WebKitURISchemeRequest* req = nullptr;   // ref'd; finished on the main thread
+  GInputStream* body_in = nullptr;          // ref'd, drained on the worker
+  std::string kind;                         // echo | f | fs
+  std::string method, rel, how = "none", ctype, xat, root;
+  std::map<std::string, std::string> q;
+  std::string body;
+  int code = 200;
+  bool bytes = false;                       // out is raw bytes, not JSON
+  std::string out;
+};
+static void spike_fs(SpikeJob* j) {
+  std::string p = j->rel.empty() ? j->root : j->root + "/" + j->rel;
+  auto qn = [&](const char* k) {
+    auto it = j->q.find(k);
+    return it == j->q.end() ? 0LL : g_ascii_strtoll(it->second.c_str(), nullptr, 10);
+  };
+  int e = 0;
+  if (j->method == "GET") {
+    long long len = std::max(0LL, std::min(qn("len"), 256LL << 20)), at = qn("at");
+    j->out.assign((size_t)len, '\0');
+    SpikeFdP h = len ? spike_open(p, false) : nullptr;
+    long long n = h ? spike_pread(h->fd, &j->out[0], len, at) : 0;
+    j->out.resize((size_t)n);
+    j->bytes = true;
+    return;
+  }
+  if (j->method == "PUT") {
+    SpikeFdP h = spike_open(p, true);
+    long long w = h ? spike_pwrite(h->fd, j->body.data(), (long long)j->body.size(), qn("at")) : -1;
+    if (w < 0) e = errno;
+    j->out = e ? "{\"err\":\"" + spike_errno(e) + "\"}" : "{\"n\":" + std::to_string(w) + "}";
+    return;
+  }
+  std::string op = j->q.count("op") ? j->q["op"] : "stat";
+  if (op == "stat") {
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) e = errno;
+    else {
+      double mt = st.st_mtim.tv_sec * 1000.0 + st.st_mtim.tv_nsec / 1e6;
+      j->out = std::string("{\"dir\":") + (S_ISDIR(st.st_mode) ? "true" : "false") +
+               ",\"size\":" + std::to_string((long long)st.st_size) +
+               ",\"mode\":" + std::to_string((unsigned)st.st_mode) +
+               ",\"mtime\":" + std::to_string((long long)mt) + "}";
+    }
+  } else if (op == "readdir") {
+    DIR* d = opendir(p.c_str());
+    if (!d) e = errno;
+    else {
+      std::string names;
+      while (struct dirent* de = readdir(d)) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (!names.empty()) names += ',';
+        names += spike_jstr(de->d_name);
+      }
+      closedir(d);
+      j->out = "{\"names\":[" + names + "]}";
+    }
+  } else if (op == "mkdir") { if (mkdir(p.c_str(), 0755)) e = errno; }
+  else if (op == "rmdir") { spike_forget(p); if (rmdir(p.c_str())) e = errno; }
+  else if (op == "unlink") { spike_forget(p); if (unlink(p.c_str())) e = errno; }
+  else if (op == "rename") {
+    std::string to = j->q.count("to") ? j->q["to"] : "";
+    std::string tp = j->root + "/" + to;
+    if (to.empty()) e = EINVAL;
+    else { spike_forget(p); spike_forget(tp); if (rename(p.c_str(), tp.c_str())) e = errno; }
+  } else if (op == "create") {
+    if (!spike_open(p, true)) e = errno;
+  } else if (op == "truncate") {
+    SpikeFdP h = spike_open(p, false);
+    if (!h || ftruncate(h->fd, qn("n"))) e = errno;
+  } else if (op == "fsync") {
+    SpikeFdP h = spike_open(p, false);
+    if (!h || fsync(h->fd)) e = errno;
+  } else e = EINVAL;
+  if (j->out.empty()) j->out = e ? "{\"err\":\"" + spike_errno(e) + "\"}" : "{}";
+}
+static void spike_work(SpikeJob* j) {
+  if (j->body_in) { // drain the request body (a GInputStream over WebKit's form data)
+    char buf[256 * 1024];
+    GError* err = nullptr;
+    for (;;) {
+      gssize n = g_input_stream_read(j->body_in, buf, sizeof buf, nullptr, &err);
+      if (n <= 0) break;
+      j->body.append(buf, (size_t)n);
+    }
+    if (err) { j->how += " (read error: " + std::string(err->message) + ")"; g_clear_error(&err); }
+    g_input_stream_close(j->body_in, nullptr, nullptr);
+    g_object_unref(j->body_in);
+    j->body_in = nullptr;
+  }
+  if (j->kind == "fs") { spike_fs(j); return; }
+  if (j->kind == "echo") {
+    j->out = "{\"method\":" + spike_jstr(j->method) + ",\"how\":" + spike_jstr(j->how) +
+             ",\"len\":" + std::to_string(j->body.size()) + ",\"ctype\":" + spike_jstr(j->ctype) + "}";
+    return;
+  }
+  // flat file, PUT or POST ?op=
+  SpikeFdP h = spike_open(j->root + "/" + j->rel, true);
+  struct stat st;
+  auto size = [&]() -> long long { return h && fstat(h->fd, &st) == 0 ? (long long)st.st_size : -1; };
+  if (j->method == "PUT") {
+    long long w = h ? spike_pwrite(h->fd, j->body.data(), (long long)j->body.size(),
+                                   g_ascii_strtoll(j->xat.c_str(), nullptr, 10)) : -1;
+    if (w < 0) j->code = 500;
+    j->out = "{\"how\":" + spike_jstr(j->how) + ",\"written\":" + std::to_string(w) +
+             ",\"size\":" + std::to_string(size()) + "}";
+  } else {
+    std::string op = j->q.count("op") ? j->q["op"] : "size";
+    int rc = h ? 0 : -1;
+    if (!rc && op == "fsync") rc = fsync(h->fd);
+    else if (!rc && op == "truncate") rc = ftruncate(h->fd, g_ascii_strtoll(j->q["n"].c_str(), nullptr, 10));
+    j->out = "{\"op\":" + spike_jstr(op) + ",\"rc\":" + std::to_string(rc) +
+             ",\"size\":" + std::to_string(size()) + "}";
+  }
+}
+// Main thread: hand the result to WebKit and release the job.
+static gboolean spike_finish(gpointer a) {
+  SpikeJob* j = (SpikeJob*)a;
+  gsize n = j->out.size();
+  GBytes* b = g_bytes_new(j->out.data(), n);
+  GInputStream* s = g_memory_input_stream_new_from_bytes(b);
+  g_bytes_unref(b);
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)n);
+  webkit_uri_scheme_response_set_status(r, j->code, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, j->bytes ? "application/octet-stream" : "application/json");
+  SoupMessageHeaders* h = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+  soup_message_headers_append(h, "Cache-Control", "no-cache");
+  soup_message_headers_append(h, "Content-Type", j->bytes ? "application/octet-stream" : "application/json");
+  webkit_uri_scheme_response_set_http_headers(r, h);  // takes ownership
+  webkit_uri_scheme_request_finish_with_response(j->req, r);
+  g_object_unref(r);
+  g_object_unref(s);
+  g_object_unref(j->req);
+  delete j;
+  return G_SOURCE_REMOVE;
+}
+static void spike_pool_fn(gpointer a, gpointer) {
+  spike_work((SpikeJob*)a);
+  g_idle_add_full(G_PRIORITY_HIGH_IDLE, spike_finish, a, nullptr);
+}
+static void spike_serve(WebKitURISchemeRequest* req, const std::string& uri,
+                        const std::string& path, const std::string& range) {
+  const char* dirEnv = getenv("TINYJS_SPIKE_DIR");
+  std::string root = dirEnv ? dirEnv : "";
+  while (root.size() > 1 && root.back() == '/') root.pop_back();
+  SpikeJob* j = new SpikeJob();
+  j->root = root;
+  if (GUri* u = g_uri_parse(uri.c_str(), G_URI_FLAGS_ENCODED_QUERY, nullptr)) {
+    if (const char* qs = g_uri_get_query(u)) {
+      if (GHashTable* t = g_uri_parse_params(qs, -1, "&", G_URI_PARAMS_NONE, nullptr)) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, t);
+        while (g_hash_table_iter_next(&it, &k, &v)) j->q[(const char*)k] = (const char*)v;
+        g_hash_table_unref(t);
+      }
+    }
+    g_uri_unref(u);
+  }
+#if WEBKIT_CHECK_VERSION(2, 36, 0)
+  if (const char* m = webkit_uri_scheme_request_get_http_method(req)) j->method = m;
+  if (SoupMessageHeaders* rh = webkit_uri_scheme_request_get_http_headers(req)) {
+    if (const char* v = soup_message_headers_get_one(rh, "X-At")) j->xat = v;
+    if (const char* v = soup_message_headers_get_one(rh, "Content-Type")) j->ctype = v;
+  }
+#endif
+  if (j->method.empty()) j->method = "GET";
+  bool bad = root.empty();
+  if (path.rfind("/__tiny/spike/fs", 0) == 0) {
+    std::string rel = path.substr(16);
+    while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+    while (!rel.empty() && rel.back() == '/') rel.pop_back();
+    j->kind = "fs";
+    j->rel = rel;
+    auto to = j->q.find("to");
+    bad = bad || !spike_rel_ok(rel) || (to != j->q.end() && !spike_rel_ok(to->second));
+  } else if (path.rfind("/__tiny/spike/f/", 0) == 0) {
+    j->kind = "f";
+    j->rel = path.substr(16);
+    bad = bad || j->rel.empty() || j->rel[0] == '.' || j->rel.find('/') != std::string::npos ||
+          !spike_rel_ok(j->rel);
+  } else if (path == "/__tiny/spike/echo") {
+    j->kind = "echo";
+    bad = false;
+  } else {
+    delete j;
+    app_finish_status(req, 404, "spike: unknown");
+    return;
+  }
+  if (bad) {
+    delete j;
+    app_finish_status(req, 403, "spike: bad path or no TINYJS_SPIKE_DIR");
+    return;
+  }
+  if (j->kind == "f" && j->method == "GET") { // reuse the Range-aware file path
+    std::string file = root + "/" + j->rel;
+    delete j;
+    struct stat st;
+    if (stat(file.c_str(), &st) != 0) { app_finish_status(req, 404, "spike: no file"); return; }
+    app_stream(req, file, st.st_size, range, true);
+    return;
+  }
+  if (j->method != "GET") {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    j->body_in = webkit_uri_scheme_request_get_http_body(req);  // transfer full, or NULL
+    j->how = j->body_in ? "http_body" : "none";
+#else
+    j->how = "unsupported (WebKitGTK < 2.40)";
+#endif
+  }
+  j->req = (WebKitURISchemeRequest*)g_object_ref(req);
+  static GThreadPool* pool = g_thread_pool_new(spike_pool_fn, nullptr, 4, FALSE, nullptr);
+  g_thread_pool_push(pool, j, nullptr);
+}
+
 static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
   std::string who, accept, range;
 #if WEBKIT_CHECK_VERSION(2, 36, 0)
@@ -1431,6 +1754,10 @@ static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
   }
   std::string path = dec;
   g_free(dec);
+  if (path.rfind("/__tiny/spike/", 0) == 0) { // SPIKE(file-handles) — throwaway
+    spike_serve(req, uri ? uri : "", path, range);
+    return;
+  }
   bool tiny_file = path.rfind("/__tiny/file/", 0) == 0;
   if (tiny_file && accept.find("text/html") != std::string::npos) {
     app_finish_status(req, 403, "tiny.fileURL: not loadable as a page");
