@@ -222,6 +222,20 @@ await step('forged and missing tokens', async () => {
   check(r3.status === 403, `asked for as a document: ${r3.status}`);
 });
 
+await step('a hostile page: line injection through files.upgrade', async () => {
+  // a tab after a real token once turned the dry-run upgrade into a
+  // commit (read → readwrite, no dialog); a newline added a command
+  const tab = await call('files.upgrade', { t: S.ro + '\t1' });
+  check(tab === false, `token + "\\t1": refused (${tab})`);
+  const nl = await call('files.upgrade', { t: S.ro + '\t0\nFGRANT 1 main\tany\trw\t0\t' + S.root });
+  check(nl === false, `token + newline + FGRANT: refused (${nl})`);
+  const odd = await call('files.upgrade', { t: { toString: () => S.ro } });
+  check(odd === false, `a non-string token: refused (${odd})`);
+  check(await ro.queryPermission({ mode: 'readwrite' }) === 'prompt', 'the read grant is still read-only');
+  const r = await fetch('/__tiny/files/get?p=x.txt&kind=file&create=1', { method: 'POST', headers: { 'X-Tiny-Files': S.ro } });
+  check((await r.json()).err === 'EROFS', 'and still refuses a write: EROFS');
+});
+
 await step('a file grant: just that file', async () => {
   check(await (await one.getFile()).text() === 'one file\n', 'reads');
   const r = await fetch('/__tiny/files/read?p=../outside.txt', { headers: { 'X-Tiny-Files': S.one } });

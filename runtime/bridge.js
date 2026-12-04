@@ -2053,10 +2053,23 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     for (const p of paths || []) offeredPaths.set(String(p), now);
     for (const [p, t] of offeredPaths) if (offeredPaths.size > 256 || now - t > 3600e3) offeredPaths.delete(p);
   };
+  // A field of an F* launcher line. The line is tab-separated and newline-
+  // terminated, so a tab or line break in one field would add fields (a
+  // dry-run FUPGRADE read as a commit) or whole commands (an FGRANT for any
+  // path): refuse them. Paths go through esc() instead, which encodes them.
+  const wireField = (v, what) => {
+    const s = String(v ?? '');
+    if (/[\t\r\n]/.test(s)) throw new TypeError(`files: bad ${what}`);
+    return s;
+  };
+  // grant tokens are 128 bits of hex (tf::grant); anything else is refused
+  // before it reaches the launcher
+  const isGrantToken = (t) => typeof t === 'string' && /^[0-9a-f]{32}$/.test(t);
+
   async function fileGrant(win, path, { kind = 'any', mode = 'read', create = false } = {}) {
     if (!['any', 'file', 'directory'].includes(kind)) throw new TypeError(`app.files.grant: kind must be 'file', 'directory' or 'any'`);
     if (mode !== 'read' && mode !== 'readwrite') throw new TypeError(`app.files.grant: mode must be 'read' or 'readwrite'`);
-    const r = await ask('FGRANT', [win, kind, mode === 'readwrite' ? 'rw' : 'r', create ? 1 : 0, esc(path)].join('\t'));
+    const r = await ask('FGRANT', [wireField(win, 'window id'), kind, mode === 'readwrite' ? 'rw' : 'r', create ? 1 : 0, esc(path)].join('\t'));
     if (!r || r.err) throw new Error(`files: can't grant ${path}: ${r?.err || 'no answer from the launcher'}`);
     return r;
   }
@@ -4243,8 +4256,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // requestPermission({ mode: 'readwrite' }) on a read grant: ask the user
     'files.upgrade': async ({ t } = {}, _a, m) => {
       filesOwnPage(m, 'files');
-      const win = m?.window || 'main';
-      const info = await ask('FUPGRADE', [win, String(t), 0].join('\t'));
+      // t comes from the page: only a well-formed token goes on the line
+      if (!isGrantToken(t)) return false;
+      const win = wireField(m?.window || 'main', 'window id');
+      const info = await ask('FUPGRADE', [win, t, 0].join('\t'));
       if (!info || info.err) return false;
       if (info.write) return true;
       const yes = await askDialog('dialog.confirm', {
@@ -4252,7 +4267,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         detail: info.path, ok: 'Allow', cancel: "Don't Allow",
       });
       if (!yes) return false;
-      const done = await ask('FUPGRADE', [win, String(t), 1].join('\t'));
+      const done = await ask('FUPGRADE', [win, t, 1].join('\t'));
       return !!done?.write;
     },
     'embed.url': async ({ url }) => app.embedURL(url),

@@ -864,6 +864,7 @@ static void do_dialog(webview_t w, void *arg) {
         [alert addButtonWithTitle:ns(a(3).empty() ? "Cancel" : a(3))];
       }
       tiny_alert_ctx(alert);
+      tiny_test_autodlg_arm();
       NSModalResponse r = [alert runModal];
       json = (req->op == "alert") ? "true"
                                   : (r == NSAlertFirstButtonReturn ? "true" : "false");
@@ -879,6 +880,7 @@ static void do_dialog(webview_t w, void *arg) {
       [alert addButtonWithTitle:ns(a(2).empty() ? "OK" : a(2))];
       [alert addButtonWithTitle:ns(a(3).empty() ? "Cancel" : a(3))];
       tiny_alert_ctx(alert);
+      tiny_test_autodlg_arm();
       if ([alert runModal] == NSAlertFirstButtonReturn) {
         json = json_escape([field.stringValue UTF8String]);
       }
@@ -10124,10 +10126,13 @@ static void sock_read_loop() {
         std::vector<std::string> p = split_tabs(line.substr(sp + 1));
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           std::string j;
+          // EXACT field counts: a stray tab in a field must never shift
+          // another into place (a dry-run upgrade read as a commit)
           if (up)
-            j = p.size() >= 3 ? tf::upgrade(p[0], p[1], p[2] == "1") : tf::jerr(EINVAL);
+            j = p.size() == 3 && (p[2] == "0" || p[2] == "1") ? tf::upgrade(p[0], p[1], p[2] == "1")
+                                                               : tf::jerr(EINVAL);
           else
-            j = p.size() >= 5 ? tf::grant(p[0], wire_unescape(p[4]), p[1], p[2] == "rw", p[3] == "1")
+            j = p.size() == 5 ? tf::grant(p[0], wire_unescape(p[4]), p[1], p[2] == "rw", p[3] == "1")
                               : tf::jerr(EINVAL);
           sock_write_line("GOT " + qid + " " + j);
         });

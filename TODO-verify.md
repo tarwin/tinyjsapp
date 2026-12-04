@@ -24,6 +24,13 @@ macOS 27.2 arm64, 2026-12-04 (seen):
       integrity_check ok, and the pool really is in the app folder
 - [x] FileSystemObserver: appeared / modified / moved / disappeared,
       recursive, a file watch, nothing after disconnect()
+- [x] a hostile page can't inject launcher lines through files.upgrade
+      (a tab once turned the dry run into a silent commit: read → readwrite
+      with no dialog; reproduced on 29e1c7c, fixed and probed in main)
+- [ ] `TINYJS_TEST_AUTODLG` no longer answers dialogs here (macOS 27.2,
+      2026-12-04): the confirm AND the save panel sit until clicked, so
+      perm-ok / perm-cancel need a human for now (perm-ok passed by hand
+      after the fix). The hook is now armed for alert/confirm/prompt too.
 - [ ] macOS 14 (the floor) — not run
 - [ ] a built app (`tinyjs build`), not only `tinyjs dev`
 - [ ] pickers and drops by hand: showOpenFilePicker / showSaveFilePicker /
