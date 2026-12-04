@@ -1976,6 +1976,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   }
 
   const writer = writable.getWriter();
+  // tiny.files.getDirectory()'s folder (the launcher grants it to pages)
+  if (appOrigin) queueMicrotask(() => send('FAPPDIR ' + esc(appDataDir(id) + '/files')));
   // Frontend base for win.open page resolution: a directory in file mode, or
   // the dev-server origin when htmlPath is a URL (devUrl mode).
   const isUrl = (s) => /^https?:\/\//i.test(String(s ?? ''));
@@ -2039,6 +2041,26 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     });
   }
 
+  // tiny.files (#128): grants for the page's File System API. The launcher
+  // keeps the grant table and checks every request; the backend mints
+  // grants only from things the user did (a picker it ran itself, a drop,
+  // a file the OS opened with the app), the app's own say-so
+  // (app.files.grant), or a yes to the confirm behind requestPermission.
+  // A grant token only works on app://localhost pages.
+  const offeredPaths = new Map(); // dropped / opened paths -> when
+  const offerPaths = (paths) => {
+    const now = Date.now();
+    for (const p of paths || []) offeredPaths.set(String(p), now);
+    for (const [p, t] of offeredPaths) if (offeredPaths.size > 256 || now - t > 3600e3) offeredPaths.delete(p);
+  };
+  async function fileGrant(win, path, { kind = 'any', mode = 'read', create = false } = {}) {
+    if (!['any', 'file', 'directory'].includes(kind)) throw new TypeError(`app.files.grant: kind must be 'file', 'directory' or 'any'`);
+    if (mode !== 'read' && mode !== 'readwrite') throw new TypeError(`app.files.grant: mode must be 'read' or 'readwrite'`);
+    const r = await ask('FGRANT', [win, kind, mode === 'readwrite' ? 'rw' : 'r', create ? 1 : 0, esc(path)].join('\t'));
+    if (!r || r.err) throw new Error(`files: can't grant ${path}: ${r?.err || 'no answer from the launcher'}`);
+    return r;
+  }
+
   // Where a PAGE's tiny.win.printToPDF(path) may write (#36). The app's own
   // pages (file://, the dev server) keep the path they asked for. Any other
   // origin (a wrapped site, a page it navigated to) writes directly only
@@ -2047,6 +2069,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // panel pre-filled with the requested name. Otherwise a hostile page could
   // drop PDF bytes over any file the user can write. Backend app.printToPDF
   // is unrestricted.
+  const filesOwnPage = (m, what) => {
+    if (m?.origin !== APP_ORIGIN)
+      throw new Error(`tiny.${what}: only the app's own pages, served from app://localhost/ ("pageOrigin": "app" in tinyjs.json)`);
+  };
   const ownPageOrigins = new Set(['file://']);
   if (appOrigin) ownPageOrigins.add(APP_ORIGIN);
   if (htmlPath && isUrl(String(htmlPath)))
@@ -2860,6 +2886,15 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // Resolve true; throw with the reason ('no such file', 'no application
     // registered for URL', …) on failure.
     embedURL: (target) => embedHost.url(target),
+    // tiny.files (#128): hand a page a file or folder. Resolves to a token;
+    // the page turns it into a handle with tiny.files.fromGrant(token). The
+    // grant lives until that window's page reloads, navigates or closes.
+    // opts: { kind: 'any' | 'file' | 'directory', mode: 'read' | 'readwrite',
+    // create: make a missing file }.
+    files: {
+      grant: async (win, path, opts) =>
+        (await fileGrant(typeof win === 'object' && win ? win.id : String(win || 'main'), String(path), opts)).t,
+    },
     shell: {
       open: (target) => shellOp('open', target),
       reveal: (path) => shellOp('reveal', path),
@@ -4184,6 +4219,42 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         throw new Error(`shell.open: a page from ${meta.origin} may only open http(s) and mailto links`);
       return app.shell.open(target);
     },
+    // tiny.files (#128). Pickers run their dialog here, so the page gets
+    // a grant for exactly what the user chose (null = cancelled).
+    'files.pick': async ({ kind, multiple, types, mode, name } = {}, _a, m) => {
+      filesOwnPage(m, 'files');
+      const win = m?.window || 'main';
+      const method = kind === 'save' ? 'dialog.saveFile' : kind === 'directory' ? 'dialog.pickFolder'
+        : multiple ? 'dialog.openFiles' : 'dialog.openFile';
+      const got = await askDialog(method, { types, name });
+      if (!got) return null;
+      const list = Array.isArray(got) ? got : [got];
+      const opts = kind === 'save'
+        ? { kind: 'file', mode: 'readwrite', create: true }
+        : { kind: kind === 'directory' ? 'directory' : 'file', mode: mode === 'readwrite' ? 'readwrite' : 'read' };
+      return Promise.all(list.map((p) => fileGrant(win, p, opts)));
+    },
+    'files.fromDrop': async ({ path, mode } = {}, _a, m) => {
+      filesOwnPage(m, 'files');
+      if (!offeredPaths.has(String(path)))
+        throw new Error('tiny.files.fromDrop: not a path that was dropped on the app or opened with it');
+      return fileGrant(m?.window || 'main', String(path), { mode: mode === 'readwrite' ? 'readwrite' : 'read' });
+    },
+    // requestPermission({ mode: 'readwrite' }) on a read grant: ask the user
+    'files.upgrade': async ({ t } = {}, _a, m) => {
+      filesOwnPage(m, 'files');
+      const win = m?.window || 'main';
+      const info = await ask('FUPGRADE', [win, String(t), 0].join('\t'));
+      if (!info || info.err) return false;
+      if (info.write) return true;
+      const yes = await askDialog('dialog.confirm', {
+        message: `Allow ${title} to save changes to “${info.name}”?`,
+        detail: info.path, ok: 'Allow', cancel: "Don't Allow",
+      });
+      if (!yes) return false;
+      const done = await ask('FUPGRADE', [win, String(t), 1].join('\t'));
+      return !!done?.write;
+    },
     'embed.url': async ({ url }) => app.embedURL(url),
     'shell.reveal': async ({ path }) => app.shell.reveal(path),
     'shell.trash': async ({ path }) => app.shell.trash(path),
@@ -4220,6 +4291,18 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   };
   const forWin = (m) => app.window(m?.window || 'main');
   const methods = { ...api, ...builtins };
+  // An app's api method named like a built-in never runs: the page's call
+  // reaches the built-in (dialogs and find even earlier, in the dispatcher)
+  // and nothing says so. Say so in dev (tinyjs dev always sets TINYJS_DEBUG).
+  if (tjs.env.TINYJS_DEBUG) {
+    const taken = new Set([...Object.keys(builtins), ...Object.keys(DIALOG_OPS), 'win.find', 'win.stopFind']);
+    for (const name of Object.keys(api ?? {})) {
+      if (taken.has(name)) {
+        console.warn(`tinyjs: warning: your backend's api.${name} is never called — "${name}" is a ` +
+          `tinyjs built-in, and tiny.api.call('${name}') reaches that instead. Rename yours.`);
+      }
+    }
+  }
   const apiGate = compileApiGate(apiAccess);
   const subframeGate = compileSubframeGate(apiAccess);
   const mediaLines = mediaTrustLines(apiAccess, [...ownPageOrigins]);
@@ -4368,7 +4451,11 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           fire('onTray', onTray, null, app);
         } else if (line.startsWith('DROP ')) {
           // Files dragged onto the window; real filesystem paths.
-          try { push('drop', { paths: JSON.parse(line.slice(5)) }); } catch {}
+          try {
+            const paths = JSON.parse(line.slice(5));
+            offerPaths(paths);
+            push('drop', { paths });
+          } catch {}
         } else if (line.startsWith('HOTKEY ')) {
           const id = line.slice(7);
           push('hotkey', { id });
@@ -4507,6 +4594,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           // "Open With" / Dock drop / file association (packaged .app only).
           try {
             const paths = JSON.parse(line.slice(10));
+            offerPaths(paths);
             push('open-files', { paths });
             fire('onOpenFiles', onOpenFiles, paths, app);
           } catch {}
@@ -4781,6 +4869,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
                 push('open-url', { url: msg.url });
                 fire('onOpenUrl', onOpenUrl, msg.url, app);
               } else if (msg.paths?.length) {
+                offerPaths(msg.paths);
                 push('open-files', { paths: msg.paths });
                 fire('onOpenFiles', onOpenFiles, msg.paths, app);
               }
@@ -4895,6 +4984,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // wants cold-start files should register its handler in its first script,
   // or read them from the backend instead.
   if (cliPaths.length) {
+    offerPaths(cliPaths);
     push('open-files', { paths: cliPaths });
     fire('onOpenFiles', onOpenFiles, cliPaths, app);
   }

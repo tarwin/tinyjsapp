@@ -835,6 +835,12 @@
       prompt: async (message, opts) => call('dialog.prompt', { message, ...dialogOpts('prompt', opts) }),   // string | null
     },
 
+    // The browser's File System API on real files (#128): the app's own
+    // folder, pickers, drops, backend grants; sync handles in Workers. The
+    // code is runtime/tiny-files.js, which gen-client puts in front of this
+    // file (the launcher also serves it to Workers as /__tiny/files.js).
+    files: typeof __tinyFilesMake === 'function' ? __tinyFilesMake(call) : undefined,
+
     // System theme; also 'sleep'/'wake' events via tiny.api.on.
     theme: {
       get: () => call('theme.get'),                      // { dark } | null

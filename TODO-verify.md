@@ -8,6 +8,33 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
+
+Built on macOS only; Windows and Linux still have the spike endpoints, so
+everything below is owed there once they're ported (TODO-file-handles.md).
+Self-driving app: `test/files/` (how to run it is in TODO-file-handles.md,
+"Running the test app"). Every line should be PASS or INFO.
+
+macOS 27.2 arm64, 2026-12-04 (seen):
+- [x] main phase 96/96 PASS, including the reload that kills every grant
+- [x] perm-ok / perm-cancel: the "Allow … to save changes" confirm upgrades
+      a read grant, Don't Allow leaves it read
+- [x] PGlite pg1 → kill -9 → pg2: 10,200/10,200 rows
+- [x] SQLite WASM (official build) sq1 → kill -9 → sq2: all rows,
+      integrity_check ok, and the pool really is in the app folder
+- [x] FileSystemObserver: appeared / modified / moved / disappeared,
+      recursive, a file watch, nothing after disconnect()
+- [ ] macOS 14 (the floor) — not run
+- [ ] a built app (`tinyjs build`), not only `tinyjs dev`
+- [ ] pickers and drops by hand: showOpenFilePicker / showSaveFilePicker /
+      showDirectoryPicker, a dropped file through fromDrop
+
+Windows (not ported yet):
+- [ ] main phase, perm-*, pg1/pg2, sq1/sq2, observer (ReadDirectoryChangesW)
+
+Linux (not ported yet):
+- [ ] main phase, perm-*, pg1/pg2, sq1/sq2, observer (inotify), x86_64 and arm64
+
 ## #127 — Quick Look `maxWidth` / `maxHeight` (`feat/127-quicklook-max-size`, 2026-12-03)
 
 macOS-only (Windows and Linux reject `quickLook` as before). The cap is an

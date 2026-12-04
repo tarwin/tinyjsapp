@@ -53,6 +53,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
       { text: 'keystrokes', link: '/docs/keystrokes' },
       { text: 'clipboard', link: '/docs/clipboard' },
       { text: 'store', link: '/docs/store' },
+      { text: 'files', link: '/docs/files' },
       { text: 'secrets & auth', link: '/docs/secrets' },
       { text: 'permissions', link: '/docs/permissions' },
       { text: 'audio filters', link: '/docs/audio' },

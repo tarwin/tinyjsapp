@@ -27,6 +27,18 @@
 //                                                    call directly via
 //                                                    webview_return; op is one
 //                                                    of open|openmulti|dir|save
+//                         FGRANT <qid> <win>\t<kind>\t<r|rw>\t<create>\t<path>
+//                                                    mint a tiny.files grant
+//                                                    for that window; GOT
+//                                                    <qid> {t,name,kind,write}
+//                                                    | {err} (kind: file |
+//                                                    directory | any)
+//                         FUPGRADE <qid> <win>\t<token>\t<0|1>
+//                                                    name a grant (0) / make it
+//                                                    read-write (1, the user
+//                                                    said yes); GOT <qid> json
+//                         FAPPDIR <path>             tiny.files.getDirectory()'s
+//                                                    folder (created on use)
 //                         RELOAD                     re-read the HTML file and
 //                                                    re-render (dev hot-reload)
 //                         MENUBEGIN / MENU <title> /
@@ -324,6 +336,7 @@
 #include <objc/runtime.h>
 #include "tiny_client.h" // generated from runtime/tiny.js (gen-client.sh)
 #include "combo.h"       // hotkey / keystroke combo parsing, shared by the three launchers
+#include "tiny_files.h"  // tiny.files: grants + ops behind app://localhost/__tiny/files/
 #endif
 
 #include <map>
@@ -338,7 +351,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <map>
-#include <memory>   // shared_ptr (SPIKE(file-handles))
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -346,7 +359,6 @@
 #include <thread>
 
 #include <spawn.h>
-#include <dirent.h>   // opendir (SPIKE(file-handles))
 #include <fcntl.h>    // open (tiny-media://file)
 #include <sys/socket.h>
 #include <sys/stat.h> // stat (tiny-media://file)
@@ -5799,13 +5811,13 @@ static NSString *tiny_media_file_mime(NSString *path) {
     h[@"Access-Control-Allow-Headers"] = @"*";
     h[@"Access-Control-Expose-Headers"] = @"*";
   }
-  [self stream:f size:st.st_size headers:h task:task];
+  [self stream:f fd:nullptr size:st.st_size headers:h task:task];
 }
 // Send one regular file (already resolved and allowed) as the response,
 // honouring a single byte range. h: the headers to send besides the
 // length/range ones.
-- (void)stream:(std::string)f size:(long long)fsize headers:(NSMutableDictionary *)h
-          task:(id<WKURLSchemeTask>)task {
+- (void)stream:(std::string)f fd:(tf::FdP)held size:(long long)fsize
+       headers:(NSMutableDictionary *)h task:(id<WKURLSchemeTask>)task {
   // One byte range (bytes=a-b, a-, -n) — all a media element sends. A
   // multi-range request just gets the whole file.
   long long size = fsize, start = 0, end = size - 1;
@@ -5842,6 +5854,12 @@ static NSString *tiny_media_file_mime(NSString *path) {
   NSHTTPURLResponse *resp = [[[NSHTTPURLResponse alloc]
       initWithURL:task.request.URL statusCode:partial ? 206 : 200
       HTTPVersion:@"HTTP/1.1" headerFields:h] autorelease];
+  [self pump:f fd:held start:start len:len resp:resp task:task];
+}
+// Send [start, start+len) of a file as the body of resp: the file at path
+// f, or (tiny.files) an fd already open, which this keeps alive until done.
+- (void)pump:(std::string)f fd:(tf::FdP)held start:(long long)start len:(long long)len
+        resp:(NSHTTPURLResponse *)resp task:(id<WKURLSchemeTask>)task {
   [_live addObject:task];
   // Read off the main thread (a network share can stall), hand every chunk
   // to WebKit on main — where stopURLSchemeTask runs too, so _live needs no
@@ -5851,7 +5869,7 @@ static NSString *tiny_media_file_mime(NSString *path) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     __block BOOL alive = YES;
     __block NSError *err = nil;
-    int fd = open(file.c_str(), O_RDONLY);
+    int fd = held ? held->fd : open(file.c_str(), O_RDONLY);
     if (fd < 0)
       err = [[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil] retain];
     dispatch_sync(dispatch_get_main_queue(), ^{
@@ -5882,7 +5900,7 @@ static NSString *tiny_media_file_mime(NSString *path) {
       }
     }
     free(buf);
-    if (fd >= 0) close(fd);
+    if (fd >= 0 && !held) close(fd);
     dispatch_sync(dispatch_get_main_queue(), ^{
       if (![self->_live containsObject:task]) return;
       [self->_live removeObject:task];
@@ -5943,7 +5961,7 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
   }
   return S_ISREG(st->st_mode) ? std::string(real) : "";
 }
-- (void)serveApp:(id<WKURLSchemeTask>)task {
+- (void)serveApp:(id<WKURLSchemeTask>)task wv:(WKWebView *)wv {
   NSURL *u = task.request.URL;
   NSString *org = [task.request valueForHTTPHeaderField:@"Origin"];
   std::string who = org ? std::string(org.UTF8String)
@@ -5958,8 +5976,12 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
   NSString *path = u.path.length ? u.path : @"/"; // percent-decoded
   if ([u.absoluteString hasSuffix:@"/"] && ![path hasSuffix:@"/"])
     path = [path stringByAppendingString:@"/"]; // NSURL drops a trailing '/'
-  if ([path hasPrefix:@"/__tiny/spike/"]) { // SPIKE(file-handles) — throwaway
-    [self serveSpike:task path:path];
+  if ([path hasPrefix:@"/__tiny/files/"]) {
+    [self serveFiles:task wv:wv path:path];
+    return;
+  }
+  if ([path isEqualToString:@"/__tiny/files.js"]) {
+    [self serveFilesModule:task];
     return;
   }
   if ([path hasPrefix:@"/__tiny/file/"]) {
@@ -6000,259 +6022,310 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
     @"Content-Type": tiny_media_file_mime([NSString stringWithUTF8String:f.c_str()]),
     @"Cache-Control": @"no-cache",
   }];
-  if (getenv("TINYJS_SPIKE_COI")) { // SPIKE(file-handles): crossOriginIsolated
-    h[@"Cross-Origin-Opener-Policy"] = @"same-origin";
-    h[@"Cross-Origin-Embedder-Policy"] = @"require-corp";
-  }
-  [self stream:f size:st.st_size headers:h task:task];
+  [self stream:f fd:nullptr size:st.st_size headers:h task:task];
 }
-// SPIKE(file-handles) — throwaway endpoints to measure a binary file path.
-//   /__tiny/spike/echo        any method: what body did WebKit hand us?
-//   /__tiny/spike/f/<name>    GET (Range) reads; PUT writes the body at
-//                             X-At (default 0); POST ?op=size|fsync|truncate&n=
-// Files live in $TINYJS_SPIKE_DIR only; names are [A-Za-z0-9._-]. No tokens.
-static NSData *spike_json(NSDictionary *d) {
-  return [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+// --- tiny.files (#128): app://localhost/__tiny/files/<op> ------------------
+// The transport of the page's File System API: runtime/tiny-files.js is the
+// client, native/tiny_files.h the ops and the grant table, and
+// TODO-file-handles.md the spec. serveApp has already checked that the
+// request comes from the app's own pages. Every op carries a grant token in
+// X-Tiny-Files (checked in tf::handle, with the window it belongs to); a
+// request without that header is refused before its body is read (a Blob
+// body is our client's bug, and WebKitGTK crashes reading one). The url
+// reads (u/<token>/<name>) carry their own read-only token instead, since a
+// media element can't send headers. Responses are never documents.
+static void tiny_files_safe(NSMutableDictionary *h) {
+  h[@"Cache-Control"] = @"no-store";
+  h[@"X-Content-Type-Options"] = @"nosniff";
+  h[@"Content-Security-Policy"] = @"sandbox";
 }
-- (void)spikeReply:(id<WKURLSchemeTask>)task code:(NSInteger)code json:(NSDictionary *)d {
-  NSData *body = spike_json(d);
-  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
-      initWithURL:task.request.URL statusCode:code HTTPVersion:@"HTTP/1.1"
-     headerFields:@{@"Content-Type": @"application/json",
-                    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
-                    @"Cache-Control": @"no-cache"}] autorelease];
+- (void)filesReply:(id<WKURLSchemeTask>)task json:(const std::string &)j {
   if (![_live containsObject:task]) return;
   [_live removeObject:task];
+  NSData *body = [NSData dataWithBytes:j.data() length:j.size()];
+  NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"Content-Type": @"application/json",
+    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length]}];
+  tiny_files_safe(h);
+  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
+      initWithURL:task.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:h] autorelease];
   @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
   @catch (NSException *e) {}
 }
-// The request body, from HTTPBody or by draining HTTPBodyStream (off main).
-static NSData *spike_body(NSURLRequest *req, NSString **how) {
-  if (req.HTTPBody) { *how = @"HTTPBody"; return req.HTTPBody; }
+// The request body: HTTPBody, or drained from HTTPBodyStream (off main).
+static void tiny_req_body(NSURLRequest *req, std::string &out) {
+  if (req.HTTPBody) {
+    out.assign((const char *)req.HTTPBody.bytes, req.HTTPBody.length);
+    return;
+  }
   NSInputStream *s = req.HTTPBodyStream;
-  if (!s) { *how = @"none"; return nil; }
-  *how = @"HTTPBodyStream";
-  NSMutableData *d = [NSMutableData data];
+  if (!s) return;
   [s open];
-  uint8_t buf[256 * 1024];
+  std::vector<char> buf(256 * 1024);
   for (;;) {
-    NSInteger n = [s read:buf maxLength:sizeof buf];
+    NSInteger n = [s read:(uint8_t *)buf.data() maxLength:buf.size()];
     if (n <= 0) break;
-    [d appendBytes:buf length:(NSUInteger)n];
+    out.append(buf.data(), (size_t)n);
   }
   [s close];
-  return d;
 }
-// /__tiny/spike/fs/<rel path>?op=… — a directory tree under $TINYJS_SPIKE_DIR
-// for a PGlite filesystem. Every answer is 200; failures are {"err":"ENOENT"}.
-//   GET  ?at=&len=        → raw bytes (short at EOF)
-//   PUT  ?at=             body written there → {"n":written}
-//   POST op=stat|readdir|mkdir|rmdir|unlink|create|truncate&n=|rename&to=|fsync
-static NSString *spike_errno(int e) {
-  switch (e) {
-    case ENOENT: return @"ENOENT"; case EEXIST: return @"EEXIST";
-    case ENOTDIR: return @"ENOTDIR"; case EISDIR: return @"EISDIR";
-    case ENOTEMPTY: return @"ENOTEMPTY"; case EBADF: return @"EBADF";
-    default: return [NSString stringWithFormat:@"E%d", e];
-  }
-}
-// rel must be "" or segments of [A-Za-z0-9._-], never "." or "..".
-static bool spike_rel_ok(NSString *rel) {
-  if (!rel.length) return true;
-  NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
-      @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"] invertedSet];
-  for (NSString *seg in [rel componentsSeparatedByString:@"/"]) {
-    if (!seg.length || [seg isEqualToString:@"."] || [seg isEqualToString:@".."] ||
-        [seg rangeOfCharacterFromSet:bad].location != NSNotFound)
-      return false;
-  }
-  return true;
-}
-- (void)spikeBytes:(id<WKURLSchemeTask>)task data:(NSData *)body {
-  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
-      initWithURL:task.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
-     headerFields:@{@"Content-Type": @"application/octet-stream",
-                    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
-                    @"Cache-Control": @"no-cache"}] autorelease];
-  if (![_live containsObject:task]) return;
-  [_live removeObject:task];
-  @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
-  @catch (NSException *e) {}
-}
-// Held fds per path (SPIKE(file-handles)): Windows showed open+close per
-// write is the trap; TINYJS_SPIKE_NOCACHE=1 opens and closes per request.
-struct SpikeFd { int fd; explicit SpikeFd(int f) : fd(f) {} ~SpikeFd() { if (fd >= 0) close(fd); } };
-using SpikeFdP = std::shared_ptr<SpikeFd>;
-static std::mutex g_spike_mx;
-static std::map<std::string, SpikeFdP> g_spike_fds;
-static bool spike_nocache() { static int v = -1; if (v < 0) v = getenv("TINYJS_SPIKE_NOCACHE") ? 1 : 0; return v; }
-static SpikeFdP spike_open(const std::string &p, bool create) {
-  if (!spike_nocache()) {
-    std::lock_guard<std::mutex> lk(g_spike_mx);
-    auto it = g_spike_fds.find(p);
-    if (it != g_spike_fds.end()) return it->second;
-  }
-  int fd = open(p.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
-  if (fd < 0) return nullptr;
-  auto h = std::make_shared<SpikeFd>(fd);
-  if (spike_nocache()) return h;
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  if (g_spike_fds.size() >= 512) g_spike_fds.clear();
-  return g_spike_fds.emplace(p, h).first->second;
-}
-static void spike_forget(const std::string &p) {
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  for (auto it = g_spike_fds.begin(); it != g_spike_fds.end();) {
-    const std::string &k = it->first;
-    if (k == p || (k.size() > p.size() && !k.compare(0, p.size(), p) && k[p.size()] == '/')) it = g_spike_fds.erase(it);
-    else ++it;
-  }
-}
-- (void)serveSpikeFS:(id<WKURLSchemeTask>)task rel:(NSString *)rel {
+static std::string tiny_winid_for_webview(WKWebView *wv);
+static std::string tiny_files_watch_op(const tf::Req &r);
+static void tiny_files_eval(const std::string &win, const std::string &js); // after do_eval_win
+- (void)serveFiles:(id<WKURLSchemeTask>)task wv:(WKWebView *)wv path:(NSString *)path {
   NSURLRequest *req = task.request;
-  const char *dirEnv = getenv("TINYJS_SPIKE_DIR");
-  NSURLComponents *c = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
-  NSMutableDictionary *q = [NSMutableDictionary dictionary];
-  for (NSURLQueryItem *qi in c.queryItems) if (qi.value) q[qi.name] = qi.value;
-  NSString *to = q[@"to"];
-  if (!dirEnv || !spike_rel_ok(rel) || (to && !spike_rel_ok(to))) {
-    tiny_app_status(task, 403, @"spike: bad path or no TINYJS_SPIKE_DIR");
+  NSString *acc = [req valueForHTTPHeaderField:@"Accept"];
+  if (acc && [acc rangeOfString:@"text/html"].location != NSNotFound) {
+    tiny_app_status(task, 403, @"tiny.files: not loadable as a page");
     return;
   }
-  std::string root = dirEnv;
-  std::string p = rel.length ? root + "/" + rel.UTF8String : root;
-  std::string toP = to ? root + "/" + to.UTF8String : "";
-  NSString *method = req.HTTPMethod ?: @"GET";
-  [_live addObject:task];
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    if ([method isEqualToString:@"GET"]) {
-      long long at = [q[@"at"] longLongValue], len = [q[@"len"] longLongValue];
-      NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)MAX(0LL, len)];
-      SpikeFdP h = len > 0 ? spike_open(p, false) : nullptr;
-      ssize_t n = h ? pread(h->fd, d.mutableBytes, d.length, at) : 0;
-      d.length = (NSUInteger)MAX((ssize_t)0, n);
-      dispatch_async(dispatch_get_main_queue(), ^{ [self spikeBytes:task data:d]; });
-      return;
-    }
-    NSDictionary *out = nil;
-    int e = 0;
-    if ([method isEqualToString:@"PUT"]) {
-      NSString *how = nil;
-      NSData *body = spike_body(req, &how);
-      SpikeFdP h = spike_open(p, true);
-      ssize_t w = h ? pwrite(h->fd, body.bytes, body.length, [q[@"at"] longLongValue]) : -1;
-      if (w < 0) e = errno;
-      out = e ? @{@"err": spike_errno(e)} : @{@"n": @(w)};
-    } else {
-      NSString *op = q[@"op"] ?: @"stat";
+  std::string win = tiny_winid_for_webview(wv);
+  NSString *rest = [path substringFromIndex:@"/__tiny/files/".length];
+  if ([rest hasPrefix:@"u/"]) {
+    NSArray *parts = [rest componentsSeparatedByString:@"/"];
+    std::string utok = parts.count > 1 ? std::string([parts[1] UTF8String]) : "";
+    NSString *name = parts.lastObject;
+    [_live addObject:task];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      tf::FdP f;
       struct stat st;
-      if ([op isEqualToString:@"stat"]) {
-        if (stat(p.c_str(), &st) != 0) e = errno;
-        else out = @{@"dir": @(S_ISDIR(st.st_mode)), @"size": @(st.st_size),
-                     @"mode": @(st.st_mode), @"mtime": @(st.st_mtimespec.tv_sec * 1000.0)};
-      } else if ([op isEqualToString:@"readdir"]) {
-        DIR *d = opendir(p.c_str());
-        if (!d) e = errno;
-        else {
-          NSMutableArray *names = [NSMutableArray array];
-          while (struct dirent *de = readdir(d))
-            if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
-              [names addObject:[NSString stringWithUTF8String:de->d_name]];
-          closedir(d);
-          out = @{@"names": names};
+      int e = tf::url_open(win, utok, f, &st);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self->_live containsObject:task]) return;
+        [self->_live removeObject:task];
+        if (e) {
+          tiny_app_status(task, e == EACCES ? 403 : 404, @"tiny.files: no such file, or the url's access ended");
+          return;
         }
-      } else if ([op isEqualToString:@"mkdir"]) { if (mkdir(p.c_str(), 0755)) e = errno; }
-      else if ([op isEqualToString:@"rmdir"]) { spike_forget(p); if (rmdir(p.c_str())) e = errno; }
-      else if ([op isEqualToString:@"unlink"]) { spike_forget(p); if (unlink(p.c_str())) e = errno; }
-      else if ([op isEqualToString:@"rename"]) { spike_forget(p); if (!toP.empty()) spike_forget(toP); if (!to || rename(p.c_str(), toP.c_str())) e = to ? errno : EINVAL; }
-      else if ([op isEqualToString:@"create"]) {
-        if (!spike_open(p, true)) e = errno;
-      } else if ([op isEqualToString:@"truncate"]) { if (truncate(p.c_str(), [q[@"n"] longLongValue])) e = errno; }
-      else if ([op isEqualToString:@"fsync"]) {
-        SpikeFdP h = spike_open(p, false);
-        if (!h || fcntl(h->fd, F_FULLFSYNC)) e = errno;
-      } else e = EINVAL;
-      if (!out) out = e ? @{@"err": spike_errno(e)} : @{};
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{ [self spikeReply:task code:200 json:out]; });
-  });
-}
-- (void)serveSpike:(id<WKURLSchemeTask>)task path:(NSString *)path {
-  NSURLRequest *req = task.request;
-  if ([path hasPrefix:@"/__tiny/spike/fs"]) {
-    NSString *rel = [path substringFromIndex:@"/__tiny/spike/fs".length];
-    while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
-    while ([rel hasSuffix:@"/"]) rel = [rel substringToIndex:rel.length - 1];
-    [self serveSpikeFS:task rel:rel];
+        NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+          @"Content-Type": tiny_media_file_mime(name)}];
+        tiny_files_safe(h);
+        [self stream:"" fd:f size:st.st_size headers:h task:task];
+      });
+    });
     return;
   }
-  NSString *method = req.HTTPMethod ?: @"GET";
-  const char *dirEnv = getenv("TINYJS_SPIKE_DIR");
-  std::string file;
-  if ([path hasPrefix:@"/__tiny/spike/f/"]) {
-    NSString *name = [path substringFromIndex:@"/__tiny/spike/f/".length];
-    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
-        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"] invertedSet];
-    if (!dirEnv || !name.length || [name hasPrefix:@"."] ||
-        [name rangeOfCharacterFromSet:bad].location != NSNotFound) {
-      tiny_app_status(task, 403, @"spike: bad name or no TINYJS_SPIKE_DIR");
-      return;
-    }
-    file = std::string(dirEnv) + "/" + name.UTF8String;
-    if ([method isEqualToString:@"GET"]) {
-      struct stat st;
-      if (stat(file.c_str(), &st) != 0) { tiny_app_status(task, 404, @"spike: no file"); return; }
-      NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"Content-Type": @"application/octet-stream", @"Cache-Control": @"no-cache"}];
-      [self stream:file size:st.st_size headers:h task:task];
-      return;
-    }
-  } else if (![path isEqualToString:@"/__tiny/spike/echo"]) {
-    tiny_app_status(task, 404, @"spike: unknown");
+  NSString *tok = [req valueForHTTPHeaderField:@"X-Tiny-Files"];
+  if (!tok.length) {
+    tiny_app_status(task, 403, @"tiny.files: no grant token");
     return;
   }
-  [_live addObject:task];
-  NSString *at = [req valueForHTTPHeaderField:@"X-At"];
+  auto r = std::make_shared<tf::Req>();
+  r->win = win;
+  r->method = (req.HTTPMethod ?: @"GET").UTF8String;
+  r->op = rest.UTF8String;
+  r->token = tok.UTF8String;
   NSURLComponents *c = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
-  NSString *op = nil, *nArg = nil;
-  for (NSURLQueryItem *qi in c.queryItems) {
-    if ([qi.name isEqualToString:@"op"]) op = qi.value;
-    if ([qi.name isEqualToString:@"n"]) nArg = qi.value;
-  }
-  BOOL echo = file.empty();
+  for (NSURLQueryItem *qi in c.queryItems)
+    if (qi.value) r->q[qi.name.UTF8String] = qi.value.UTF8String;
+  [_live addObject:task];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSString *how = nil;
-    NSData *body = [method isEqualToString:@"GET"] ? nil : spike_body(req, &how);
-    NSDictionary *out;
-    NSInteger code = 200;
-    if (echo) {
-      out = @{@"method": method, @"how": how ?: @"none", @"len": @(body.length),
-              @"ctype": [req valueForHTTPHeaderField:@"Content-Type"] ?: @""};
-    } else if ([method isEqualToString:@"PUT"]) {
-      SpikeFdP h = spike_open(file, true);
-      int fd = h ? h->fd : -1;
-      long long off = at.longLongValue;
-      ssize_t w = fd < 0 ? -1 : pwrite(fd, body.bytes, body.length, off);
-      struct stat st; if (fd >= 0) fstat(fd, &st);
-      if (w < 0) code = 500;
-      out = @{@"how": how ?: @"none", @"written": @(w), @"size": @(fd >= 0 ? st.st_size : -1)};
-    } else { // POST ?op=
-      SpikeFdP h = spike_open(file, true);
-      int fd = h ? h->fd : -1;
-      int rc = 0;
-      if ([op isEqualToString:@"fsync"]) rc = fcntl(fd, F_FULLFSYNC);
-      else if ([op isEqualToString:@"truncate"]) rc = ftruncate(fd, nArg.longLongValue);
-      struct stat st = {}; if (fd >= 0) fstat(fd, &st);
-      out = @{@"op": op ?: @"size", @"rc": @(rc), @"size": @(st.st_size)};
-    }
+    if (r->method != "GET") tiny_req_body(req, r->body);
+    tf::Resp out;
+    if (r->op == "watch" || r->op == "unwatch") out.json = tiny_files_watch_op(*r);
+    else tf::handle(*r, out);
     dispatch_async(dispatch_get_main_queue(), ^{
-      [self spikeReply:task code:code json:out];
+      if (!out.fd) { [self filesReply:task json:out.json]; return; }
+      if (![self->_live containsObject:task]) return;
+      [self->_live removeObject:task];
+      NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Content-Type": @"application/octet-stream",
+        @"Content-Length": [NSString stringWithFormat:@"%lld", out.len],
+        @"X-Size": [NSString stringWithFormat:@"%lld", out.size],
+        @"X-Mtime": [NSString stringWithFormat:@"%lld", (long long)out.mtime]}];
+      tiny_files_safe(h);
+      NSHTTPURLResponse *resp = [[[NSHTTPURLResponse alloc]
+          initWithURL:task.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:h] autorelease];
+      [self pump:"" fd:out.fd start:out.at len:out.len resp:resp task:task];
     });
   });
 }
+// --- tiny.files watching: FileSystemObserver on FSEvents ------------------
+// observe() → op "watch": the grant is checked (tf::watch_target), then an
+// FSEvents stream on the real path pushes change records straight into the
+// window's page (window.__tinyFilesWatch, set up by tiny-files.js). A
+// watch belongs to its window and stops with its grants (navigation,
+// close) or on unobserve. A file is watched through its folder.
+struct TinyWatch {
+  std::string id, win, root, file; // root: watched dir; file: name in it, or ""
+  bool recursive = false;
+  FSEventStreamRef stream = nullptr;
+  // a rename's first half (the old path), waiting for its second
+  std::string pendingFrom;
+  FSEventStreamEventId pendingId = 0;
+  bool pendingDir = false;
+  // paths this watch has reported as there: FSEvents keeps an item's
+  // "created" flag on its later events, which would read as appeared again
+  std::set<std::string> known;
+};
+static std::mutex g_watch_mx;
+static std::map<std::string, TinyWatch *> g_watches;
+static dispatch_queue_t tiny_watch_q() {
+  static dispatch_queue_t q = dispatch_queue_create("tinyjs.files.watch", DISPATCH_QUEUE_SERIAL);
+  return q;
+}
+static std::string tiny_watch_path_json(const std::string &rel) {
+  std::string out = "[";
+  size_t i = 0;
+  bool first = true;
+  while (i < rel.size()) {
+    size_t j = rel.find('/', i);
+    if (j == std::string::npos) j = rel.size();
+    if (j > i) { out += (first ? "" : ",") + tf::jstr(rel.substr(i, j - i)); first = false; }
+    i = j + 1;
+  }
+  return out + "]";
+}
+static void tiny_watch_cb(ConstFSEventStreamRef, void *info, size_t n, void *paths,
+                          const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+  TinyWatch *w = (TinyWatch *)info;
+  char **ps = (char **)paths;
+  std::string recs;
+  auto add = [&](const std::string &type, const std::string &rel, bool dir, const std::string *from) {
+    if (type == "appeared" || type == "moved") w->known.insert(rel);
+    else if (type == "disappeared") w->known.erase(rel);
+    if (from) w->known.erase(*from);
+    if (w->known.size() > 10000) w->known.clear();
+    recs += recs.empty() ? "" : ",";
+    recs += "{\"type\":\"" + type + "\",\"path\":" + tiny_watch_path_json(rel) +
+            ",\"kind\":\"" + (dir ? "directory" : "file") + "\"" +
+            (from ? ",\"from\":" + tiny_watch_path_json(*from) : std::string()) + "}";
+  };
+  // map an absolute path to the watch's relative one; false = not ours
+  auto relOf = [&](const std::string &p, std::string &rel) -> bool {
+    if (p == w->root) rel.clear();
+    else if (p.compare(0, w->root.size() + 1, w->root + "/") == 0) rel = p.substr(w->root.size() + 1);
+    else return false;
+    if (!w->file.empty()) {               // a file: only that name, reported as the root
+      if (rel != w->file) return false;
+      rel.clear();
+    } else if (rel.empty() || (!w->recursive && rel.find('/') != std::string::npos)) {
+      return false;                       // the folder itself, or not a direct child
+    }
+    // our own writable swap files are noise
+    if (rel.size() > 7 && rel.compare(rel.size() - 7, 7, ".crswap") == 0) return false;
+    return true;
+  };
+  auto flushRename = [&]() {
+    if (w->pendingId) { add("disappeared", w->pendingFrom, w->pendingDir, nullptr); w->pendingId = 0; }
+  };
+  for (size_t i = 0; i < n; i++) {
+    FSEventStreamEventFlags f = flags[i];
+    if (f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
+             kFSEventStreamEventFlagKernelDropped)) {
+      flushRename();
+      add("unknown", "", true, nullptr);
+      continue;
+    }
+    if (f & kFSEventStreamEventFlagRootChanged) { flushRename(); add("errored", "", true, nullptr); continue; }
+    std::string p = ps[i], rel;
+    bool dir = f & kFSEventStreamEventFlagItemIsDir;
+    bool ours = relOf(p, rel);
+    struct stat st;
+    bool exists = lstat(p.c_str(), &st) == 0;
+    if (f & kFSEventStreamEventFlagItemRenamed) {
+      if (!exists) {                      // first half: where it was
+        flushRename();
+        if (ours) { w->pendingFrom = rel; w->pendingId = ids[i]; w->pendingDir = dir; }
+        continue;
+      }
+      if (w->pendingId && ids[i] == w->pendingId + 1) {
+        std::string from = w->pendingFrom;
+        w->pendingId = 0;
+        if (ours) add("moved", rel, dir, &from);
+        else add("disappeared", from, dir, nullptr);
+        continue;
+      }
+      flushRename();
+      if (ours) add("appeared", rel, dir, nullptr);
+      continue;
+    }
+    flushRename();
+    if (!ours) continue;
+    if ((f & kFSEventStreamEventFlagItemRemoved) && !exists) add("disappeared", rel, dir, nullptr);
+    else if ((f & kFSEventStreamEventFlagItemCreated) && exists && !w->known.count(rel)) add("appeared", rel, dir, nullptr);
+    else if (exists && (f & (kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod |
+                             kFSEventStreamEventFlagItemXattrMod | kFSEventStreamEventFlagItemChangeOwner)))
+      add("modified", rel, dir, nullptr);
+  }
+  flushRename();
+  if (recs.empty()) return;
+  std::string js = "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) + ",[" + recs + "])";
+  tiny_files_eval(w->win, js);
+}
+static void tiny_watch_stop(TinyWatch *w) {
+  // on the callback queue, so no callback is still running with w
+  dispatch_async(tiny_watch_q(), ^{
+    FSEventStreamStop(w->stream);
+    FSEventStreamInvalidate(w->stream);
+    FSEventStreamRelease(w->stream);
+    delete w;
+  });
+}
+static void tiny_files_unwatch_win(const std::string &win) {
+  std::lock_guard<std::mutex> lk(g_watch_mx);
+  for (auto it = g_watches.begin(); it != g_watches.end();) {
+    if (it->second->win == win) { tiny_watch_stop(it->second); it = g_watches.erase(it); }
+    else ++it;
+  }
+}
+// ops "watch" (p, recursive) → {w} and "unwatch" (w) → {}
+static std::string tiny_files_watch_op(const tf::Req &r) {
+  if (r.op == "unwatch") {
+    std::lock_guard<std::mutex> lk(g_watch_mx);
+    auto it = g_watches.find(tf::qs(r, "w"));
+    if (it != g_watches.end() && it->second->win == r.win) { tiny_watch_stop(it->second); g_watches.erase(it); }
+    return "{}";
+  }
+  std::string abs;
+  bool isdir = false;
+  int e = tf::watch_target(r, abs, isdir);
+  if (e) return e < 0 ? "{\"err\":\"EREVOKED\"}" : tf::jerr(e);
+  TinyWatch *w = new TinyWatch;
+  w->win = r.win;
+  w->recursive = tf::qs(r, "recursive") == "1";
+  if (isdir) w->root = abs;
+  else { w->root = abs.substr(0, abs.rfind('/')); w->file = abs.substr(abs.rfind('/') + 1); w->recursive = false; }
+  if (w->root.empty()) w->root = "/";
+  w->id = tf::rand_hex(8);
+  FSEventStreamContext ctx = {0, w, nullptr, nullptr, nullptr};
+  CFStringRef cp = CFStringCreateWithCString(nullptr, w->root.c_str(), kCFStringEncodingUTF8);
+  CFArrayRef arr = CFArrayCreate(nullptr, (const void **)&cp, 1, &kCFTypeArrayCallBacks);
+  w->stream = FSEventStreamCreate(nullptr, tiny_watch_cb, &ctx, arr, kFSEventStreamEventIdSinceNow, 0.05,
+                                  kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
+                                  kFSEventStreamCreateFlagWatchRoot);
+  CFRelease(arr);
+  CFRelease(cp);
+  if (!w->stream) { delete w; return tf::jerr(EINVAL); }
+  FSEventStreamSetDispatchQueue(w->stream, tiny_watch_q());
+  if (!FSEventStreamStart(w->stream)) {
+    FSEventStreamInvalidate(w->stream);
+    FSEventStreamRelease(w->stream);
+    delete w;
+    return tf::jerr(EINVAL);
+  }
+  std::lock_guard<std::mutex> lk(g_watch_mx);
+  g_watches[w->id] = w;
+  return "{\"w\":" + tf::jstr(w->id) + "}";
+}
+
+// /__tiny/files.js: the client as an ES module, for Workers
+//   import { files } from '/__tiny/files.js'
+- (void)serveFilesModule:(id<WKURLSchemeTask>)task {
+  std::string js = std::string(TINY_FILES_JS) +
+      "\nconst files = __tinyFilesMake(null);\nexport { files };\nexport default files;\n";
+  NSData *body = [NSData dataWithBytes:js.data() length:js.size()];
+  NSHTTPURLResponse *r = [[[NSHTTPURLResponse alloc]
+      initWithURL:task.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
+     headerFields:@{@"Content-Type": @"text/javascript; charset=utf-8",
+                    @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)body.length],
+                    @"Cache-Control": @"no-cache"}] autorelease];
+  @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
+  @catch (NSException *e) {}
+}
 - (void)webView:(WKWebView *)wv startURLSchemeTask:(id<WKURLSchemeTask>)task {
   if ([task.request.URL.scheme.lowercaseString isEqualToString:@"app"]) {
-    [self serveApp:task];
+    [self serveApp:task wv:wv];
     return;
   }
   // Who may use it (#30): a proxied response carries ACAO:*, so whoever can
@@ -7986,6 +8059,8 @@ static void reattach_to_parent(const std::string &id) {
     });
   }
   sock_write_line("WINCLOSED " + id);
+  tf::revoke_win(id);
+  tiny_files_unwatch_win(id);
   g_last_winstate.erase(id);
   g_traffic_pos.erase(id);
   g_traffic_default.erase(id);
@@ -8304,6 +8379,10 @@ static void do_eval_win(webview_t w, void *arg) {
   }
   delete req;
 }
+// tiny.files watch records into one window's page
+static void tiny_files_eval(const std::string &win, const std::string &js) {
+  launcher_dispatch(g_w, do_eval_win, new EvalReq{win, js});
+}
 #else
 struct ReplyReq { std::string composite; int status; std::string json; };
 struct WinOpenReq {
@@ -8553,6 +8632,9 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
   tiny_nav_event(wv, "start", wv.URL, nil);
 }
 - (void)webView:(WKWebView *)wv didCommitNavigation:(WKNavigation *)nav {
+  // a new document: the old one's tiny.files grants die with it
+  tf::revoke_win(tiny_winid_for_webview(wv));
+  tiny_files_unwatch_win(tiny_winid_for_webview(wv));
   tiny_nav_event(wv, "commit", wv.URL, nil);
 }
 - (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)nav {
@@ -10028,6 +10110,29 @@ static void sock_read_loop() {
         req->op = parts[0];
         req->args.assign(parts.begin() + 1, parts.end());
         launcher_dispatch(g_w, do_dialog, req);
+      } else if (line.rfind("FGRANT ", 0) == 0 || line.rfind("FUPGRADE ", 0) == 0) {
+        // tiny.files grants, minted for the backend (pickers, drops,
+        // app.files.grant, a confirmed requestPermission):
+        //   FGRANT <qid> <win>\t<file|directory|any>\t<r|rw>\t<create 0|1>\t<path>
+        //   FUPGRADE <qid> <win>\t<token>\t<commit 0|1>
+        // answered GOT <qid> <json>, off the reader thread (a path on a
+        // network share can stall).
+        bool up = line[1] == 'U';
+        size_t sp = line.find(' ', up ? 9 : 7);
+        if (sp == std::string::npos) continue;
+        std::string qid = line.substr(up ? 9 : 7, sp - (up ? 9 : 7));
+        std::vector<std::string> p = split_tabs(line.substr(sp + 1));
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          std::string j;
+          if (up)
+            j = p.size() >= 3 ? tf::upgrade(p[0], p[1], p[2] == "1") : tf::jerr(EINVAL);
+          else
+            j = p.size() >= 5 ? tf::grant(p[0], wire_unescape(p[4]), p[1], p[2] == "rw", p[3] == "1")
+                              : tf::jerr(EINVAL);
+          sock_write_line("GOT " + qid + " " + j);
+        });
+      } else if (line.rfind("FAPPDIR ", 0) == 0) {
+        tf::set_appdir(wire_unescape(line.substr(8)));
       } else if (line.rfind("NAVR ", 0) == 0) {
         // NAVR <qid> allow|deny|external — answer to a held NAVQ policy ask.
         size_t sp = line.find(' ', 5);

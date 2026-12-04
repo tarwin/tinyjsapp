@@ -61,6 +61,8 @@ The same holds for every `tiny` call that rejects. Other reasons a call rejects:
 | `unknown method: <name>` | no `api` function, and no built-in call, has that name |
 | `"<name>" is disabled by tinyjs.json "api"` | the [`api`](./config#api) gate in tinyjs.json doesn't allow that call for this page's origin |
 
+Built-in calls win over your own: an `api` function named like one of them (`log`, `ping`, `quit`, `fetch`, `dialog.openFile`, `win.setTitle` …) is never called, because the page's call reaches the built-in. `tinyjs dev` prints a warning for each one at startup. Rename yours.
+
 For errors the page should handle in code, return `{ ok: false, reason }` instead of throwing — the stack and any custom fields on a thrown error stay in the backend.
 
 ## events from the backend {#events}

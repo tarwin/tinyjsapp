@@ -1,6 +1,11 @@
 # File handles: fast page ↔ disk I/O (#128)
 
 Branch `feat/file-handles`. Started as a spike on 2026-12-03 (macOS only).
+**Status 2026-12-04:** API v1 (below) is built on macOS (launcher
+`native/tiny_files.h` + `launcher-macos.cc`, client `runtime/tiny-files.js`,
+backend `app.files.grant` / `files.*` in bridge.js, types, docs/docs/files.md)
+and passes `test/files/` (see "The real API on macOS"). Windows and Linux
+still run the SPIKE endpoints; porting them is next.
 
 ## Why
 
@@ -256,6 +261,52 @@ PGlite (same workload, durable=wal):
 | indexed lookup | 0.19 ms | 0.17 ms (0 requests) |
 | reopen after `kill -9` | – | 0.89 s, 10,200/10,200 rows |
 
+## The real API on macOS (2026-12-04)
+
+Built to the v1 spec below. Test app: `test/files/` (see "Running the test
+app"). Results on the M-series dev box, macOS 27.2:
+
+- `main` phase: 96/96 PASS — grants and their limits (symlinks never
+  followed, `..`/absolute names refused, a file grant can't rename over a
+  sibling), the standard handle surface, writables (swap file + atomic
+  rename, `abort()`), locks across modes, Worker sync handles,
+  `syncDirectory`, `list()`, lazy `getFile`, `url()` with Range,
+  FileSystemObserver, and every grant dying on reload.
+- `perm-ok` / `perm-cancel`: the native "Allow … to save changes" confirm
+  upgrades a read grant / leaves it read (needs a click, or the test hook).
+- Speed: 50 MB write 30–49 ms, read 53–90 ms; Worker sync handle 8 KB
+  ~5,000 writes/s and ~5,000 reads/s.
+- **PGlite 0.3.16** on TinyFS over `syncDirectory` (`pg1`/`pg2`): initdb
+  3.1 s (12,516 calls, 44.5 MB), 10k-row insert 89 ms, single-row commit
+  5.29 ms (WAL fsync), indexed lookup 0.12 ms; reopen after kill -9 615 ms
+  with 10,200/10,200 rows.
+- **SQLite WASM 3.54.1, the official npm build, unmodified** (`sq1`/`sq2`):
+  `files.install()` in the Worker, then its own `opfs-sahpool` VFS. 10k-row
+  transaction 46 ms; autocommit 23–29 ms each = 5–6 `F_FULLFSYNC`s of
+  ~3.7 ms (rollback journal, sahpool has no WAL; `synchronous=NORMAL` barely
+  helps); reopen after kill -9: all rows, `integrity_check` ok.
+
+Things the build taught (keep):
+
+- **WebKit has its own OPFS in Workers.** If `install()` doesn't take,
+  sqlite-wasm silently runs on WebKit's private store
+  (`~/Library/WebKit/<app>/WebsiteData/…/FileSystem`) and every test still
+  PASSes. The first sq1 run did exactly that. `sq1` now asserts the pool is
+  in the app folder.
+- **WebKit drops expandos on `navigator.storage`.** `install()` first set
+  `getDirectory` on the instance; after sqlite-wasm's init (heavy
+  allocation → GC) the wrapper was recreated without it. It now goes on
+  `StorageManager.prototype`, and `sq1` checks it survives init.
+- **FSEvents keeps an item's "created" flag** on its later events, so a
+  rewrite reads as created again. The watcher remembers what it has reported
+  (`known`) and only calls the first one `appeared`. Renames come as two
+  events with consecutive ids (old path gone, new path present) → one
+  `moved`; an unpaired half is `appeared`/`disappeared`. Our `.crswap`
+  files are filtered out.
+- `join('db', '')` once produced `'db/'` → an empty path segment →
+  EINVAL on PGlite's first readdir. Fixed in the client; the TinyFS debug
+  trace (`TINYJS_FILES_DEBUG=1`) found it.
+
 ## Spike endpoints (THROWAWAY: no tokens, fixed root only)
 
 All under the app:// handler, on pages served with `"pageOrigin": "app"`,
@@ -294,6 +345,27 @@ the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 
 ## Running the test app
 
+The real API (`test/files/`, macOS today):
+
+```sh
+node test/files/fetch-pglite.mjs    # once each: vendor/ is gitignored
+node test/files/fetch-sqlite.mjs
+cd test/files/app
+TINYJS_FILES_DIR=/new/empty/dir tinyjs dev                       # main phase (reloads itself once)
+TINYJS_FILES_PHASE=pg1 TINYJS_FILES_DIR=… tinyjs dev              # PGlite: until "files: KILLME", then kill -9
+TINYJS_FILES_PHASE=pg2 TINYJS_FILES_DIR=<same> tinyjs dev         # reopen + verify
+TINYJS_FILES_PHASE=sq1 / sq2                                      # the same for SQLite WASM
+TINYJS_FILES_PHASE=perm-ok / perm-cancel                          # shows a confirm: click Allow / Don't Allow
+```
+
+Lines print as `files: PASS|FAIL|INFO|KILLME …`. Also
+`TINYJS_FILES_DURABLE=none|wal|all` and `TINYJS_FILES_DEBUG=1` (TinyFS
+trace). A dev launcher is a temp copy named after the app, so kill
+`tinyjs dev`'s child processes by pid, not `pgrep -x launcher-macos`.
+
+The old spike app (kept until Windows and Linux are ported, then deleted;
+it no longer runs on macOS, whose spike endpoints are gone):
+
 ```sh
 node test/file-handles/fetch-pglite.mjs          # once: PGlite into vendor/ (gitignored)
 cd test/file-handles/app
@@ -314,6 +386,39 @@ names itself. Use a NEW empty dir per pg1 run. Windows PowerShell:
 `pgrep -x launcher-macos`, Linux `pgrep -x launcher-linux` (see CLAUDE.md
 for the rules), Windows `taskkill /F /IM launcher-win.exe`.
 
+## What it's for (release notes, docs, tests)
+
+Pages get the browser's File System API on real files, fast. Beyond
+PGlite:
+
+- **Databases in the page:** SQLite WASM (official build, `opfs-sahpool`)
+  and wa-sqlite unmodified; PGlite (with pgvector) through a small adapter;
+  DuckDB-WASM querying big Parquet/CSV on disk without loading them.
+- **Media:** WebCodecs + mp4-muxer/webm-muxer recording straight to a file;
+  ffmpeg.wasm transcoding big files; long audio recordings appended from a
+  Worker; `<video>`/`<audio>` seeking big local files via `url()`.
+- **AI models:** transformers.js / WebLLM / ONNX weights (GBs) kept as
+  files in the app folder, loaded fast, not stuffed into IndexedDB.
+- **Folders of files:** notes vaults and editors (open a folder, list it
+  with metadata in one call, atomic saves, watch for outside changes);
+  isomorphic-git on a real repo; photo/media managers (thumbnails, EXIF
+  from a range read, sidecar files).
+- **Save in place:** "Save" writes back to the file the user opened
+  (`showSaveFilePicker` + `createWritable`, as browser-fs-access does).
+- **Big files:** downloads via `response.body.pipeTo(await
+  h.createWritable())`; log and hex viewers on huge files with range reads
+  and following a growing log; zip.js/libarchive reading archives lazily
+  and unpacking to disk.
+- **Games:** save files, mod folders, asset packs.
+- **Drag a folder in** and work on it, with what changes outside the app
+  showing up live.
+
+Test plan after the first macOS pass, in order: SQLite WASM opfs-sahpool
+unmodified (the conformance check that counts); the applicable WPT `fs/`
+tests; DuckDB-WASM on a big Parquet via `url()`; mp4-muxer writing a
+WebCodecs recording via `createWritable`; PGlite/TinyFS. Later:
+ffmpeg.wasm, transformers.js model loading on Windows, isomorphic-git.
+
 ## Checklist
 
 - [x] macOS: request bodies, Worker sync XHR, bench, PGlite pg1/pg2 (2026-12-03)
@@ -329,31 +434,242 @@ for the rules), Windows `taskkill /F /IM launcher-win.exe`.
       (2026-12-04, ARM64 VM; a Blob body segfaults get_http_body, and the
       symbol needs dlsym before it ships: see above)
 - [ ] Linux x86_64 (the spike only ran on the arm64 VM)
-- [ ] Decide the API from all three results (below), then replace the spike
-      endpoints with it. Spike code must not reach main.
-- [ ] Example app in tinyjsapp-examples using TinyFS on the real API.
+- [x] Decide the API from all three results (below), then replace the spike
+      endpoints with it on macOS (2026-12-04, "The real API on macOS")
+- [x] Types (tiny.d.ts), docs/docs/files.md, api-map (2026-12-04)
+- [x] FileSystemObserver on macOS (FSEvents), page only (2026-12-04)
+- [x] SQLite WASM unmodified on `install()` + opfs-sahpool (2026-12-04)
+- [ ] Windows: replace the spike endpoints with tiny_files.h (+ the shared
+      buffer as the Worker transport, with a doorbell), ReadDirectoryChangesW
+- [ ] Linux: the same (dlsym for the request-body symbol), inotify
+- [ ] Run `test/files` (main, pg1/pg2, sq1/sq2, perm-*) on Windows and Linux;
+      tick TODO-verify.md
+- [ ] Delete `test/file-handles/` (the spike app) once both are ported.
+      Spike code must not reach main.
+- [ ] FileSystemObserver in Workers (needs a push channel into a Worker)
+- [ ] CHANGELOG entry (use "What it's for" for the release notes)
+- [ ] Example app in tinyjsapp-examples using TinyFS on the real API
+      (PGlite + pgvector, branch feat/file-handles there).
 
-## API sketch (not final)
+## API v1 (draft spec, 2026-12-04 — agree before building)
+
+Decisions so far: follow the browser's File System API (WHATWG File System
++ File System Access) wherever it has an answer; add tinyjs extensions only
+where it doesn't (sync directory ops, which PGlite needs). The Windows
+shared buffer is in v1. The PGlite adapter stays out of tinyjs.
+
+### Where access comes from (the page never names a path it wasn't given)
+
+1. **The app's own folder, always:** `tiny.files.getDirectory()` → the
+   directory handle for `<app data>/files/` (created on first use). It's
+   the counterpart of `navigator.storage.getDirectory()` (OPFS), but real
+   files on disk. It's a subfolder, so store.json and the rest of the data
+   folder stay out of reach.
+2. **What the user picks:** `tiny.files.showOpenFilePicker(opts)`,
+   `showSaveFilePicker(opts)`, `showDirectoryPicker({ mode })`, with the
+   standard option shapes (`types: [{ description, accept }]`, `multiple`,
+   `suggestedName`, `mode: 'read' | 'readwrite'`). The launcher runs the
+   dialog and records the grant itself, so a page can't forge one. The
+   user choosing IS the permission, as in the browser.
+3. **What the backend hands over:** `app.files.grant(win, path, { kind:
+   'file' | 'directory', mode })` → an id; the page turns it into a handle
+   with `tiny.files.fromGrant(id)`. For recent-files lists, CLI args, files
+   opened via the OS, and re-granting a remembered folder after a restart.
+
+No tinyjs.json folder list. An XSS in the page reaches the app's own
+folder plus what the user picked this session, the same blast radius as
+a browser tab. Grants are per window; a reload or navigation drops them
+(re-pick, or the backend re-grants). Persistent grants come later.
+Drops count as a user pick too (`fromDrop`, below).
+
+### Standard surface
+
+- `FileSystemHandle`: `kind`, `name`, `isSameEntry()`,
+  `queryPermission()`/`requestPermission()` (report the grant's mode;
+  no upgrade prompts in v1).
+- `FileSystemDirectoryHandle`: `getFileHandle(name, { create })`,
+  `getDirectoryHandle(name, { create })`, `removeEntry(name, { recursive })`,
+  `resolve(handle)`, `entries()`/`keys()`/`values()`/`for await`.
+- `FileSystemFileHandle`: `getFile()` → `File`;
+  `createWritable({ keepExistingData })` → `FileSystemWritableFileStream`
+  (`write(data | { type: 'write' | 'seek' | 'truncate', … })`, `seek`,
+  `truncate`, `close`, `abort`; writes go to a swap file that replaces the
+  original atomically on `close`, as in the spec); `move(dir?, name)`;
+  `createSyncAccessHandle()` (Worker only): `read(buf, { at })`,
+  `write(buf, { at })`, `truncate(n)`, `getSize()`, `flush()`, `close()`.
+  One sync handle per file at a time (the spec's exclusive lock).
+- Errors are `DOMException`s with the spec's names (`NotFoundError`,
+  `TypeMismatchError`, `InvalidModificationError`,
+  `NoModificationAllowedError`, `NotAllowedError` for a revoked or
+  read-only grant), plus `.errno` (`'ENOENT'` …) as an extension.
+- Names follow the spec: no `/`, `\`, `.` or `..`.
+- Opt-in `tiny.files.install()` sets `window.showOpenFilePicker` & co. AND
+  `navigator.storage.getDirectory()` (→ the app's own folder), in the page
+  and, via the Worker module, in Workers. Libraries written for the standard
+  (SQLite WASM `opfs-sahpool`, DuckDB-WASM, mp4-muxer, zip.js,
+  browser-fs-access) then run unmodified on real files. Not by default: on
+  Windows, WebView2 has its own native versions.
+- Fidelity is the point, so: sync handles match the spec exactly (return
+  values, `at`, exclusive lock); `createWritable()` returns a real
+  `WritableStream` subclass (`pipeTo` works) with `seek`; run the applicable
+  web-platform-tests `fs/` suite against it.
+- Locks live in the launcher per file, not per window: two windows opening
+  the same SQLite file hit the same exclusive lock.
+- Offsets and sizes are 64-bit everywhere (video and model files pass 4 GB).
+- No symlinks (the standard has none).
+
+### Reading big files: eager and lazy
+
+- `getFile()` (standard): one fetch, the whole file in memory, a real
+  `File`. Works everywhere a Blob does (`createObjectURL`, `FormData`, …).
+- `getFile({ lazy: true })` (extension): a `File`-shaped object (`name`,
+  `size`, `type`, `lastModified`, `slice()`, `arrayBuffer()`, `text()`,
+  `bytes()`, `stream()`) that reads only the ranges asked for, over Range
+  GETs. `slice()` is lazy too; `stream()` reads in chunks. It is NOT a real
+  `Blob` (JS can't make one lazily), so `instanceof Blob` is false; pass
+  it to anything that needs a real Blob via `await f.slice(a, b).blob()`.
+- Range reads are the bridge for existing libraries (DuckDB httpfs, zip.js
+  HttpRangeReader, media elements), so `url()` is a main feature: proper
+  Range, usable from a Worker as well as the page.
+- `handle.url()` (extension): an app:// URL for that file, valid while the
+  grant lives, for `<video>`/`<audio>`/`<img>` src. The launcher serves
+  Range on it already, so media seeks without loading the file. A
+  media element can't send headers, so the URL carries its own token:
+  read-only, that one file, revoked with the grant (never the grant's
+  own token in a URL).
+
+### Extension: listing with metadata
+
+`entries()` gives names only, so a 5,000-note vault would cost 5,000 more
+requests to stat. `dir.list({ stat: true, recursive: true })` →
+`[{ path, kind, size, mtime }]` in one request (streamed in pages if huge).
+
+### Watching: copy FileSystemObserver (Chromium's draft)
 
 ```js
-// Access is granted by the backend: a dialog-picked path, the app data
-// folder, or app.files.grant(win, path, mode). The page gets a token, never a path.
-const dir = await tiny.files.open(dataPath + '/mydb', { dir: true, write: true });
-const f = await dir.file('notes.bin', { create: true });
-await f.write(bytes, { at: 0 }); await f.read(8192, { at: 4096 });
-await f.getSize(); await f.truncate(n); await f.flush(); await f.close();
-const h = f.syncHandle();   // Worker only; FileSystemSyncAccessHandle shape
-h.read(buf, { at }); h.write(buf, { at }); h.getSize(); h.flush();
-// plus dir.stat / readdir / mkdir / rmdir / unlink / rename, sync and async
+const obs = new tiny.files.FileSystemObserver((records, observer) => {
+  for (const r of records) r.type /* appeared | disappeared | modified | moved | unknown | errored */,
+    r.root, r.changedHandle, r.relativePathComponents, r.relativePathMovedFrom;
+});
+await obs.observe(dirOrFileHandle, { recursive: true });
+obs.unobserve(handle); obs.disconnect();
 ```
+
+- Shape copied from the WICG explainer, so code moves over if WebKit ships
+  it. `install()` sets `window.FileSystemObserver` too.
+- The launcher watches (FSEvents on macOS, ReadDirectoryChangesW on
+  Windows, inotify on Linux: one watch per directory for `recursive`, plus
+  new ones as directories appear) and pushes records over the existing
+  event channel to the window that owns the grant. Watches end with the grant.
+- `unknown` means "events were dropped, rescan" (FSEvents
+  MustScanSubDirs, a ReadDirectoryChangesW buffer overflow, IN_Q_OVERFLOW).
+  Say so in the docs: apps must handle it.
+- Coalesce: FSEvents batches by latency; send records in batches, not one
+  push per event.
+- Built on macOS 2026-12-04 (FSEvents, file events, 50 ms latency, one
+  stream per observe; a file is watched through its folder). Page only:
+  a Worker gets NotSupportedError for now.
+
+### Drops: `tiny.files.fromDrop(event)` (v1)
+
+Handles for files/folders dropped on the window, like
+`DataTransferItem.getAsFileSystemHandle()`. The launcher records the grant
+from the native drop (the page can't forge one), mode `read` unless the
+app asks for `readwrite` in the call.
+
+### Extension: sync directory ops (Worker only)
+
+The standard has no synchronous directory operations, and Emscripten
+filesystems (PGlite) need them. OPFS adapters work around that with
+preallocated file pools; we don't have to.
+
+```js
+const d = tiny.files.syncDirectory(dirHandle);   // Worker only, throws on the main thread
+d.stat(path)        // { kind, size, mtime, mode }
+d.readdir(path)     // names
+d.mkdir(path); d.rmdir(path); d.unlink(path); d.rename(from, to)  // rename replaces, as POSIX
+const h = d.open(path, { create });  // a FileSystemSyncAccessHandle-shaped object
+```
+
+Paths are relative to the directory, `/`-separated, each segment following
+the name rules. This is what TinyFS sits on.
+
+### Workers
+
+Handles have to cross to a Worker, but ours are JS objects and lose their
+class through `postMessage`. So:
+`const msg = await tiny.files.forWorker(handle); worker.postMessage(msg, msg.transfer)`
+in the page (on Windows `transfer` carries the shared buffer), and in the
+Worker `import { files } from '/__tiny/files.js'` (served by the launcher)
+then `files.fromMessage(msg)` → the handle.
+
+### Threads and blocking (answer to "is it OK on the UI thread?")
+
+- The launcher's own UI thread does no disk work: it hands each request to
+  a worker pool and answers on return. (Windows must copy the request
+  body out on the UI thread: microseconds for a page, a few ms for 50 MB.)
+- **The page's main thread:** the async (`await`) API never blocks it.
+  Each call costs latency, not frozen UI (~0.2 ms macOS/Linux, ~1.2 ms
+  Windows a round trip), so many tiny calls are slow but the page stays
+  responsive. Issue them in parallel or batch them.
+- **Sync calls block the thread they run on** for the call's duration.
+  That's why the standard limits `createSyncAccessHandle` to Workers, and
+  we do the same for every sync call (and the Windows buffer, whose page
+  side spins).
+- Docs advice: async on the main thread for ordinary file work; a Worker
+  for databases and heavy I/O. PGlite always runs in a Worker (it needs
+  sync I/O, and its query CPU then stays off the UI too).
+
+### Transport
+
+- **All OSes:** app:// requests to `/__tiny/fs/<op>` carrying header
+  `X-Tiny-Files: <token>` (keeps tokens out of URLs; it also marks requests
+  from our client, so the launcher reads a body only when it's present: see
+  the Linux Blob crash). Async calls use `fetch`; sync calls in a Worker use
+  sync XHR. Ops are the spike's `fs/` set plus open/close/lock. The launcher
+  holds an fd per open handle.
+- **Windows fast path (v1, small ops and bulk):** sync handles and `syncDirectory` in a Worker
+  use a shared buffer per grant, posted to the page and passed on by
+  `forWorker`. Fall back to app:// below WebView2 1.0.1661.
+  - Doorbell, not polling: after each op the host spins briefly, then
+    parks on an event and sets a "parked" flag in the buffer. A client that
+    sees the flag rings with one app:// request.
+  - Ops bigger than the buffer are chunked. The buffer is `Close()`d on
+    revoke.
+- **Bulk on Windows matters** (model weights, video): app:// bulk was
+  30–70 MB/s in the VM. The shared buffer carries big transfers in chunks
+  too, and `getFile()`/`url()` reads get a fast path there.
+- **Linux:** `dlsym` `webkit_uri_scheme_request_get_http_body`; when it's
+  missing (WebKitGTK < 2.40), writes go through the app's loopback media
+  server, with the same token.
+- Only on pages served from `app://localhost/` (`"pageOrigin": "app"`). On
+  `file://` pages the calls throw `NotSupportedError` with a pointer to the setting.
 
 ### Security (same weight as the site-wrapper `api` gate)
 
-- Tokens: random, per window, revoked on navigation and window close,
-  checked by the launcher on every request. The page can't name a path;
-  paths resolve under the granted root (realpath, no `..`, no symlink
-  escape, including a symlink swapped in AFTER the grant).
-- Never for remote/site-wrapper origins unless the `api` gate allows it.
-- Verify like a hostile page (guessed token, another window's token, token
-  after navigation, iframe on another origin), not only through our client.
-- Responses are never documents (no text/html; `Content-Security-Policy: sandbox`).
+- Tokens: 128-bit random, bound to (webview, grant), checked on every
+  request, revoked on navigation and window close. Worker requests come
+  through the same webview's handler (seen on all three OSes).
+- Resolve under the grant without following symlinks out of it, including
+  one swapped in AFTER the grant: walk with `openat` + `O_NOFOLLOW` (macOS
+  `O_NOFOLLOW_ANY`, Linux `openat2` `RESOLVE_BENEATH`); on Windows, check
+  `GetFinalPathNameByHandle` is still under the root after opening. A file
+  grant allows that file only. Read grants refuse writes.
+- Never for remote or site-wrapper origins unless the `api` gate lists `files`.
+- Responses: `application/octet-stream`, `X-Content-Type-Options: nosniff`,
+  `Content-Security-Policy: sandbox`; never a document.
+- The client never sends a Blob (it converts to bytes); the launcher only
+  reads bodies that carry `X-Tiny-Files`. A hostile script can still crash
+  WebKitGTK with a Blob to any body-reading app:// URL: report it upstream.
+- Windows buffer: one per grant, the host copies lengths/paths out before
+  use and bounds-checks them, posted only to the window holding the grant.
+- Verify like a hostile page: a guessed token, another window's token, a
+  token after navigation, an iframe on another origin, `..`/symlink
+  escapes, a symlink swapped in mid-session, writes on a read grant.
+
+### Open questions
+
+- Decided: `tiny.dialog.*` pickers do NOT mint grants. They stay
+  path-only for the backend; the handle pickers are the page's route.
+- Decided: `getFile()` comes both ways (see "Reading big files").
+- Persistent grants (handles in IndexedDB, as browsers allow) — later.
