@@ -46,7 +46,7 @@ export const api = {
 const music = await tiny.files.fromGrant(await tiny.api.call('openLibrary'));
 ```
 
-A read grant asked to write (`createWritable()`, or `requestPermission({ mode: 'readwrite' })`) shows a native confirm: "Allow <app> to save changes to …?". `showSaveFilePicker()` and `showOpenFilePicker({ mode: 'readwrite' })` grant write access up front.
+A read grant asked to write (`createWritable()`, or `requestPermission({ mode: 'readwrite' })`) shows a native confirm: "Allow *app name* to save changes to …?". `showSaveFilePicker()` and `showOpenFilePicker({ mode: 'readwrite' })` grant write access up front.
 
 ## the standard parts {#standard}
 
