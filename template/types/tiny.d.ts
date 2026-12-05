@@ -698,6 +698,182 @@ declare interface TinyPaths {
 declare type TinyLoginStatus =
   'enabled' | 'disabled' | 'requires-approval' | 'unsupported';
 
+/** tiny.files: the browser's File System API (WHATWG File System + File
+ *  System Access) on real files. The handles follow the spec; the Tiny*
+ *  names keep them apart from lib.dom's (and mark tinyjs's extensions).
+ *  Only on pages served from app://localhost/ ("pageOrigin": "app").
+ *  Access comes from the app's own folder (getDirectory), what the user
+ *  picks or drops, or the backend (app.files.grant); it ends when that
+ *  window's page reloads, navigates or closes. */
+declare type TinyFilePermissionState = 'granted' | 'denied' | 'prompt';
+declare interface TinyFilePermissionDescriptor { mode?: 'read' | 'readwrite' }
+declare interface TinyFileSystemHandle {
+  readonly kind: 'file' | 'directory';
+  readonly name: string;
+  isSameEntry(other: TinyFileSystemHandle): Promise<boolean>;
+  queryPermission(d?: TinyFilePermissionDescriptor): Promise<TinyFilePermissionState>;
+  /** readwrite on a read grant shows a native confirm (page only; a
+   *  Worker gets 'denied'). */
+  requestPermission(d?: TinyFilePermissionDescriptor): Promise<TinyFilePermissionState>;
+  /** delete this entry (Chromium has it too) */
+  remove(opts?: { recursive?: boolean }): Promise<void>;
+}
+declare interface TinyFileSystemFileHandle extends TinyFileSystemHandle {
+  readonly kind: 'file';
+  /** the whole file as a real File */
+  getFile(): Promise<File>;
+  /** tinyjs: a File-shaped object that reads only the ranges asked for
+   *  (not a real Blob: use .blob() where one is needed) */
+  getFile(opts: { lazy: true }): Promise<TinyLazyFile>;
+  /** writes go to a swap file; close() replaces the file atomically */
+  createWritable(opts?: { keepExistingData?: boolean; mode?: 'siloed' | 'exclusive' }): Promise<TinyFileSystemWritableFileStream>;
+  /** dedicated Worker only. 'readwrite' is exclusive (app-wide, every
+   *  window); 'read-only' and 'readwrite-unsafe' share with their own kind. */
+  createSyncAccessHandle(opts?: { mode?: 'readwrite' | 'read-only' | 'readwrite-unsafe' }): Promise<TinyFileSystemSyncAccessHandle>;
+  move(name: string): Promise<void>;
+  move(dir: TinyFileSystemDirectoryHandle, name?: string): Promise<void>;
+  /** tinyjs: an app:// URL for this file (read-only, Range-capable, valid
+   *  while the grant lives) for <video>/<audio>/<img> src and range readers */
+  url(): Promise<string>;
+}
+declare interface TinyFileListEntry {
+  /** relative to the directory list() was called on */
+  path: string;
+  name: string;
+  kind: 'file' | 'directory';
+  /** with { stat: true } */
+  size?: number;
+  lastModified?: number;
+  readonly handle: TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle;
+}
+declare interface TinyFileSystemDirectoryHandle extends TinyFileSystemHandle {
+  readonly kind: 'directory';
+  getFileHandle(name: string, opts?: { create?: boolean }): Promise<TinyFileSystemFileHandle>;
+  getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<TinyFileSystemDirectoryHandle>;
+  removeEntry(name: string, opts?: { recursive?: boolean }): Promise<void>;
+  resolve(possibleDescendant: TinyFileSystemHandle): Promise<string[] | null>;
+  entries(): AsyncIterableIterator<[string, TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle]>;
+  keys(): AsyncIterableIterator<string>;
+  values(): AsyncIterableIterator<TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle>;
+  [Symbol.asyncIterator](): AsyncIterableIterator<[string, TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle]>;
+  /** tinyjs: a whole listing in one request (symlinks are left out) */
+  list(opts?: { stat?: boolean; recursive?: boolean }): Promise<TinyFileListEntry[]>;
+}
+declare type TinyWriteParams =
+  | { type: 'write'; position?: number; data: BufferSource | Blob | string }
+  | { type: 'seek'; position: number }
+  | { type: 'truncate'; size: number };
+declare type TinyWriteData = BufferSource | Blob | string | TinyWriteParams;
+declare interface TinyFileSystemWritableFileStream extends WritableStream<TinyWriteData> {
+  write(data: TinyWriteData): Promise<void>;
+  seek(position: number): Promise<void>;
+  truncate(size: number): Promise<void>;
+}
+declare interface TinyFileSystemSyncAccessHandle {
+  /** without `at`, at the handle's cursor (which read/write advance) */
+  read(buffer: BufferSource, opts?: { at?: number }): number;
+  write(buffer: BufferSource, opts?: { at?: number }): number;
+  truncate(size: number): void;
+  getSize(): number;
+  flush(): void;
+  close(): void;
+}
+declare interface TinyLazyFile {
+  readonly name: string;
+  readonly size: number;
+  readonly type: string;
+  readonly lastModified: number;
+  slice(start?: number, end?: number, contentType?: string): TinyLazyFile;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  bytes(): Promise<Uint8Array>;
+  text(): Promise<string>;
+  blob(): Promise<Blob>;
+  stream(): ReadableStream<Uint8Array>;
+}
+/** tiny.files.syncDirectory(dir): blocking ops by path, Worker only. Paths
+ *  are relative to dir ('/a/b' and 'a/b' are the same). */
+declare interface TinySyncDirectory {
+  stat(path: string): { kind: 'file' | 'directory'; size: number; lastModified: number; mode: number };
+  readdir(path?: string): string[];
+  list(path?: string, opts?: { stat?: boolean; recursive?: boolean }): { path: string; kind: 'file' | 'directory'; size?: number; lastModified?: number }[];
+  mkdir(path: string, opts?: { recursive?: boolean }): void;
+  rmdir(path: string): void;
+  unlink(path: string): void;
+  remove(path: string, opts?: { recursive?: boolean }): void;
+  /** replaces an existing target, as POSIX rename does */
+  rename(from: string, to: string): void;
+  truncate(path: string, size: number): void;
+  /** fsync (F_FULLFSYNC on macOS) */
+  flush(path: string): void;
+  /** mode defaults to 'readwrite-unsafe': the same file can be open twice */
+  open(path: string, opts?: { create?: boolean; mode?: 'readwrite' | 'read-only' | 'readwrite-unsafe' }): TinyFileSystemSyncAccessHandle;
+  readFile(path: string): Uint8Array;
+  writeFile(path: string, data: BufferSource | string): void;
+}
+/** one change, as Chromium's FileSystemObserver reports it. 'unknown':
+ *  the OS dropped events, rescan; 'errored': the watched entry went away. */
+declare interface TinyFileSystemChangeRecord {
+  readonly root: TinyFileSystemHandle;
+  readonly changedHandle: TinyFileSystemHandle;
+  readonly relativePathComponents: string[];
+  readonly relativePathMovedFrom: string[] | null;
+  readonly type: 'appeared' | 'disappeared' | 'modified' | 'moved' | 'unknown' | 'errored';
+}
+/** new tiny.files.FileSystemObserver(cb): watch a granted file or folder
+ *  (page only). Records come in batches. */
+declare interface TinyFileSystemObserver {
+  observe(handle: TinyFileSystemHandle, opts?: { recursive?: boolean }): Promise<void>;
+  unobserve(handle: TinyFileSystemHandle): void;
+  disconnect(): void;
+}
+/** picker types: the standard shape, or tinyjs's bare extensions ('md') */
+declare type TinyFilePickerType = { description?: string; accept: Record<string, string | string[]> } | string;
+/** what tiny.files.forWorker() makes: postMessage(msg, msg.transfer) */
+declare interface TinyFilesWorkerMessage { __tinyFiles: 1; s: object; transfer: Transferable[] }
+declare interface TinyFiles {
+  /** the app's own folder, <app data>/files (page and Worker) */
+  getDirectory(): Promise<TinyFileSystemDirectoryHandle>;
+  /** cancelled → AbortError. mode (tinyjs): 'readwrite' asks for write
+   *  access up front instead of on the first write */
+  showOpenFilePicker(opts?: { multiple?: boolean; types?: TinyFilePickerType[]; mode?: 'read' | 'readwrite' }): Promise<TinyFileSystemFileHandle[]>;
+  /** creates the file if it's new; never truncates an existing one */
+  showSaveFilePicker(opts?: { suggestedName?: string; types?: TinyFilePickerType[] }): Promise<TinyFileSystemFileHandle>;
+  showDirectoryPicker(opts?: { mode?: 'read' | 'readwrite' }): Promise<TinyFileSystemDirectoryHandle>;
+  /** a path from tiny.win.onDrop or an open-files event (only those) */
+  fromDrop(path: string, opts?: { mode?: 'read' | 'readwrite' }): Promise<TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle>;
+  /** a token from the backend's app.files.grant() */
+  fromGrant(token: string): Promise<TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle>;
+  /** handles lose their class through postMessage: send this instead */
+  forWorker(handle: TinyFileSystemHandle): TinyFilesWorkerMessage;
+  /** in the Worker: the handle back from forWorker()'s message */
+  fromMessage(msg: TinyFilesWorkerMessage): TinyFileSystemFileHandle | TinyFileSystemDirectoryHandle;
+  syncDirectory(dir: TinyFileSystemDirectoryHandle): TinySyncDirectory;
+  /** opt-in: the standard globals (FileSystemFileHandle…, the pickers in a
+   *  page) and navigator.storage.getDirectory() → the app's folder, so
+   *  code written for the browser's API runs on real files unchanged */
+  install(): void;
+  FileSystemHandle: abstract new (...a: never[]) => TinyFileSystemHandle;
+  FileSystemFileHandle: abstract new (...a: never[]) => TinyFileSystemFileHandle;
+  FileSystemDirectoryHandle: abstract new (...a: never[]) => TinyFileSystemDirectoryHandle;
+  FileSystemWritableFileStream: abstract new (...a: never[]) => TinyFileSystemWritableFileStream;
+  FileSystemSyncAccessHandle: abstract new (...a: never[]) => TinyFileSystemSyncAccessHandle;
+  FileSystemObserver: new (callback: (records: TinyFileSystemChangeRecord[], observer: TinyFileSystemObserver) => void) => TinyFileSystemObserver;
+}
+/** In a Worker: import { files } from '/__tiny/files.js' (served by the
+ *  launcher on app://localhost pages). */
+declare module '*/__tiny/files.js' {
+  export const files: TinyFiles;
+  export default files;
+}
+/** backend app.files */
+declare interface TinyAppFiles {
+  /** hand a page a file or folder: resolves to a token the page opens with
+   *  tiny.files.fromGrant(token). kind defaults to 'any', mode to 'read';
+   *  create makes a missing file (never truncates). */
+  grant(win: string | { id: string }, path: string,
+        opts?: { kind?: 'any' | 'file' | 'directory'; mode?: 'read' | 'readwrite'; create?: boolean }): Promise<string>;
+}
+
 /** NSWorkspace verbs — resolve true, reject with the reason on failure. */
 declare interface TinyShell {
   /** open a URL (any scheme) or file path in the default app */
@@ -1182,6 +1358,10 @@ declare interface Tiny {
     /** after watch(); self = our own write() caused the change */
     onChange(fn: (info: { changeCount: number; self: boolean }) => void): () => void;
   };
+
+  /** The browser's File System API on real files (TinyFiles). Pages
+   *  served from app://localhost/ only ("pageOrigin": "app"). */
+  files: TinyFiles;
 
   /** Native dialogs, run by the launcher — NSOpenPanel / NSAlert on macOS,
    *  the common item dialog + MessageBox on Windows, GTK's chooser and
@@ -1698,6 +1878,8 @@ declare interface TinyApp {
    *  (reading app.paths.data as an object still works but is deprecated) */
   paths: (() => Promise<TinyPaths>) & TinyPathsDeprecatedFields;
   shell: TinyShell;
+  /** hand files and folders to a page's tiny.files (TinyAppFiles) */
+  files: TinyAppFiles;
   /** see tiny.embedURL — resolves the same way, synchronously */
   embedURL(url: string): string;
   launchAtLogin: TinyLaunchAtLogin;

@@ -86,8 +86,14 @@ if (-not (Test-Path 'native\include\WebView2.h')) {
 Write-Host '==> generating native\tiny_client.h'
 $js = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'runtime\tiny.js'))
 if ($js.Contains(')TINYJS')) { throw 'raw-string delimiter collision in tiny.js' }
-$header = "// GENERATED from runtime/tiny.js by setup.ps1 - do not edit.`n" +
-          "static const char TINY_CLIENT_JS[] = R`"TINYJS($js)TINYJS`";`n"
+# runtime/tiny-files.js: in front of tiny.js in one scope, and on its own
+# for the Worker module /__tiny/files.js (as native/gen-client.sh does)
+$files = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'runtime\tiny-files.js'))
+if ($files.Contains(')TINYJS')) { throw 'raw-string delimiter collision in tiny-files.js' }
+$client = "(() => {`n$files`n$js`n})();`n"
+$header = "// GENERATED from runtime/tiny.js + runtime/tiny-files.js by setup.ps1 - do not edit.`n" +
+          "static const char TINY_CLIENT_JS[] = R`"TINYJS($client)TINYJS`";`n" +
+          "static const char TINY_FILES_JS[] = R`"TINYJS($files)TINYJS`";`n"
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'native\tiny_client.h'), $header)
 
 # --- find a compiler ---------------------------------------------------------

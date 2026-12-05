@@ -8,6 +8,81 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
+
+Built on macOS, Windows and Linux (TODO-file-handles.md).
+Self-driving app: `test/files/` (how to run it is in TODO-file-handles.md,
+"Running the test app"). Every line should be PASS or INFO.
+
+macOS 27.2 arm64, 2026-12-04 (seen):
+- [x] main phase 96/96 PASS, including the reload that kills every grant
+- [x] perm-ok / perm-cancel: the "Allow … to save changes" confirm upgrades
+      a read grant, Don't Allow leaves it read
+- [x] PGlite pg1 → kill -9 → pg2: 10,200/10,200 rows
+- [x] SQLite WASM (official build) sq1 → kill -9 → sq2: all rows,
+      integrity_check ok, and the pool really is in the app folder
+- [x] FileSystemObserver: appeared / modified / moved / disappeared,
+      recursive, a file watch, nothing after disconnect()
+- [x] a hostile page can't inject launcher lines through files.upgrade
+      (a tab once turned the dry run into a silent commit: read → readwrite
+      with no dialog; reproduced on 29e1c7c, fixed and probed in main)
+- [ ] `TINYJS_TEST_AUTODLG` no longer answers dialogs here (macOS 27.2,
+      2026-12-04): the confirm AND the save panel sit until clicked, so
+      perm-ok / perm-cancel need a human for now (perm-ok passed by hand
+      after the fix). The hook is now armed for alert/confirm/prompt too.
+- [ ] macOS 14 (the floor) — not run
+- [x] a built app (`tinyjs build`, 2026-12-04): test/files main 109/109,
+      sq1 → kill -9 → sq2 and pg1 → kill -9 → pg2 all rows; Lookalike.app's
+      self-test 10/10 on a fresh library. A built app drops TINYJS_* env, so
+      the test app also reads FILES_TEST_PHASE / FILES_TEST_DIR
+- [x] pickers and drops by hand (phase `hand`, built app, 2026-12-04):
+      showOpenFilePicker multiple (3 handles) and with a .txt filter,
+      showSaveFilePicker (readwrite, written), showDirectoryPicker readwrite
+      (list, create, remove), a Finder drop through fromDrop (read-only,
+      a sibling refused)
+
+Windows 11 ARM64 VM, x64 launcher emulated, 2026-12-04 (seen):
+- [x] main phase 108/108 PASS (junctions for the folder links: no Developer
+      Mode, so the file-symlink check is skipped); the reload kills every grant
+- [x] Windows-only escapes: a held folder swapped for a junction, `::$DATA`
+      and `:x` streams, `CON` / `nul.txt`: all refused
+- [x] perm-ok / perm-cancel via `TINYJS_TEST_AUTODLG`
+- [x] PGlite pg1 → taskkill /F → pg2: 10,200/10,200 rows
+- [x] SQLite WASM sq1 → taskkill /F → sq2: all rows, integrity_check ok
+- [x] FileSystemObserver (ReadDirectoryChangesExW): appeared / modified /
+      moved / disappeared, recursive, a file watch
+- [x] Lookalike self-test (PGlite + pgvector): all PASS but a tie between
+      two byte-identical Windows wallpapers
+- [x] Workers' sync calls over the shared buffer (stage 2): every phase
+      above again, PGlite initdb 19.4 s → 2.1–2.8 s, SQLite commit 26.8 →
+      1.4–1.8 ms
+- [ ] the shared buffer on an older WebView2 (< 1.0.1661, no
+      ICoreWebView2_17): should fall back to app:// quietly
+- [ ] with Developer Mode on: real file and folder symlinks
+- [ ] real x64 / ARM64 hardware with a native launcher; a built app
+- [ ] a OneDrive placeholder folder (non-surrogate reparse points), a network
+      share, a FAT/exFAT stick (no POSIX rename/delete classes)
+- [ ] pickers and drops by hand
+
+Linux, Ubuntu 24.04 ARM64 VM, WebKitGTK 2.52.6, 2026-12-04 (seen):
+- [x] main phase 109/109 PASS (real symlinks); the reload kills every grant
+- [x] perm-ok / perm-cancel via `TINYJS_TEST_AUTODLG` (the hook now reaches
+      tiny.dialog's confirm and the in-process file chooser on Linux)
+- [x] PGlite pg1 → kill -9 → pg2: 10,200/10,200 rows
+- [x] SQLite WASM sq1 → kill -9 → sq2: all rows, integrity_check ok, pool in
+      the app folder
+- [x] FileSystemObserver (inotify): appeared / modified / moved /
+      disappeared, recursive, a file watch, nothing after disconnect()
+- [x] `handle.url()` as an `<audio>` src (through the loopback media server)
+- [x] a hostile page's Blob bodies (no token, guessed, junk) never reach
+      get_http_body: 403 / EREVOKED, launcher alive
+- [x] Lookalike self-test 9/9 (122 photos), fresh and reopened
+- [ ] x86_64 (only the arm64 VM so far); a built app (`tinyjs build`)
+- [ ] Ubuntu 22.04 / Debian 12 (the glibc floor) and a WebKitGTK < 2.40
+      (the launcher must still load; writes → NotSupportedError)
+- [ ] a Flatpak/portal file chooser (TINYJS_TEST_AUTODLG can't reach it)
+- [ ] pickers and drops by hand
+
 ## #127 — Quick Look `maxWidth` / `maxHeight` (`feat/127-quicklook-max-size`, 2026-12-03)
 
 macOS-only (Windows and Linux reject `quickLook` as before). The cap is an
