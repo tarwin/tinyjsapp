@@ -1,11 +1,13 @@
 # File handles: fast page ↔ disk I/O (#128)
 
 Branch `feat/file-handles`. Started as a spike on 2026-12-03 (macOS only).
-**Status 2026-12-04:** API v1 (below) is built on macOS (launcher
-`native/tiny_files.h` + `launcher-macos.cc`, client `runtime/tiny-files.js`,
+**Status 2026-12-04:** API v1 (below) is built on all three platforms
+(`native/tiny_files.h` shared by launcher-macos.cc and launcher-linux.cc,
+`native/tiny_files_win.h` for launcher-win.cc; client `runtime/tiny-files.js`,
 backend `app.files.grant` / `files.*` in bridge.js, types, docs/docs/files.md)
-and passes `test/files/` (see "The real API on macOS"). Windows and Linux
-still run the SPIKE endpoints; porting them is next.
+and passes `test/files/` on each (see "The real API on macOS / Windows /
+Linux"). The spike endpoints and the spike app (`test/file-handles/`) are
+gone; the spike's findings are kept below.
 
 ## Why
 
@@ -418,12 +420,78 @@ Also fixed on the way, in stage 1's watcher: observe() resolved before the
 first ReadDirectoryChangesExW was queued, so a change right after it was
 lost (a new file read as "modified"). The watch op now waits for it.
 
-## Spike endpoints (THROWAWAY: no tokens, fixed root only)
+## The real API on Linux (2026-12-04)
+
+launcher-linux.cc includes the same `native/tiny_files.h` as macOS (one
+copy of the POSIX op logic). Around it:
+
+- **Routes** in `app_scheme_cb`: `/__tiny/files/<op>` → `files_serve`,
+  `/__tiny/files.js` → `files_module`. The window is
+  `files_winid_strict(webkit_uri_scheme_request_get_web_view(req))`, which
+  is "" (→ 403) for a view that isn't ours, never "main" by default. Worker
+  requests carry their page's webview (seen: every Worker phase passes).
+  Disk work on a GThreadPool, answered on main (`files_finish`).
+- **Request body:** `webkit_uri_scheme_request_get_http_body` is
+  `dlsym`'d (`files_get_body_fn`), so the launcher still LOADS on a
+  WebKitGTK < 2.40; there, a write answers `ENOTSUP` → NotSupportedError
+  (the spec's loopback fallback isn't built: every updated 22.04+ has
+  2.50). The body is read only after the token is checked as a live grant
+  of that window (`tf::grant_for`), so a page needs a real token before a
+  Blob body can reach the crash in get_http_body. Probed like a hostile
+  page: Blob bodies with no token / a guessed one / junk → 403 / EREVOKED,
+  launcher alive. `appdir` takes no body and skips both.
+- **Reads** stream from the held fd through `TfPreadStream`, a
+  GInputStream that preads [at, at+len) (the fd's offset is shared with
+  the page's sync handle, so never read()/seek it). url reads get the Range
+  rules (206/416) on the same stream.
+- **url() in media elements:** WebKitGTK's media stack can't load app://
+  at all (#123), and tiny.js points media src at the loopback media server.
+  So `media_srv_cb` serves `/__tiny/files/u/<utok>/<name>` too, through
+  `tf::url_win` + `tf::url_open` (the url token names its window; the
+  server's secret already limits it to app pages). Probed: a WAV written
+  through tiny.files plays from `handle.url()` (loadedmetadata, 1.00 s).
+- **Grants** die on `WEBKIT_LOAD_COMMITTED` and in `on_secwin_destroy`
+  (`tf::revoke_win` + `files_unwatch_win`). FGRANT / FUPGRADE / FAPPDIR in
+  `handle_line`, F* answered from a detached thread, exact field counts.
+- **Watcher:** one inotify fd, read on the main loop (`g_unix_fd_add`). A
+  recursive watch adds a wd per folder and more as folders appear or move
+  in (a folder moved inside the tree keeps its wd; its path is updated).
+  Records batch for 50 ms; MOVED_FROM/MOVED_TO pair by cookie → `moved`; a
+  `.crswap` (our writable) renamed onto a file → `modified`; an unpaired
+  MOVED_FROM at flush → `disappeared`; repeated `modified`s fold;
+  IN_Q_OVERFLOW → `unknown`; the root deleted/moved → `errored`. inotify
+  gives one wd per inode across watches, so a wd is only removed when no
+  other watch uses it.
+- Linux says ENOTDIR, not ELOOP, for a symlink under
+  `O_DIRECTORY|O_NOFOLLOW`: `tf::resolve` now checks and names it ELOOP (the
+  link was never followed either way; only the error name was off).
+- `TINYJS_TEST_AUTODLG` now also answers tiny.dialog's alert / confirm /
+  prompt and the in-process file chooser (not a portal one), so perm-ok /
+  perm-cancel run headless here.
+
+Results (Ubuntu 24.04 ARM64 Parallels VM, 4 vCPU, WebKitGTK 2.52.6,
+`tinyjs dev`):
+
+- `main`: 109/109 PASS. 50 MB write 83 ms, read 497 ms (WebKit pulls
+  response streams in small chunks, as the spike saw); Worker sync handle
+  8 KB ~2,900 writes/s, ~2,400 reads/s.
+- `perm-ok` / `perm-cancel` via `TINYJS_TEST_AUTODLG`: PASS.
+- PGlite `pg1`/`pg2`: initdb 6.4–6.8 s (12,514 calls), 10k-row insert
+  128 ms, single-row commit 1.71 ms; reopen after kill -9 1.1 s,
+  10,200/10,200 rows.
+- SQLite WASM `sq1`/`sq2`: 10k-row transaction 57–70 ms, autocommit
+  7–13 ms (6 fsyncs); reopen after kill -9: all rows, integrity ok, pool in
+  the app folder.
+- **Lookalike** (tinyjsapp-examples, PGlite + pgvector): self-test 9/9 PASS
+  on a 122-photo library (Ubuntu wallpapers, 10 shrunken copies, 2 yellow
+  pictures, 96 generated), fresh (indexed in 1.6 s) and reopened (0 new,
+  166 ms).
+
+## Spike endpoints (REMOVED 2026-12-04; the record of what they were)
 
 All under the app:// handler, on pages served with `"pageOrigin": "app"`,
-marked `SPIKE(file-handles)`, now only in launcher-linux.cc (macOS and
-Windows have the real API). Port these exactly so
-the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
+marked `SPIKE(file-handles)`. All three launchers now have the real API
+instead, and the spike app is deleted. Root = `$TINYJS_SPIKE_DIR`; refuse
 (403) if unset. Path segments must match `[A-Za-z0-9._-]+` and not be
 `.`/`..`. Do disk work off the UI thread.
 
@@ -459,7 +527,7 @@ the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 
 ## Running the test app
 
-The real API (`test/files/`, macOS today):
+The real API (`test/files/`, every OS):
 
 ```sh
 node test/files/fetch-pglite.mjs    # once each: vendor/ is gitignored
@@ -477,28 +545,12 @@ Lines print as `files: PASS|FAIL|INFO|KILLME …`. Also
 trace). A dev launcher is a temp copy named after the app, so kill
 `tinyjs dev`'s child processes by pid, not `pgrep -x launcher-macos`.
 
-The old spike app (kept until Windows and Linux are ported, then deleted;
-it no longer runs on macOS, whose spike endpoints are gone):
-
-```sh
-node test/file-handles/fetch-pglite.mjs          # once: PGlite into vendor/ (gitignored)
-cd test/file-handles/app
-TINYJS_SPIKE_DIR=/some/empty/dir tinyjs dev       # bench + probes
-TINYJS_SPIKE_PHASE=pg1 TINYJS_SPIKE_DIR=… tinyjs dev   # PGlite create + write
-#   … wait for "file-handles: KILLME", then kill -9 the launcher
-TINYJS_SPIKE_PHASE=pg2 TINYJS_SPIKE_DIR=… tinyjs dev   # reopen + verify
-```
-
-Extra knobs: `TINYJS_SPIKE_DURABLE=none|wal|all` (fsync policy),
-`TINYJS_SPIKE_COI=1`, `TINYJS_SPIKE_NOCACHE=1` (Linux, Windows). Linux only:
-`TINYJS_SPIKE_BLOB=1` (run the Blob probe, which crashes the launcher). Windows only: `TINYJS_SPIKE_PHASE=sb` (shared-buffer
-bench) and `pgsb1`/`pgsb2` (PGlite over the shared buffer);
-`TINYJS_SPIKE_INLINE=1`. Results print as `file-handles: PASS|FAIL|INFO|STEP …`
-in the dev console as they happen; each step has a deadline, so a hang
-names itself. Use a NEW empty dir per pg1 run. Windows PowerShell:
-`$env:TINYJS_SPIKE_DIR='C:\…'; tinyjs dev`. Kill: macOS
-`pgrep -x launcher-macos`, Linux `pgrep -x launcher-linux` (see CLAUDE.md
-for the rules), Windows `taskkill /F /IM launcher-win.exe`.
+Results print as `files: PASS|FAIL|INFO|STEP …` in the dev console; each
+step has a deadline, so a hang names itself. Use a NEW empty dir per pg1 /
+sq1 run. Kill: macOS by pid (see above), Linux `pgrep -x launcher-linux`
+(see CLAUDE.md for the rules), Windows `taskkill /F /IM launcher-win.exe`.
+Linux, headless perm phases: `TINYJS_TEST_AUTODLG=ok|cancel`. On this VM
+node isn't on the host: run the fetch scripts in `node:22-slim` (docker).
 
 ## What it's for (release notes, docs, tests)
 
@@ -558,11 +610,14 @@ ffmpeg.wasm, transformers.js model loading on Windows, isomorphic-git.
       on Windows")
 - [x] Windows: the shared buffer as the Worker transport, with a doorbell
       (2026-12-04, "Stage 2")
-- [ ] Linux: the same (dlsym for the request-body symbol), inotify
-- [ ] Run `test/files` (main, pg1/pg2, sq1/sq2, perm-*) on Windows and Linux;
-      tick TODO-verify.md (Windows done 2026-12-04)
-- [ ] Delete `test/file-handles/` (the spike app) once both are ported.
-      Spike code must not reach main.
+- [x] Linux: the real API on tiny_files.h (dlsym for the request-body
+      symbol), inotify watcher (2026-12-04, "The real API on Linux")
+- [x] Run `test/files` (main, pg1/pg2, sq1/sq2, perm-*) on Windows and Linux;
+      tick TODO-verify.md (Windows and Linux arm64 2026-12-04)
+- [x] Delete `test/file-handles/` (the spike app) once both are ported
+      (2026-12-04; no SPIKE code left in any launcher)
+- [ ] Linux on WebKitGTK < 2.40: writes answer NotSupportedError. Build the
+      loopback-server fallback for writes only if someone needs it
 - [ ] FileSystemObserver in Workers (needs a push channel into a Worker)
 - [ ] CHANGELOG entry (use "What it's for" for the release notes)
 - [ ] Example app in tinyjsapp-examples using TinyFS on the real API

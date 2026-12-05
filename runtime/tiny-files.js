@@ -28,7 +28,7 @@ const __tinyFilesMake = (call) => {
     ENOTEMPTY: 'InvalidModificationError', EEXIST: 'InvalidModificationError',
     ELOCKED: 'NoModificationAllowedError', EACCES: 'NotAllowedError', EROFS: 'NotAllowedError',
     EREVOKED: 'NotAllowedError', ELOOP: 'NotAllowedError', EBADF: 'InvalidStateError',
-    ENOSPC: 'QuotaExceededError', EXDEV: 'NotAllowedError',
+    ENOSPC: 'QuotaExceededError', EXDEV: 'NotAllowedError', ENOTSUP: 'NotSupportedError',
   };
   const WHY = {
     ENOENT: 'not found', ENOTDIR: 'not a directory', EISDIR: 'is a directory',
@@ -36,7 +36,7 @@ const __tinyFilesMake = (call) => {
     ELOCKED: 'locked by another open handle', EACCES: 'not allowed', EROFS: 'read-only access',
     EREVOKED: 'access ended (the page reloaded or navigated, or the window closed)',
     ELOOP: 'symbolic links are not followed', EBADF: 'the handle is closed', ENOSPC: 'disk full',
-    EXDEV: 'across volumes',
+    EXDEV: 'across volumes', ENOTSUP: 'writes need WebKitGTK 2.40 or newer',
   };
   const fail = (code, what) => {
     const e = code === 'EINVAL'

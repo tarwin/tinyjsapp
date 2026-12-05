@@ -10,8 +10,7 @@ like one that was never implemented.
 
 ## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
 
-Built on macOS and Windows; Linux still has the spike endpoints, so
-everything below is owed there once it's ported (TODO-file-handles.md).
+Built on macOS, Windows and Linux (TODO-file-handles.md).
 Self-driving app: `test/files/` (how to run it is in TODO-file-handles.md,
 "Running the test app"). Every line should be PASS or INFO.
 
@@ -59,8 +58,24 @@ Windows 11 ARM64 VM, x64 launcher emulated, 2026-12-04 (seen):
       share, a FAT/exFAT stick (no POSIX rename/delete classes)
 - [ ] pickers and drops by hand
 
-Linux (not ported yet):
-- [ ] main phase, perm-*, pg1/pg2, sq1/sq2, observer (inotify), x86_64 and arm64
+Linux, Ubuntu 24.04 ARM64 VM, WebKitGTK 2.52.6, 2026-12-04 (seen):
+- [x] main phase 109/109 PASS (real symlinks); the reload kills every grant
+- [x] perm-ok / perm-cancel via `TINYJS_TEST_AUTODLG` (the hook now reaches
+      tiny.dialog's confirm and the in-process file chooser on Linux)
+- [x] PGlite pg1 → kill -9 → pg2: 10,200/10,200 rows
+- [x] SQLite WASM sq1 → kill -9 → sq2: all rows, integrity_check ok, pool in
+      the app folder
+- [x] FileSystemObserver (inotify): appeared / modified / moved /
+      disappeared, recursive, a file watch, nothing after disconnect()
+- [x] `handle.url()` as an `<audio>` src (through the loopback media server)
+- [x] a hostile page's Blob bodies (no token, guessed, junk) never reach
+      get_http_body: 403 / EREVOKED, launcher alive
+- [x] Lookalike self-test 9/9 (122 photos), fresh and reopened
+- [ ] x86_64 (only the arm64 VM so far); a built app (`tinyjs build`)
+- [ ] Ubuntu 22.04 / Debian 12 (the glibc floor) and a WebKitGTK < 2.40
+      (the launcher must still load; writes → NotSupportedError)
+- [ ] a Flatpak/portal file chooser (TINYJS_TEST_AUTODLG can't reach it)
+- [ ] pickers and drops by hand
 
 ## #127 — Quick Look `maxWidth` / `maxHeight` (`feat/127-quicklook-max-size`, 2026-12-03)
 

@@ -1,4 +1,4 @@
-// tiny.files core for the POSIX launchers (macOS now, Linux next): grants,
+// tiny.files core for the POSIX launchers (macOS and Linux): grants,
 // path resolution that never follows a symlink, open files with the spec's
 // locks, and the ops behind app://localhost/__tiny/files/<op>. No ObjC, no
 // webview: the launcher's app:// handler parses a request into tf::Req,
@@ -306,7 +306,16 @@ inline int resolve(const Grant &g, const std::string &rel, FdP &dir, std::string
   if (segs.empty()) return 0;
   for (size_t i = 0; i + 1 < segs.size(); i++) {
     int fd = openat(dir->fd, segs[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return errno == ENOTDIR ? ENOTDIR : errno;
+    if (fd < 0) {
+      // Linux says ENOTDIR for a symlink under O_DIRECTORY|O_NOFOLLOW
+      // (macOS ELOOP); name it a link either way
+      int e = errno;
+      struct stat st;
+      if (e == ENOTDIR && fstatat(dir->fd, segs[i].c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+          S_ISLNK(st.st_mode))
+        e = ELOOP;
+      return e;
+    }
     dir = std::make_shared<Fd>(fd);
   }
   leaf = segs.back();
@@ -745,6 +754,14 @@ inline int watch_target(const Req &r, std::string &abs, bool &isdir) {
   std::lock_guard<std::mutex> lk(S().mx);
   abs = !g->dir || rel.empty() ? g->path : g->path + "/" + rel;
   return 0;
+}
+
+// The window a url token belongs to ("" = none). For a transport that can't
+// tell which webview asked (Linux's loopback media server).
+inline std::string url_win(const std::string &utok) {
+  std::lock_guard<std::mutex> lk(S().mx);
+  auto it = S().urls.find(utok);
+  return it == S().urls.end() ? "" : it->second.win;
 }
 
 // GET /__tiny/files/u/<utok>/<name>: resolve a url token to an open file

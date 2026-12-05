@@ -50,7 +50,9 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/random.h>
-#include <dirent.h>   // opendir (SPIKE(file-handles))
+#include <sys/inotify.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -70,6 +72,7 @@
 #include <functional>
 
 #include "tiny_client.h"  // TINY_CLIENT_JS, generated from runtime/tiny.js
+#include "tiny_files.h"   // tiny.files: grants + ops behind app://localhost/__tiny/files/ (shared with macOS)
 #include "combo.h"        // hotkey / keystroke combo parsing, shared by the three launchers
 
 // ---------------------------------------------------------------- globals ---
@@ -1346,10 +1349,6 @@ static void app_stream(WebKitURISchemeRequest* req, const std::string& file,
   soup_message_headers_append(h, "Accept-Ranges", "bytes");
   soup_message_headers_append(h, "Cache-Control", "no-cache");
   if (sandbox) soup_message_headers_append(h, "Content-Security-Policy", "sandbox");
-  else if (getenv("TINYJS_SPIKE_COI")) { // SPIKE(file-handles): crossOriginIsolated
-    soup_message_headers_append(h, "Cross-Origin-Opener-Policy", "same-origin");
-    soup_message_headers_append(h, "Cross-Origin-Embedder-Policy", "require-corp");
-  }
   if (br.unsatisfiable) {
     std::string cr = "bytes */" + std::to_string(size);
     soup_message_headers_append(h, "Content-Range", cr.c_str());
@@ -1400,322 +1399,520 @@ static void app_stream(WebKitURISchemeRequest* req, const std::string& file,
   g_object_unref(body);
 }
 
-// SPIKE(file-handles) — throwaway endpoints to measure a binary page↔disk
-// path (#128); port of the macOS/Windows spike, spec in TODO-file-handles.md.
-//   /__tiny/spike/echo        any method: what body did WebKitGTK hand us?
-//   /__tiny/spike/f/<name>    GET (Range) reads; PUT writes the body at X-At;
-//                             POST ?op=size|fsync|truncate&n=
-//   /__tiny/spike/fs/<rel>    a tree for PGlite; always 200, {"err":…} on failure
-// Files live under $TINYJS_SPIKE_DIR only; segments are [A-Za-z0-9._-]. No
-// tokens. The body (webkit_uri_scheme_request_get_http_body, 2.40+) is read
-// and the disk work done on a GThreadPool; the answer goes back on the main
-// thread. Handles are held open per path (as on Windows, where open+close
-// per write was the trap); TINYJS_SPIKE_NOCACHE=1 opens and closes instead.
-struct SpikeFd {
-  int fd;
-  explicit SpikeFd(int f) : fd(f) {}
-  ~SpikeFd() { if (fd >= 0) close(fd); }
-};
-using SpikeFdP = std::shared_ptr<SpikeFd>;
-static std::mutex g_spike_mx;
-static std::map<std::string, SpikeFdP> g_spike_fds;
-static bool spike_nocache() {
-  static int v = -1;
-  if (v < 0) v = getenv("TINYJS_SPIKE_NOCACHE") ? 1 : 0;
-  return v;
+// --- tiny.files (#128): app://localhost/__tiny/files/<op> ------------------
+// The transport of the page's File System API: runtime/tiny-files.js is the
+// client, native/tiny_files.h the ops and the grant table (shared with
+// macOS), TODO-file-handles.md the spec. app_scheme_cb has already checked
+// that the request comes from the app's own pages. Every op carries a grant
+// token in X-Tiny-Files (checked in tf::handle against the window it
+// belongs to). A request without that header is refused BEFORE its body is
+// read: webkit_uri_scheme_request_get_http_body() segfaults on a Blob body
+// (WebKitGTK 2.52, TODO-file-handles.md), and our client never sends one.
+// url reads (u/<token>/<name>) carry their own read-only token instead,
+// since a media element can't send headers (and on Linux they arrive over
+// the loopback media server, see media_srv_cb). Responses are never
+// documents. Disk work runs on a GThreadPool; WebKit is answered on main.
+//
+// get_http_body is WebKitGTK 2.40+, but 22.04 GA shipped 2.36: linking it
+// directly would make the launcher refuse to LOAD there. So it is looked
+// up at run time; without it, ops that carry a body answer ENOTSUP.
+typedef GInputStream* (*GetHttpBodyFn)(WebKitURISchemeRequest*);
+static GetHttpBodyFn files_get_body_fn() {
+  static GetHttpBodyFn fn =
+      (GetHttpBodyFn)dlsym(RTLD_DEFAULT, "webkit_uri_scheme_request_get_http_body");
+  return fn;
 }
-// A read/write fd for p (O_CREAT if create); null with errno set on failure.
-// A shared_ptr, so a concurrent spike_forget can't close it mid-pread.
-static SpikeFdP spike_open(const std::string& p, bool create) {
-  if (!spike_nocache()) {
-    std::lock_guard<std::mutex> lk(g_spike_mx);
-    auto it = g_spike_fds.find(p);
-    if (it != g_spike_fds.end()) return it->second;
-  }
-  int fd = open(p.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0644);
-  if (fd < 0) return nullptr;
-  auto h = std::make_shared<SpikeFd>(fd);
-  if (spike_nocache()) return h;
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  if (g_spike_fds.size() >= 512) g_spike_fds.clear();
-  auto ins = g_spike_fds.emplace(p, h);  // another thread may have won the race
-  return ins.first->second;
+
+// A GInputStream over [pos, pos+left) of a held fd, read with pread: the
+// fd's own offset is never touched, so streams on one open file (a sync
+// handle the page is also writing through) can't disturb each other.
+typedef struct { GInputStream parent; } TfPreadStream;
+typedef struct { GInputStreamClass parent; } TfPreadStreamClass;
+struct TfPreadState { tf::FdP fd; long long pos = 0, left = 0; };
+static GType tf_pread_stream_get_type();
+G_DEFINE_TYPE(TfPreadStream, tf_pread_stream, G_TYPE_INPUT_STREAM)
+static TfPreadState* tf_pread_state(gpointer s) {
+  return (TfPreadState*)g_object_get_data(G_OBJECT(s), "tf-state");
 }
-// Drop held fds for p and everything under it (unlink/rmdir/rename).
-static void spike_forget(const std::string& p) {
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  for (auto it = g_spike_fds.begin(); it != g_spike_fds.end();) {
-    const std::string& k = it->first;
-    if (k == p || (k.size() > p.size() && !k.compare(0, p.size(), p) && k[p.size()] == '/'))
-      it = g_spike_fds.erase(it);
-    else ++it;
+static gssize tf_pread_read(GInputStream* s, void* buf, gsize count, GCancellable*, GError** err) {
+  TfPreadState* st = tf_pread_state(s);
+  if (!st || st->left <= 0 || !count) return 0;
+  size_t want = (size_t)std::min<long long>((long long)count, st->left);
+  ssize_t n;
+  do n = pread(st->fd->fd, buf, want, (off_t)st->pos); while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    g_set_error(err, G_IO_ERROR, g_io_error_from_errno(errno), "%s", strerror(errno));
+    return -1;
   }
+  st->pos += n;
+  st->left = n == 0 ? 0 : st->left - n; // a file that shrank ends early
+  return n;
 }
-static bool spike_rel_ok(const std::string& rel) {
-  if (rel.empty()) return true;
-  size_t i = 0;
-  while (i <= rel.size()) {
-    size_t j = rel.find('/', i);
-    if (j == std::string::npos) j = rel.size();
-    std::string seg = rel.substr(i, j - i);
-    if (seg.empty() || seg == "." || seg == "..") return false;
-    for (char c : seg)
-      if (!g_ascii_isalnum(c) && c != '.' && c != '_' && c != '-') return false;
-    i = j + 1;
-  }
-  return true;
+static gboolean tf_pread_close(GInputStream*, GCancellable*, GError**) { return TRUE; }
+static void tf_pread_stream_class_init(TfPreadStreamClass* k) {
+  G_INPUT_STREAM_CLASS(k)->read_fn = tf_pread_read;
+  G_INPUT_STREAM_CLASS(k)->close_fn = tf_pread_close;
 }
-static std::string spike_jstr(const std::string& s) {
-  std::string o = "\"";
-  for (char c : s) {
-    if (c == '"' || c == '\\') { o += '\\'; o += c; }
-    else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += c;
-  }
-  return o + "\"";
+static void tf_pread_stream_init(TfPreadStream*) {}
+static GInputStream* tf_pread_stream_new(tf::FdP fd, long long at, long long len) {
+  GInputStream* s = (GInputStream*)g_object_new(tf_pread_stream_get_type(), nullptr);
+  TfPreadState* st = new TfPreadState{fd, at, len};
+  g_object_set_data_full(G_OBJECT(s), "tf-state", st,
+                         [](gpointer p) { delete (TfPreadState*)p; });
+  return s;
 }
-static std::string spike_errno(int e) {
-  switch (e) {
-    case ENOENT: return "ENOENT"; case EEXIST: return "EEXIST";
-    case ENOTDIR: return "ENOTDIR"; case EISDIR: return "EISDIR";
-    case ENOTEMPTY: return "ENOTEMPTY"; case EBADF: return "EBADF";
-    default: return "E" + std::to_string(e);
-  }
+
+static void files_safe_headers(SoupMessageHeaders* h) {
+  soup_message_headers_replace(h, "Cache-Control", "no-store");
+  soup_message_headers_replace(h, "X-Content-Type-Options", "nosniff");
+  soup_message_headers_replace(h, "Content-Security-Policy", "sandbox");
 }
-static long long spike_pread(int fd, char* buf, long long len, long long at) {
-  long long got = 0;
-  while (got < len) {
-    ssize_t n = pread(fd, buf + got, (size_t)(len - got), at + got);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    got += n;
-  }
-  return got;
-}
-static long long spike_pwrite(int fd, const char* buf, long long len, long long at) {
-  long long done = 0;
-  while (done < len) {
-    ssize_t n = pwrite(fd, buf + done, (size_t)(len - done), at + done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0) return -1;
-    done += n;
-  }
-  return done;
-}
-struct SpikeJob {
-  WebKitURISchemeRequest* req = nullptr;   // ref'd; finished on the main thread
-  GInputStream* body_in = nullptr;          // ref'd, drained on the worker
-  std::string kind;                         // echo | f | fs
-  std::string method, rel, how = "none", ctype, xat, root;
-  std::map<std::string, std::string> q;
-  std::string body;
-  int code = 200;
-  bool bytes = false;                       // out is raw bytes, not JSON
-  std::string out;
-};
-static void spike_fs(SpikeJob* j) {
-  std::string p = j->rel.empty() ? j->root : j->root + "/" + j->rel;
-  auto qn = [&](const char* k) {
-    auto it = j->q.find(k);
-    return it == j->q.end() ? 0LL : g_ascii_strtoll(it->second.c_str(), nullptr, 10);
-  };
-  int e = 0;
-  if (j->method == "GET") {
-    long long len = std::max(0LL, std::min(qn("len"), 256LL << 20)), at = qn("at");
-    j->out.assign((size_t)len, '\0');
-    SpikeFdP h = len ? spike_open(p, false) : nullptr;
-    long long n = h ? spike_pread(h->fd, &j->out[0], len, at) : 0;
-    j->out.resize((size_t)n);
-    j->bytes = true;
-    return;
-  }
-  if (j->method == "PUT") {
-    SpikeFdP h = spike_open(p, true);
-    long long w = h ? spike_pwrite(h->fd, j->body.data(), (long long)j->body.size(), qn("at")) : -1;
-    if (w < 0) e = errno;
-    j->out = e ? "{\"err\":\"" + spike_errno(e) + "\"}" : "{\"n\":" + std::to_string(w) + "}";
-    return;
-  }
-  std::string op = j->q.count("op") ? j->q["op"] : "stat";
-  if (op == "stat") {
-    struct stat st;
-    if (stat(p.c_str(), &st) != 0) e = errno;
-    else {
-      double mt = st.st_mtim.tv_sec * 1000.0 + st.st_mtim.tv_nsec / 1e6;
-      j->out = std::string("{\"dir\":") + (S_ISDIR(st.st_mode) ? "true" : "false") +
-               ",\"size\":" + std::to_string((long long)st.st_size) +
-               ",\"mode\":" + std::to_string((unsigned)st.st_mode) +
-               ",\"mtime\":" + std::to_string((long long)mt) + "}";
-    }
-  } else if (op == "readdir") {
-    DIR* d = opendir(p.c_str());
-    if (!d) e = errno;
-    else {
-      std::string names;
-      while (struct dirent* de = readdir(d)) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (!names.empty()) names += ',';
-        names += spike_jstr(de->d_name);
-      }
-      closedir(d);
-      j->out = "{\"names\":[" + names + "]}";
-    }
-  } else if (op == "mkdir") { if (mkdir(p.c_str(), 0755)) e = errno; }
-  else if (op == "rmdir") { spike_forget(p); if (rmdir(p.c_str())) e = errno; }
-  else if (op == "unlink") { spike_forget(p); if (unlink(p.c_str())) e = errno; }
-  else if (op == "rename") {
-    std::string to = j->q.count("to") ? j->q["to"] : "";
-    std::string tp = j->root + "/" + to;
-    if (to.empty()) e = EINVAL;
-    else { spike_forget(p); spike_forget(tp); if (rename(p.c_str(), tp.c_str())) e = errno; }
-  } else if (op == "create") {
-    if (!spike_open(p, true)) e = errno;
-  } else if (op == "truncate") {
-    SpikeFdP h = spike_open(p, false);
-    if (!h || ftruncate(h->fd, qn("n"))) e = errno;
-  } else if (op == "fsync") {
-    SpikeFdP h = spike_open(p, false);
-    if (!h || fsync(h->fd)) e = errno;
-  } else e = EINVAL;
-  if (j->out.empty()) j->out = e ? "{\"err\":\"" + spike_errno(e) + "\"}" : "{}";
-}
-static void spike_work(SpikeJob* j) {
-  if (j->body_in) { // drain the request body (a GInputStream over WebKit's form data)
-    char buf[256 * 1024];
-    GError* err = nullptr;
-    for (;;) {
-      gssize n = g_input_stream_read(j->body_in, buf, sizeof buf, nullptr, &err);
-      if (n <= 0) break;
-      j->body.append(buf, (size_t)n);
-    }
-    if (err) { j->how += " (read error: " + std::string(err->message) + ")"; g_clear_error(&err); }
-    g_input_stream_close(j->body_in, nullptr, nullptr);
-    g_object_unref(j->body_in);
-    j->body_in = nullptr;
-  }
-  if (j->kind == "fs") { spike_fs(j); return; }
-  if (j->kind == "echo") {
-    j->out = "{\"method\":" + spike_jstr(j->method) + ",\"how\":" + spike_jstr(j->how) +
-             ",\"len\":" + std::to_string(j->body.size()) + ",\"ctype\":" + spike_jstr(j->ctype) + "}";
-    return;
-  }
-  // flat file, PUT or POST ?op=
-  SpikeFdP h = spike_open(j->root + "/" + j->rel, true);
-  struct stat st;
-  auto size = [&]() -> long long { return h && fstat(h->fd, &st) == 0 ? (long long)st.st_size : -1; };
-  if (j->method == "PUT") {
-    long long w = h ? spike_pwrite(h->fd, j->body.data(), (long long)j->body.size(),
-                                   g_ascii_strtoll(j->xat.c_str(), nullptr, 10)) : -1;
-    if (w < 0) j->code = 500;
-    j->out = "{\"how\":" + spike_jstr(j->how) + ",\"written\":" + std::to_string(w) +
-             ",\"size\":" + std::to_string(size()) + "}";
-  } else {
-    std::string op = j->q.count("op") ? j->q["op"] : "size";
-    int rc = h ? 0 : -1;
-    if (!rc && op == "fsync") rc = fsync(h->fd);
-    else if (!rc && op == "truncate") rc = ftruncate(h->fd, g_ascii_strtoll(j->q["n"].c_str(), nullptr, 10));
-    j->out = "{\"op\":" + spike_jstr(op) + ",\"rc\":" + std::to_string(rc) +
-             ",\"size\":" + std::to_string(size()) + "}";
-  }
-}
-// Main thread: hand the result to WebKit and release the job.
-static gboolean spike_finish(gpointer a) {
-  SpikeJob* j = (SpikeJob*)a;
-  gsize n = j->out.size();
-  GBytes* b = g_bytes_new(j->out.data(), n);
-  GInputStream* s = g_memory_input_stream_new_from_bytes(b);
-  g_bytes_unref(b);
-  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)n);
-  webkit_uri_scheme_response_set_status(r, j->code, nullptr);
-  webkit_uri_scheme_response_set_content_type(r, j->bytes ? "application/octet-stream" : "application/json");
+
+// Answer with [at, at+len) of an open file: status 200 + X-Size/X-Mtime
+// (an op read), or (range != nullptr: a url read) the Range rules media
+// elements expect.
+static void files_send_fd(WebKitURISchemeRequest* req, tf::FdP fd, long long at, long long len,
+                          long long size, double mtime, const std::string& mime,
+                          const std::string* range) {
   SoupMessageHeaders* h = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
-  soup_message_headers_append(h, "Cache-Control", "no-cache");
-  soup_message_headers_append(h, "Content-Type", j->bytes ? "application/octet-stream" : "application/json");
+  files_safe_headers(h);
+  int code = 200;
+  if (range) {
+    ByteRange br = parse_range(*range, size);
+    soup_message_headers_append(h, "Accept-Ranges", "bytes");
+    if (br.unsatisfiable) {
+      std::string cr = "bytes */" + std::to_string(size);
+      soup_message_headers_append(h, "Content-Range", cr.c_str());
+      GInputStream* s = g_memory_input_stream_new();
+      WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, 0);
+      webkit_uri_scheme_response_set_status(r, 416, nullptr);
+      webkit_uri_scheme_response_set_http_headers(r, h);
+      webkit_uri_scheme_request_finish_with_response(req, r);
+      g_object_unref(r);
+      g_object_unref(s);
+      return;
+    }
+    at = br.start;
+    len = size > 0 ? br.end - br.start + 1 : 0;
+    if (br.partial) {
+      code = 206;
+      std::string cr = "bytes " + std::to_string(br.start) + "-" + std::to_string(br.end) + "/" +
+                       std::to_string(size);
+      soup_message_headers_append(h, "Content-Range", cr.c_str());
+    }
+  } else {
+    soup_message_headers_append(h, "X-Size", std::to_string(size).c_str());
+    soup_message_headers_append(h, "X-Mtime", std::to_string((long long)mtime).c_str());
+  }
+  soup_message_headers_append(h, "Content-Type", mime.c_str());
+  GInputStream* s = tf_pread_stream_new(fd, at, len);
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)len);
+  webkit_uri_scheme_response_set_status(r, code, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, mime.c_str());
   webkit_uri_scheme_response_set_http_headers(r, h);  // takes ownership
-  webkit_uri_scheme_request_finish_with_response(j->req, r);
+  webkit_uri_scheme_request_finish_with_response(req, r);
   g_object_unref(r);
   g_object_unref(s);
+}
+
+static void files_send_json(WebKitURISchemeRequest* req, const std::string& j) {
+  GBytes* b = g_bytes_new(j.data(), j.size());
+  GInputStream* s = g_memory_input_stream_new_from_bytes(b);
+  g_bytes_unref(b);
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)j.size());
+  webkit_uri_scheme_response_set_status(r, 200, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, "application/json");
+  SoupMessageHeaders* h = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+  files_safe_headers(h);
+  soup_message_headers_append(h, "Content-Type", "application/json");
+  webkit_uri_scheme_response_set_http_headers(r, h);
+  webkit_uri_scheme_request_finish_with_response(req, r);
+  g_object_unref(r);
+  g_object_unref(s);
+}
+
+static std::string files_winid_strict(WebKitWebView* wv);  // after g_secwins
+static std::string files_watch_op(const tf::Req& r);        // the inotify watcher, below
+
+struct FilesJob {
+  WebKitURISchemeRequest* req = nullptr;  // ref'd; finished on the main thread
+  GInputStream* body_in = nullptr;        // ref'd, drained on the pool
+  tf::Req r;
+  tf::Resp out;
+  std::string utok, name, range;          // a url read
+  bool url = false, nobody = false;
+  int err = 0;
+  struct stat st {};
+};
+static gboolean files_finish(gpointer a) {
+  FilesJob* j = (FilesJob*)a;
+  if (j->url) {
+    if (j->err) app_finish_status(j->req, j->err == EACCES ? 403 : 404,
+                                  "tiny.files: no such file, or the url's access ended");
+    else files_send_fd(j->req, j->out.fd, 0, j->st.st_size, j->st.st_size, 0, app_mime(j->name), &j->range);
+  } else if (j->out.fd) {
+    files_send_fd(j->req, j->out.fd, j->out.at, j->out.len, j->out.size, j->out.mtime,
+                  "application/octet-stream", nullptr);
+  } else {
+    files_send_json(j->req, j->out.json);
+  }
   g_object_unref(j->req);
   delete j;
   return G_SOURCE_REMOVE;
 }
-static void spike_pool_fn(gpointer a, gpointer) {
-  spike_work((SpikeJob*)a);
-  g_idle_add_full(G_PRIORITY_HIGH_IDLE, spike_finish, a, nullptr);
+static void files_pool_fn(gpointer a, gpointer) {
+  FilesJob* j = (FilesJob*)a;
+  if (j->url) {
+    j->err = tf::url_open(j->r.win, j->utok, j->out.fd, &j->st);
+  } else {
+    if (j->body_in) {  // drain the request body (a GInputStream over WebKit's form data)
+      char buf[256 * 1024];
+      for (;;) {
+        gssize n = g_input_stream_read(j->body_in, buf, sizeof buf, nullptr, nullptr);
+        if (n <= 0) break;
+        j->r.body.append(buf, (size_t)n);
+      }
+      g_input_stream_close(j->body_in, nullptr, nullptr);
+      g_object_unref(j->body_in);
+      j->body_in = nullptr;
+    }
+    if (j->nobody) j->out.json = "{\"err\":\"ENOTSUP\"}";
+    else if (j->r.op == "watch" || j->r.op == "unwatch") j->out.json = files_watch_op(j->r);
+    else tf::handle(j->r, j->out);
+  }
+  g_idle_add_full(G_PRIORITY_HIGH_IDLE, files_finish, a, nullptr);
 }
-static void spike_serve(WebKitURISchemeRequest* req, const std::string& uri,
-                        const std::string& path, const std::string& range) {
-  const char* dirEnv = getenv("TINYJS_SPIKE_DIR");
-  std::string root = dirEnv ? dirEnv : "";
-  while (root.size() > 1 && root.back() == '/') root.pop_back();
-  SpikeJob* j = new SpikeJob();
-  j->root = root;
+static void files_push(FilesJob* j) {
+  static GThreadPool* pool = g_thread_pool_new(files_pool_fn, nullptr, 4, FALSE, nullptr);
+  g_thread_pool_push(pool, j, nullptr);
+}
+
+static void files_serve(WebKitURISchemeRequest* req, const std::string& uri,
+                        const std::string& path, const std::string& range,
+                        const std::string& accept) {
+  if (accept.find("text/html") != std::string::npos) {
+    app_finish_status(req, 403, "tiny.files: not loadable as a page");
+    return;
+  }
+  // Worker requests come through the same webview's handler; a request we
+  // can't tie to one of our windows gets nothing (never "main" by default).
+  std::string win = files_winid_strict(webkit_uri_scheme_request_get_web_view(req));
+  if (win.empty()) {
+    app_finish_status(req, 403, "tiny.files: no window");
+    return;
+  }
+  std::string rest = path.substr(strlen("/__tiny/files/"));
+  FilesJob* j = new FilesJob();
+  j->r.win = win;
+  if (rest.rfind("u/", 0) == 0) {
+    size_t sl = rest.find('/', 2);
+    j->url = true;
+    j->utok = rest.substr(2, sl == std::string::npos ? std::string::npos : sl - 2);
+    j->name = sl == std::string::npos ? "" : rest.substr(rest.rfind('/') + 1);
+    j->range = range;
+    j->req = (WebKitURISchemeRequest*)g_object_ref(req);
+    files_push(j);
+    return;
+  }
+  std::string tok;
+#if WEBKIT_CHECK_VERSION(2, 36, 0)
+  if (SoupMessageHeaders* rh = webkit_uri_scheme_request_get_http_headers(req))
+    if (const char* v = soup_message_headers_get_one(rh, "X-Tiny-Files")) tok = v;
+  if (const char* m = webkit_uri_scheme_request_get_http_method(req)) j->r.method = m;
+#endif
+  if (tok.empty()) {
+    delete j;
+    app_finish_status(req, 403, "tiny.files: no grant token");
+    return;
+  }
+  if (j->r.method.empty()) j->r.method = "GET";
+  j->r.token = tok;
+  j->r.op = rest;
   if (GUri* u = g_uri_parse(uri.c_str(), G_URI_FLAGS_ENCODED_QUERY, nullptr)) {
     if (const char* qs = g_uri_get_query(u)) {
       if (GHashTable* t = g_uri_parse_params(qs, -1, "&", G_URI_PARAMS_NONE, nullptr)) {
         GHashTableIter it;
         gpointer k, v;
         g_hash_table_iter_init(&it, t);
-        while (g_hash_table_iter_next(&it, &k, &v)) j->q[(const char*)k] = (const char*)v;
+        while (g_hash_table_iter_next(&it, &k, &v)) j->r.q[(const char*)k] = (const char*)v;
         g_hash_table_unref(t);
       }
     }
     g_uri_unref(u);
   }
-#if WEBKIT_CHECK_VERSION(2, 36, 0)
-  if (const char* m = webkit_uri_scheme_request_get_http_method(req)) j->method = m;
-  if (SoupMessageHeaders* rh = webkit_uri_scheme_request_get_http_headers(req)) {
-    if (const char* v = soup_message_headers_get_one(rh, "X-At")) j->xat = v;
-    if (const char* v = soup_message_headers_get_one(rh, "Content-Type")) j->ctype = v;
-  }
-#endif
-  if (j->method.empty()) j->method = "GET";
-  bool bad = root.empty();
-  if (path.rfind("/__tiny/spike/fs", 0) == 0) {
-    std::string rel = path.substr(16);
-    while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
-    while (!rel.empty() && rel.back() == '/') rel.pop_back();
-    j->kind = "fs";
-    j->rel = rel;
-    auto to = j->q.find("to");
-    bad = bad || !spike_rel_ok(rel) || (to != j->q.end() && !spike_rel_ok(to->second));
-  } else if (path.rfind("/__tiny/spike/f/", 0) == 0) {
-    j->kind = "f";
-    j->rel = path.substr(16);
-    bad = bad || j->rel.empty() || j->rel[0] == '.' || j->rel.find('/') != std::string::npos ||
-          !spike_rel_ok(j->rel);
-  } else if (path == "/__tiny/spike/echo") {
-    j->kind = "echo";
-    bad = false;
-  } else {
-    delete j;
-    app_finish_status(req, 404, "spike: unknown");
-    return;
-  }
-  if (bad) {
-    delete j;
-    app_finish_status(req, 403, "spike: bad path or no TINYJS_SPIKE_DIR");
-    return;
-  }
-  if (j->kind == "f" && j->method == "GET") { // reuse the Range-aware file path
-    std::string file = root + "/" + j->rel;
-    delete j;
-    struct stat st;
-    if (stat(file.c_str(), &st) != 0) { app_finish_status(req, 404, "spike: no file"); return; }
-    app_stream(req, file, st.st_size, range, true);
-    return;
-  }
-  if (j->method != "GET") {
-#if WEBKIT_CHECK_VERSION(2, 40, 0)
-    j->body_in = webkit_uri_scheme_request_get_http_body(req);  // transfer full, or NULL
-    j->how = j->body_in ? "http_body" : "none";
-#else
-    j->how = "unsupported (WebKitGTK < 2.40)";
-#endif
+  if (j->r.method != "GET" && j->r.op != "appdir") {  // appdir: no grant yet, no body
+    // Only now is the body asked for, and only for a live grant of this
+    // window: a Blob body crashes get_http_body, so a guessed or stale
+    // token must never get that far.
+    if (!tf::grant_for(j->r)) {
+      delete j;
+      files_send_json(req, "{\"err\":\"EREVOKED\"}");
+      return;
+    }
+    if (GetHttpBodyFn fn = files_get_body_fn()) j->body_in = fn(req);  // transfer full, or NULL
+    else if (j->r.op == "write") j->nobody = true;
+    j->r.has_body = j->body_in != nullptr;
   }
   j->req = (WebKitURISchemeRequest*)g_object_ref(req);
-  static GThreadPool* pool = g_thread_pool_new(spike_pool_fn, nullptr, 4, FALSE, nullptr);
-  g_thread_pool_push(pool, j, nullptr);
+  files_push(j);
+}
+
+// /__tiny/files.js: the client as an ES module, for Workers
+//   import { files } from '/__tiny/files.js'
+static void files_module(WebKitURISchemeRequest* req) {
+  std::string js = std::string(TINY_FILES_JS) +
+      "\nconst files = __tinyFilesMake(null);\nexport { files };\nexport default files;\n";
+  GBytes* b = g_bytes_new(js.data(), js.size());
+  GInputStream* s = g_memory_input_stream_new_from_bytes(b);
+  g_bytes_unref(b);
+  WebKitURISchemeResponse* r = webkit_uri_scheme_response_new(s, (gint64)js.size());
+  webkit_uri_scheme_response_set_status(r, 200, nullptr);
+  webkit_uri_scheme_response_set_content_type(r, "text/javascript; charset=utf-8");
+  SoupMessageHeaders* h = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+  soup_message_headers_append(h, "Cache-Control", "no-cache");
+  soup_message_headers_append(h, "Content-Type", "text/javascript; charset=utf-8");
+  webkit_uri_scheme_response_set_http_headers(r, h);
+  webkit_uri_scheme_request_finish_with_response(req, r);
+  g_object_unref(r);
+  g_object_unref(s);
+}
+
+// --- tiny.files watching: FileSystemObserver on inotify -------------------
+// observe() → op "watch": the grant is checked (tf::watch_target), then
+// inotify watches on the real path push change records into the window's
+// page (window.__tinyFilesWatch, set up by tiny-files.js). inotify is not
+// recursive: a recursive watch adds one per directory, and more as
+// directories appear inside it. A file is watched through its folder.
+// One inotify fd for the app, read on the main loop; records are batched
+// for 50 ms (renames pair MOVED_FROM/MOVED_TO by cookie inside a batch → one
+// `moved`; an unpaired half is `disappeared`/`appeared`; repeated
+// `modified`s fold). IN_Q_OVERFLOW → `unknown`; the root going away →
+// `errored`. A watch belongs to its window and stops with its grants
+// (navigation, close) or on unobserve.
+struct TinyWatch {
+  std::string id, win, root, file;  // root: watched dir; file: name in it, or ""
+  bool recursive = false;
+  std::map<int, std::string> wds;   // inotify wd -> dir relative to root ("" = root)
+  std::string recs;                 // the batch waiting to go
+  std::set<std::string> batchSeen;  // "type\npath" already in the batch
+  struct Half { std::string rel; bool dir; };
+  std::map<uint32_t, Half> moves;   // MOVED_FROM waiting for its MOVED_TO, by cookie
+};
+static std::mutex g_watch_mx;
+static std::map<std::string, TinyWatch*> g_watches;
+static std::multimap<int, TinyWatch*> g_watch_wd_all;
+static int g_inotify = -1;
+static guint g_watch_flush = 0;
+
+static std::string watch_path_json(const std::string& rel) {
+  std::string out = "[";
+  size_t i = 0;
+  bool first = true;
+  while (i < rel.size()) {
+    size_t j = rel.find('/', i);
+    if (j == std::string::npos) j = rel.size();
+    if (j > i) { out += (first ? "" : ",") + tf::jstr(rel.substr(i, j - i)); first = false; }
+    i = j + 1;
+  }
+  return out + "]";
+}
+static const uint32_t kWatchMask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB |
+                                   IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF |
+                                   IN_ONLYDIR | IN_EXCL_UNLINK;
+// with g_watch_mx held
+static void watch_add_dir(TinyWatch* w, const std::string& abs, const std::string& rel, int depth) {
+  int wd = inotify_add_watch(g_inotify, abs.c_str(), kWatchMask | IN_DONT_FOLLOW);
+  if (wd < 0) return;
+  // already watched (a folder moved inside the tree: same inode, same wd):
+  // its path changes, its entry doesn't
+  if (!w->wds.count(wd)) g_watch_wd_all.insert({wd, w});
+  w->wds[wd] = rel;
+  if (!w->recursive || depth >= 64) return;
+  DIR* d = opendir(abs.c_str());
+  if (!d) return;
+  std::vector<std::string> subs;
+  while (struct dirent* de = readdir(d)) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    struct stat st;
+    std::string p = abs + "/" + de->d_name;
+    if (lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) subs.push_back(de->d_name);
+  }
+  closedir(d);
+  for (auto& s : subs) watch_add_dir(w, abs + "/" + s, rel.empty() ? s : rel + "/" + s, depth + 1);
+}
+// with g_watch_mx held
+static void watch_drop_wds(TinyWatch* w) {
+  for (auto& kv : w->wds) {
+    bool shared = false;
+    auto range = g_watch_wd_all.equal_range(kv.first);
+    for (auto it = range.first; it != range.second;) {
+      if (it->second == w) it = g_watch_wd_all.erase(it);
+      else { shared = true; ++it; }
+    }
+    // inotify hands the same wd to every watch on one inode: remove it only
+    // when no other watch still uses it
+    if (!shared) inotify_rm_watch(g_inotify, kv.first);
+  }
+  w->wds.clear();
+}
+static void watch_add_rec(TinyWatch* w, const std::string& type, const std::string& rel, bool dir,
+                          const std::string* from) {
+  std::string key = type + "\n" + rel;
+  if (type == "modified" && (w->batchSeen.count(key) || w->batchSeen.count("appeared\n" + rel))) return;
+  w->batchSeen.insert(key);
+  w->recs += w->recs.empty() ? "" : ",";
+  w->recs += "{\"type\":\"" + type + "\",\"path\":" + watch_path_json(rel) + ",\"kind\":\"" +
+             (dir ? "directory" : "file") + "\"" +
+             (from ? ",\"from\":" + watch_path_json(*from) : std::string()) + "}";
+}
+static bool watch_is_swap(const std::string& rel) {
+  return rel.size() > 7 && rel.compare(rel.size() - 7, 7, ".crswap") == 0;
+}
+static gboolean watch_flush_cb(gpointer) {
+  g_watch_flush = 0;
+  std::vector<std::pair<std::string, std::string>> out;  // win, js
+  {
+    std::lock_guard<std::mutex> lk(g_watch_mx);
+    for (auto& kv : g_watches) {
+      TinyWatch* w = kv.second;
+      for (auto& m : w->moves) {  // renamed out of the watched tree
+        if (watch_is_swap(m.second.rel)) continue;
+        if (w->file.empty()) watch_add_rec(w, "disappeared", m.second.rel, m.second.dir, nullptr);
+        else if (m.second.rel == w->file) watch_add_rec(w, "disappeared", "", m.second.dir, nullptr);
+      }
+      w->moves.clear();
+      w->batchSeen.clear();
+      if (w->recs.empty()) continue;
+      out.push_back({w->win, "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) +
+                                 ",[" + w->recs + "])"});
+      w->recs.clear();
+    }
+  }
+  for (auto& o : out) eval_in(o.first, o.second);
+  return G_SOURCE_REMOVE;
+}
+static gboolean watch_read_cb(gint fd, GIOCondition, gpointer) {
+  alignas(struct inotify_event) char buf[64 * 1024];
+  ssize_t n = read(fd, buf, sizeof buf);
+  if (n <= 0) return G_SOURCE_CONTINUE;
+  std::lock_guard<std::mutex> lk(g_watch_mx);
+  for (char* p = buf; p < buf + n;) {
+    struct inotify_event* ev = (struct inotify_event*)p;
+    p += sizeof(struct inotify_event) + ev->len;
+    if (ev->mask & IN_Q_OVERFLOW) {
+      for (auto& kv : g_watches) watch_add_rec(kv.second, "unknown", "", true, nullptr);
+      continue;
+    }
+    auto range = g_watch_wd_all.equal_range(ev->wd);
+    std::vector<TinyWatch*> ws;
+    for (auto it = range.first; it != range.second; ++it) ws.push_back(it->second);
+    for (TinyWatch* w : ws) {
+      auto wi = w->wds.find(ev->wd);
+      if (wi == w->wds.end()) continue;
+      const std::string dirRel = wi->second;
+      if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+        if (dirRel.empty()) watch_add_rec(w, "errored", "", true, nullptr);
+        continue;
+      }
+      if (ev->mask & IN_IGNORED) { w->wds.erase(wi); continue; }
+      if (!ev->len) continue;
+      std::string name = ev->name;
+      std::string rel = dirRel.empty() ? name : dirRel + "/" + name;
+      bool dir = ev->mask & IN_ISDIR;
+      const std::string raw = rel;  // relative to the watched folder
+      // a file watch: only that name, reported as the root
+      bool ours = w->file.empty() || rel == w->file;
+      if (!w->file.empty() && ours) rel.clear();
+      if (ev->mask & IN_MOVED_FROM) {  // paired with its MOVED_TO, or flushed as gone
+        w->moves[ev->cookie] = {raw, dir};
+        continue;
+      }
+      if (ev->mask & IN_MOVED_TO) {
+        auto mi = w->moves.find(ev->cookie);
+        bool paired = mi != w->moves.end();
+        std::string from = paired ? mi->second.rel : "";
+        if (paired) w->moves.erase(mi);
+        bool fromOurs = paired && (w->file.empty() || from == w->file);
+        if (!ours) {  // a file watch: its file renamed away
+          if (fromOurs) watch_add_rec(w, "disappeared", "", dir, nullptr);
+          continue;
+        }
+        if (watch_is_swap(raw)) continue;
+        // a swap file (ours, or an editor's temp) replacing the file: a rewrite
+        if (paired && (watch_is_swap(from) || !w->file.empty())) watch_add_rec(w, "modified", rel, dir, nullptr);
+        else if (fromOurs) watch_add_rec(w, "moved", rel, dir, &from);
+        else watch_add_rec(w, "appeared", rel, dir, nullptr);
+        if (dir && w->recursive)
+          watch_add_dir(w, w->root + "/" + rel, rel, (int)std::count(rel.begin(), rel.end(), '/') + 1);
+        continue;
+      }
+      if (!ours || watch_is_swap(rel)) continue;
+      if (ev->mask & IN_CREATE) {
+        watch_add_rec(w, "appeared", rel, dir, nullptr);
+        if (dir && w->recursive) {
+          watch_add_dir(w, w->root + "/" + rel, rel, (int)std::count(rel.begin(), rel.end(), '/') + 1);
+        }
+      } else if (ev->mask & IN_DELETE) {
+        watch_add_rec(w, "disappeared", rel, dir, nullptr);
+      } else if (ev->mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB)) {
+        if (!dir) watch_add_rec(w, "modified", rel, dir, nullptr);
+      }
+    }
+  }
+  if (!g_watch_flush) g_watch_flush = g_timeout_add(50, watch_flush_cb, nullptr);
+  return G_SOURCE_CONTINUE;
+}
+static void files_unwatch_win(const std::string& win) {
+  std::lock_guard<std::mutex> lk(g_watch_mx);
+  for (auto it = g_watches.begin(); it != g_watches.end();) {
+    if (it->second->win == win) { watch_drop_wds(it->second); delete it->second; it = g_watches.erase(it); }
+    else ++it;
+  }
+}
+// ops "watch" (p, recursive) → {w} and "unwatch" (w) → {}. Runs on the pool;
+// inotify_add_watch is synchronous, so a change right after observe()
+// resolves is already seen.
+static std::string files_watch_op(const tf::Req& r) {
+  if (r.op == "unwatch") {
+    std::lock_guard<std::mutex> lk(g_watch_mx);
+    auto it = g_watches.find(tf::qs(r, "w"));
+    if (it != g_watches.end() && it->second->win == r.win) {
+      watch_drop_wds(it->second);
+      delete it->second;
+      g_watches.erase(it);
+    }
+    return "{}";
+  }
+  std::string abs;
+  bool isdir = false;
+  int e = tf::watch_target(r, abs, isdir);
+  if (e) return e < 0 ? "{\"err\":\"EREVOKED\"}" : tf::jerr(e);
+  std::lock_guard<std::mutex> lk(g_watch_mx);
+  if (g_inotify < 0) {
+    g_inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_inotify < 0) return tf::jerr(errno);
+    // the main loop reads it; g_unix_fd_add is thread-safe (default context)
+    g_unix_fd_add(g_inotify, G_IO_IN, watch_read_cb, nullptr);
+  }
+  TinyWatch* w = new TinyWatch;
+  w->win = r.win;
+  w->recursive = tf::qs(r, "recursive") == "1";
+  if (isdir) w->root = abs;
+  else {
+    w->root = abs.substr(0, abs.rfind('/'));
+    w->file = abs.substr(abs.rfind('/') + 1);
+    w->recursive = false;
+  }
+  if (w->root.empty()) w->root = "/";
+  watch_add_dir(w, w->root, "", 0);
+  if (w->wds.empty()) {
+    int err = errno;
+    delete w;
+    return tf::jerr(err ? err : EINVAL);
+  }
+  w->id = tf::rand_hex(8);
+  g_watches[w->id] = w;
+  return "{\"w\":" + tf::jstr(w->id) + "}";
 }
 
 static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
@@ -1754,8 +1951,12 @@ static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
   }
   std::string path = dec;
   g_free(dec);
-  if (path.rfind("/__tiny/spike/", 0) == 0) { // SPIKE(file-handles) — throwaway
-    spike_serve(req, uri ? uri : "", path, range);
+  if (path.rfind("/__tiny/files/", 0) == 0) {
+    files_serve(req, uri ? uri : "", path, range, accept);
+    return;
+  }
+  if (path == "/__tiny/files.js") {
+    files_module(req);
     return;
   }
   bool tiny_file = path.rfind("/__tiny/file/", 0) == 0;
@@ -1874,8 +2075,27 @@ static void media_srv_cb(SoupServer*, SoupServerMessage* msg, const char*, GHash
   std::string path = dec;
   g_free(dec);
   struct stat st;
-  std::string f = app_lookup(path, &st, false);
-  if (f.empty()) {
+  // tiny.files url() (handle.url() as a media src): /__tiny/files/u/<utok>/<name>.
+  // The url token (128 bits, read-only, one file, revoked with its grant)
+  // names its window; the secret above already limits this to app pages.
+  int held = -1;
+  std::string f;
+  if (path.rfind("/__tiny/files/u/", 0) == 0) {
+    std::string rest = path.substr(16);
+    size_t sl = rest.find('/');
+    std::string utok = rest.substr(0, sl);
+    tf::FdP fd;
+    std::string win = tf::url_win(utok);
+    if (win.empty() || tf::url_open(win, utok, fd, &st) != 0) {
+      media_srv_status(msg, 404, "Not found");
+      return;
+    }
+    held = dup(fd->fd);
+    f = rest.substr(rest.rfind('/') + 1);  // the name: its type only
+  } else {
+    f = app_lookup(path, &st, false);
+  }
+  if (f.empty() && held < 0) {
     media_srv_status(msg, 404, "Not found");
     return;
   }
@@ -1883,10 +2103,11 @@ static void media_srv_cb(SoupServer*, SoupServerMessage* msg, const char*, GHash
   if (!media_playable_mime(mime)) {
     fprintf(stderr, "tinyjs: app:// media server refused %s (%s is not a media type)\n",
             path.c_str(), mime.c_str());
+    if (held >= 0) close(held);
     media_srv_status(msg, 403, "not a media type");
     return;
   }
-  int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+  int fd = held >= 0 ? held : open(f.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0 || fstat(fd, &st) != 0) {
     if (fd >= 0) close(fd);
     media_srv_status(msg, 404, "Not found");
@@ -3209,6 +3430,7 @@ static gboolean present_file_chooser_x11(gpointer) {
   return G_SOURCE_REMOVE;
 }
 
+static void test_autodlg_arm();  // the TINYJS_TEST_AUTODLG hook, below
 static void do_dialog(const std::string& callid, const std::string& body) {
   auto f = split_tabs(body);
   std::string op = tab_field(f, 0);
@@ -3283,6 +3505,8 @@ static void do_dialog(const std::string& callid, const std::string& body) {
       }
     }
     g_idle_add(present_file_chooser_x11, nullptr);
+    // reaches the in-process chooser only (not the portal's, out of process)
+    test_autodlg_arm();
     gint res = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dlg));
     if (res != GTK_RESPONSE_ACCEPT) {
       reply_to_call(callid, 0, "null");
@@ -3343,6 +3567,7 @@ static void do_dialog(const std::string& callid, const std::string& body) {
     gtk_dialog_add_button(GTK_DIALOG(dlg), ok.c_str(), GTK_RESPONSE_OK);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
     present_dialog_x11(GTK_WINDOW(dlg));
+    test_autodlg_arm();
     gint res = gtk_dialog_run(GTK_DIALOG(dlg));
     gtk_widget_destroy(dlg);
     if (op == "alert") reply_to_call(callid, 0, "true");
@@ -3371,6 +3596,7 @@ static void do_dialog(const std::string& callid, const std::string& body) {
     gtk_box_pack_start(GTK_BOX(content), entry, FALSE, FALSE, 0);
     gtk_widget_show_all(dlg);
     present_dialog_x11(GTK_WINDOW(dlg));
+    test_autodlg_arm();
     gint res = gtk_dialog_run(GTK_DIALOG(dlg));
     std::string text = gtk_entry_get_text(GTK_ENTRY(entry));
     gtk_widget_destroy(dlg);
@@ -7097,6 +7323,15 @@ static std::string tiny_winid_for_wv(WebKitWebView* wv) {
   return "main";
 }
 
+// tiny.files: the window a request came from, or "" (never "main" by default)
+static std::string files_winid_strict(WebKitWebView* wv) {
+  if (!wv) return "";
+  if (wv == g_wv) return "main";
+  for (auto& kv : g_secwins)
+    if (kv.second->wv == wv) return kv.first;
+  return "";
+}
+
 // scheme://host[:port] with default ports elided, bare "file://", literal
 // "null" when unknown — the same shape the macOS/Windows launchers stamp.
 static std::string origin_from_uri(const char* uri) {
@@ -7286,6 +7521,11 @@ static void on_load_changed(WebKitWebView* wv, WebKitLoadEvent ev, gpointer) {
     // The document exists now (document-start scripts have run, so the shim
     // is there to receive it) — hand this page its call token.
     assign_call_token(wv, tiny_winid_for_wv(wv));
+    // A new document: the old one's tiny.files grants and watches die with it.
+    {
+      std::string fw = files_winid_strict(wv);
+      if (!fw.empty()) { tf::revoke_win(fw); files_unwatch_win(fw); }
+    }
     // The old document's find results describe text that is gone.
     find_forget(wv);
     nav_event(wv, "commit", uri, nullptr);
@@ -7946,6 +8186,8 @@ static void on_secwin_destroy(GtkWidget*, gpointer data) {
   auto it = g_secwins.find(id);
   if (it != g_secwins.end()) {
     pipe_write_line(std::string("WINCLOSED ") + id);
+    tf::revoke_win(id);
+    files_unwatch_win(id);
     g_last_winstate.erase(id);
     g_find_state.erase(it->second->wv);
     // The window's call token and its shared-manager mark go with it —
@@ -8197,6 +8439,33 @@ static void handle_line(const std::string& line) {
     return;
   }
 
+  if (line.rfind("FGRANT ", 0) == 0 || line.rfind("FUPGRADE ", 0) == 0) {
+    // tiny.files grants, minted for the backend (pickers, drops,
+    // app.files.grant, a confirmed requestPermission):
+    //   FGRANT <qid> <win>\t<file|directory|any>\t<r|rw>\t<create 0|1>\t<path>
+    //   FUPGRADE <qid> <win>\t<token>\t<commit 0|1>
+    // answered GOT <qid> <json>, off the main thread (a path on a network
+    // share can stall). EXACT field counts: a stray tab in a field must
+    // never shift another into place (a dry-run upgrade read as a commit).
+    bool up = line[1] == 'U';
+    size_t at = up ? 9 : 7;
+    size_t sp = line.find(' ', at);
+    if (sp == std::string::npos) return;
+    std::string qid = line.substr(at, sp - at);
+    std::vector<std::string> p = split_tabs(line.substr(sp + 1));
+    std::thread([up, qid, p]() {
+      std::string j;
+      if (up)
+        j = p.size() == 3 && (p[2] == "0" || p[2] == "1") ? tf::upgrade(p[0], p[1], p[2] == "1")
+                                                           : tf::jerr(EINVAL);
+      else
+        j = p.size() == 5 ? tf::grant(p[0], wire_unescape(p[4]), p[1], p[2] == "rw", p[3] == "1")
+                          : tf::jerr(EINVAL);
+      send_got(qid, j);
+    }).detach();
+    return;
+  }
+  if (line.rfind("FAPPDIR ", 0) == 0) { tf::set_appdir(wire_unescape(line.substr(8))); return; }
   if (line.rfind("EVAL@* ", 0) == 0) { eval_all(wire_unescape(line.substr(7))); return; }
   if (peel_target(line, "EVAL", winid, rest)) { eval_in(winid, wire_unescape(rest)); return; }
 

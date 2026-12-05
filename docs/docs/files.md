@@ -10,9 +10,7 @@ title: "files"
 
 It needs [`"pageOrigin": "app"`](./config#pageOrigin): the page has to be served from `app://localhost/`. On other pages the calls throw `NotSupportedError`.
 
-::: warning macOS and Windows for now
-Linux is in progress.
-:::
+On Linux, writes need WebKitGTK 2.40 or newer (any updated Ubuntu 22.04 or later has it). On an older WebKitGTK, reads work and writes fail with `NotSupportedError`.
 
 ```js
 const dir = await tiny.files.getDirectory();            // the app's own folder
