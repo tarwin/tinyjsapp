@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.80.0 — 2026-12-04
 
 - **`tiny.files`: the browser's File System API, on real files** (#128).
   Pages get `FileSystemFileHandle`, `FileSystemDirectoryHandle`,
