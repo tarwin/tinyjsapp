@@ -93,6 +93,73 @@ if (S.phase === 'perm-ok' || S.phase === 'perm-cancel') {
   throw new Error('end of phase');
 }
 
+// ---- hand: the native pickers and a drop, with a person clicking ------------
+// FILES_TEST_PHASE=hand. Each step says in the window what to pick.
+if (S.phase === 'hand' || S.phase === 'hand1') {
+  const say = document.createElement('div');
+  say.style.cssText = 'font: 600 20px system-ui; padding: 14px; margin: 8px 0; background: #ffe9a8; border-radius: 8px';
+  logEl.before(say);
+  const ask = async (text) => { say.textContent = text; info('ASK ' + text); await new Promise((r) => setTimeout(r, 1500)); };
+  const T = 180;
+  if (S.phase === 'hand1') await step('tiny.dialog.openFiles() for comparison', async () => {
+    await ask('A — plain tiny.dialog.openFiles(): try to ⌘-click TWO OR MORE files, then Open.');
+    const ps = await tiny.dialog.openFiles();
+    info(`tiny.dialog.openFiles() returned ${JSON.stringify(ps)}`);
+  }, T);
+  await step('showOpenFilePicker({ multiple: true })', async () => {
+    await ask('1/5 — Open panel: pick TWO OR MORE files (⌘-click), then Open.');
+    const hs = await F.showOpenFilePicker({ multiple: true });
+    check(Array.isArray(hs) && hs.length >= 2 && hs.every((h) => h instanceof F.FileSystemFileHandle), `got ${hs.length} file handles: ${hs.map((h) => h.name).join(', ')}`);
+    const f = await hs[0].getFile();
+    check(f instanceof File && f.name === hs[0].name, `getFile(): ${f.name} ${f.size} bytes`);
+    check(await hs[0].queryPermission({ mode: 'read' }) === 'granted' && await hs[0].queryPermission({ mode: 'readwrite' }) === 'prompt', 'read granted, readwrite prompt (mode defaults to read)');
+  }, T);
+  if (S.phase === 'hand1') { say.textContent = 'Done. You can close this window.'; await call('report'); throw new Error('end of phase'); }
+  await step('showOpenFilePicker({ types: .txt })', async () => {
+    await ask('2/5 — Open panel: only .txt files should be pickable. Pick one .txt file.');
+    const [h] = await F.showOpenFilePicker({ types: [{ description: 'Text', accept: { 'text/plain': ['.txt'] } }] });
+    check(h.name.endsWith('.txt'), `picked ${h.name}`);
+    info(`its text starts: ${JSON.stringify((await (await h.getFile()).text()).slice(0, 40))}`);
+  }, T);
+  await step('showSaveFilePicker({ suggestedName })', async () => {
+    await ask('3/5 — Save panel: keep the name "saved-by-picker.txt", save it in the "pick" folder, then Save.');
+    const h = await F.showSaveFilePicker({ suggestedName: 'saved-by-picker.txt', types: [{ accept: { 'text/plain': ['.txt'] } }] });
+    check(h instanceof F.FileSystemFileHandle, `save handle: ${h.name}`);
+    check(await h.queryPermission({ mode: 'readwrite' }) === 'granted', 'readwrite granted without asking again');
+    const w = await h.createWritable();
+    await w.write('written through showSaveFilePicker ' + new Date().toISOString());
+    await w.close();
+    check((await (await h.getFile()).text()).startsWith('written through showSaveFilePicker'), 'wrote it and read it back');
+  }, T);
+  await step('showDirectoryPicker({ mode: readwrite })', async () => {
+    await ask('4/5 — Folder panel: pick the "pick" folder, then Open.');
+    const d = await F.showDirectoryPicker({ mode: 'readwrite' });
+    check(d instanceof F.FileSystemDirectoryHandle, `directory: ${d.name}`);
+    const names = []; for await (const [n] of d) names.push(n);
+    check(names.length > 0, `lists ${names.length} entries: ${names.sort().join(', ')}`);
+    check(await d.queryPermission({ mode: 'readwrite' }) === 'granted', 'readwrite granted');
+    const f = await d.getFileHandle('made-in-picked-folder.txt', { create: true });
+    const w = await f.createWritable(); await w.write('hi'); await w.close();
+    check((await (await f.getFile()).text()) === 'hi', 'created a file in it');
+    await d.removeEntry('made-in-picked-folder.txt');
+    names.length = 0; for await (const [n] of d) names.push(n);
+    check(!names.includes('made-in-picked-folder.txt'), 'and removed it again');
+  }, T);
+  await step('a dropped file through fromDrop', async () => {
+    await ask('5/5 — Drag a file from Finder (any file in "pick") and drop it on this window.');
+    const paths = await new Promise((res) => { const off = tiny.win.onDrop((p) => { off(); res(p); }); });
+    check(Array.isArray(paths) && paths.length > 0, `dropped: ${paths.map((p) => p.split('/').pop()).join(', ')}`);
+    const h = await F.fromDrop(paths[0]);
+    const f = await h.getFile();
+    check(h instanceof F.FileSystemFileHandle && f.size >= 0, `fromDrop: ${h.name}, ${f.size} bytes`);
+    check(await h.queryPermission({ mode: 'readwrite' }) === 'prompt', 'read only by default (readwrite: prompt)');
+    await rejects('fromDrop(a sibling nobody dropped)', F.fromDrop(paths[0].replace(/[^/]+$/, 'not-dropped.txt')), 'NotAllowedError');
+  }, T);
+  say.textContent = 'Done. You can close this window.';
+  await call('report');
+  throw new Error('end of phase');
+}
+
 // ---- reload: grants die with the document ---------------------------------
 const old = sessionStorage.getItem('oldToken');
 if (old) {

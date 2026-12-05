@@ -4,6 +4,38 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`tiny.files`: the browser's File System API, on real files** (#128).
+  Pages get `FileSystemFileHandle`, `FileSystemDirectoryHandle`,
+  `createWritable()`, `createSyncAccessHandle()` in Workers,
+  `showOpenFilePicker` / `showSaveFilePicker` / `showDirectoryPicker` and
+  `FileSystemObserver`, but the files are ordinary files on disk, and reads
+  and writes go straight through the app, not through the backend. It's
+  fast enough for a database in the page: SQLite WASM (the official build,
+  `opfs-sahpool`, unmodified after `tiny.files.install()`) and PGlite with
+  pgvector keep their data in a normal folder and survive the app being
+  killed mid-write. The page reaches only what it was given: the app's own
+  folder (`tiny.files.getDirectory()`), what the user picks or drops, and
+  what the backend grants with `app.files.grant(win, path, opts)`. Access
+  belongs to one window and ends when its page reloads, navigates or
+  closes. Symlinks are never followed out of a granted folder, and a
+  read-only grant asks the user before it becomes read-write. Other uses:
+  saving back to the file the user opened, writing a recording or a big
+  download straight to disk, reading huge files in ranges with `getFile({
+  lazy: true })`, playing or seeking a big local file through
+  `fileHandle.url()`, and folders (notes vaults, photo libraries) that
+  update live when something changes them outside the app. Needs
+  [`"pageOrigin": "app"`](https://tinyjs.app/docs/config#pageOrigin); on Linux, writes need
+  WebKitGTK 2.40 or newer. Docs: [files](https://tinyjs.app/docs/files). The example app is
+  [Lookalike](https://github.com/tarwin/tinyjsapp-examples/tree/main/lookalike),
+  a photo library that finds pictures that look alike with PGlite and
+  pgvector.
+- **`tinyjs dev` warns when a backend `api` function can never be called**
+  because a built-in call has the same name (`log`, `fetch`,
+  `dialog.openFile`, …). The built-in always won, silently; now each clash
+  is printed at startup.
+
 ## 0.79.1 — 2026-12-03
 
 - **Windows: the main window opens centred** (#125), as on macOS and Linux.

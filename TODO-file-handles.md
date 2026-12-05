@@ -538,7 +538,12 @@ TINYJS_FILES_PHASE=pg1 TINYJS_FILES_DIR=… tinyjs dev              # PGlite: un
 TINYJS_FILES_PHASE=pg2 TINYJS_FILES_DIR=<same> tinyjs dev         # reopen + verify
 TINYJS_FILES_PHASE=sq1 / sq2                                      # the same for SQLite WASM
 TINYJS_FILES_PHASE=perm-ok / perm-cancel                          # shows a confirm: click Allow / Don't Allow
+TINYJS_FILES_PHASE=hand                                           # by hand: the pickers and a drop (hand1: just the multi-select)
 ```
+
+A built app (`tinyjs build`, run `dist/<App>.app/Contents/MacOS/<name>`)
+drops every TINYJS_* variable, so there use FILES_TEST_PHASE and
+FILES_TEST_DIR instead.
 
 Lines print as `files: PASS|FAIL|INFO|KILLME …`. Also
 `TINYJS_FILES_DURABLE=none|wal|all` and `TINYJS_FILES_DEBUG=1` (TinyFS

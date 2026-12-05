@@ -31,9 +31,15 @@ macOS 27.2 arm64, 2026-12-04 (seen):
       perm-ok / perm-cancel need a human for now (perm-ok passed by hand
       after the fix). The hook is now armed for alert/confirm/prompt too.
 - [ ] macOS 14 (the floor) — not run
-- [ ] a built app (`tinyjs build`), not only `tinyjs dev`
-- [ ] pickers and drops by hand: showOpenFilePicker / showSaveFilePicker /
-      showDirectoryPicker, a dropped file through fromDrop
+- [x] a built app (`tinyjs build`, 2026-12-04): test/files main 109/109,
+      sq1 → kill -9 → sq2 and pg1 → kill -9 → pg2 all rows; Lookalike.app's
+      self-test 10/10 on a fresh library. A built app drops TINYJS_* env, so
+      the test app also reads FILES_TEST_PHASE / FILES_TEST_DIR
+- [x] pickers and drops by hand (phase `hand`, built app, 2026-12-04):
+      showOpenFilePicker multiple (3 handles) and with a .txt filter,
+      showSaveFilePicker (readwrite, written), showDirectoryPicker readwrite
+      (list, create, remove), a Finder drop through fromDrop (read-only,
+      a sibling refused)
 
 Windows 11 ARM64 VM, x64 launcher emulated, 2026-12-04 (seen):
 - [x] main phase 108/108 PASS (junctions for the folder links: no Developer

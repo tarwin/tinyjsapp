@@ -2,7 +2,7 @@
 // point out of it), grants parts of it to the page, and prints the page's
 // results as `files: <KIND> …` lines in the dev console.
 const out = (k, m) => console.log(`files: ${k} ${m}`);
-const ROOT = (tjs.env.TINYJS_FILES_DIR || tjs.tmpDir + '/tinyfiles-test-' + Date.now()).replace(/\/+$/, '');
+const ROOT = (tjs.env.TINYJS_FILES_DIR || tjs.env.FILES_TEST_DIR || tjs.tmpDir + '/tinyfiles-test-' + Date.now()).replace(/\/+$/, '');
 
 async function mkdirp(p) { try { await tjs.makeDir(p, { recursive: true }); } catch {} }
 async function write(p, s) {
@@ -37,7 +37,7 @@ export const api = {
     try { await tjs.symlink(ROOT + '/outside.txt', S + '/outside-link.txt'); links.file = true; } catch {}
     return {
       links,
-      phase: tjs.env.TINYJS_FILES_PHASE || 'main',
+      phase: tjs.env.TINYJS_FILES_PHASE || tjs.env.FILES_TEST_PHASE || 'main',
       durable: tjs.env.TINYJS_FILES_DURABLE || 'wal',
       debug: !!tjs.env.TINYJS_FILES_DEBUG,
       root: ROOT,
