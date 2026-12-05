@@ -5288,6 +5288,7 @@ struct FilesWatch {
   std::string id, win, file; // file: the one name watched in dir, or ""
   bool recursive = false;
   HANDLE dir = nullptr, stop = nullptr;
+  HANDLE armed = nullptr; // set once the first read is queued (or failed)
 };
 static std::mutex g_fwatch_mx;
 static std::map<std::string, FilesWatch *> g_fwatches;
@@ -5330,8 +5331,12 @@ static DWORD WINAPI files_watch_thread(void *a) {
                        nullptr, &ov, nullptr, 2 /* ReadDirectoryNotifyExtendedInformation */)) {
       tiny_files_eval(w->win, "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) +
                                   ",[{\"type\":\"errored\",\"path\":[],\"kind\":\"directory\"}])");
+      if (w->armed) SetEvent(w->armed);
       break;
     }
+    // changes before the first read is queued are never reported: observe()
+    // only resolves after this
+    if (w->armed) { SetEvent(w->armed); w->armed = nullptr; }
     HANDLE hs[2] = {ov.hEvent, w->stop};
     if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0) {
       CancelIoEx(w->dir, &ov);
@@ -5448,8 +5453,11 @@ static std::string files_watch_op(const tf::Req &r) {
     std::lock_guard<std::mutex> lk(g_fwatch_mx);
     g_fwatches[id] = w;
   }
+  HANDLE armed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  w->armed = armed;
   HANDLE th = CreateThread(nullptr, 0, files_watch_thread, w, 0, nullptr);
   if (!th) {
+    CloseHandle(armed);
     std::lock_guard<std::mutex> lk(g_fwatch_mx);
     g_fwatches.erase(id);
     CloseHandle(w->dir);
@@ -5458,13 +5466,227 @@ static std::string files_watch_op(const tf::Req &r) {
     return tf::jerr(EINVAL);
   }
   CloseHandle(th);
+  // the thread drops its copy once it has set it; on a timeout it still
+  // holds it, so leave it open
+  if (WaitForSingleObject(armed, 2000) == WAIT_OBJECT_0) CloseHandle(armed);
   return "{\"w\":" + tf::jstr(id) + "}";
 }
+// --- Workers' sync calls over a WebView2 shared buffer ----------------------
+// Each app:// request costs ~1.1 ms of WebView2 IPC, which is most of the
+// time of a sync access handle op (and PGlite makes ~12,000 of them to
+// initdb). A channel is a shared buffer (ICoreWebView2_17) between one
+// window's page and a launcher thread: a round trip is ~13 µs.
+//   - The page asks for one (op "chan"); it's posted to the page
+//     ("sharedbufferreceived", additionalData {"tinyFilesChan": id}), and
+//     forWorker() hands it to a Worker in its transfer list.
+//   - The Worker writes a request (op, grant token, query, body) and bumps
+//     REQ; this thread runs it through tf::handle — the same ops, the same
+//     token check against the window — and bumps RESP. The Worker spins
+//     on RESP (a sync call blocks its thread anyway).
+//   - Doorbell: after ~20 ms with no request the thread parks on an event
+//     and says so in STATE; a request that finds it parked rings it with
+//     one app:// request (op "bell"). Lost wake-ups: the Worker stores REQ
+//     then reads STATE, the thread stores STATE then reads REQ, both with
+//     full barriers, so one of them sees the other.
+//   - A channel gives nothing a page doesn't already have through app://:
+//     every request still carries a grant token of this window. It is
+//     only posted to an app://localhost top-level document, at most
+//     kChanMax per window, and closed (STATE = closed, then Close() on the
+//     UI thread) with the window's grants: navigation, reload, close.
+// The page can rewrite the buffer while this thread reads it: lengths are
+// read once, bounds-checked, and the request copied out before use.
+// Layout (byte offsets; runtime/tiny-files.js has the same numbers):
+enum { FC_REQ = 0, FC_RESP = 64, FC_STATE = 128, FC_METHOD = 192, FC_HLEN = 196, FC_BLEN = 200,
+       FC_OUTLEN = 256, FC_OUTKIND = 260, FC_SIZE = 264, FC_HDR = 512, FC_DATA = 4096 };
+// STATE: 0 awake, 1 parked (ring), 2 closed. METHOD: 0 GET, 1 PUT, 2 POST.
+// HDR: "op\ntoken\nquery". OUTKIND: 0 JSON, 1 bytes (SIZE = the file's
+// size, a double), 2 the answer doesn't fit: ask again over app://.
+static const size_t kChanData = 8u << 20;
+static const int kChanMax = 8;
+struct FilesChan {
+  std::string id, win;
+  ICoreWebView2SharedBuffer *sb = nullptr;
+  BYTE *p = nullptr;
+  size_t size = 0;
+  HANDLE bell = nullptr, stop = nullptr;
+};
+static std::mutex g_fchan_mx;
+static std::map<std::string, FilesChan *> g_fchans;
+static inline volatile LONG *fc_i32(FilesChan *c, int off) { return (volatile LONG *)(c->p + off); }
+
+static void files_chan_free(webview_t, void *a) { // UI thread: WebView2 objects live there
+  FilesChan *c = (FilesChan *)a;
+  if (c->sb) {
+    c->sb->Close();
+    c->sb->Release();
+  }
+  CloseHandle(c->bell);
+  CloseHandle(c->stop);
+  delete c;
+}
+static void files_chan_serve(FilesChan *c) {
+  BYTE *p = c->p;
+  const size_t cap = c->size - FC_DATA;
+  LONG m = *fc_i32(c, FC_METHOD), hlen = *fc_i32(c, FC_HLEN), blen = *fc_i32(c, FC_BLEN);
+  tf::Req r;
+  tf::Resp out;
+  r.win = c->win;
+  std::string hdr = hlen > 0 && hlen <= FC_DATA - FC_HDR ? std::string((char *)p + FC_HDR, (size_t)hlen) : "";
+  size_t a = hdr.find('\n'), b = a == std::string::npos ? a : hdr.find('\n', a + 1);
+  if (b == std::string::npos) {
+    out.json = tf::jerr(EINVAL);
+  } else {
+    r.op = hdr.substr(0, a);
+    r.token = hdr.substr(a + 1, b - a - 1);
+    files_parse_q(hdr.substr(b + 1), r.q);
+    r.method = m == 0 ? "GET" : m == 1 ? "PUT" : "POST";
+    if (m != 0) {
+      r.body.assign((char *)p + FC_DATA, blen > 0 ? std::min((size_t)blen, cap) : 0);
+      r.has_body = true;
+    }
+    if (r.op == "ping") out.json = "{}"; // the Worker checking the buffer really is shared
+    else if (r.token.empty() || r.op == "watch" || r.op == "unwatch" || r.op == "chan" || r.op == "bell")
+      out.json = tf::jerr(EINVAL);
+    else tf::handle(r, out);
+  }
+  LONG kind = 0;
+  long long n = 0;
+  double size = 0;
+  if (out.fd) { // straight into the buffer; a short read past cap, the Worker asks for the rest
+    long long len = std::min<long long>(out.len, (long long)cap);
+    n = len > 0 ? tf::full_read(out.fd->h, (char *)p + FC_DATA, len, out.at) : 0;
+    if (n < 0) n = 0;
+    kind = 1;
+    size = (double)out.size;
+  } else if (out.json.size() > cap) {
+    kind = 2;
+  } else {
+    memcpy(p + FC_DATA, out.json.data(), out.json.size());
+    n = (long long)out.json.size();
+  }
+  *fc_i32(c, FC_OUTLEN) = (LONG)n;
+  *fc_i32(c, FC_OUTKIND) = kind;
+  memcpy(p + FC_SIZE, &size, sizeof size);
+}
+static DWORD WINAPI files_chan_thread(void *a) {
+  FilesChan *c = (FilesChan *)a;
+  volatile LONG *req = fc_i32(c, FC_REQ), *resp = fc_i32(c, FC_RESP), *state = fc_i32(c, FC_STATE);
+  LONG last = *req;
+  unsigned spins = 0;
+  ULONGLONG idle = 0;
+  bool parked = true; // STATE was 1 before the buffer was posted
+  HANDLE hs[2] = {c->stop, c->bell};
+  for (;;) {
+    if (parked) {
+      if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+      InterlockedExchange(state, 0);
+      parked = false;
+      spins = 0;
+      idle = GetTickCount64();
+    }
+    LONG seq = *req;
+    if (seq == last) {
+      if (++spins < 20000) { YieldProcessor(); continue; }
+      if ((spins & 63) == 0 && WaitForSingleObject(c->stop, 0) == WAIT_OBJECT_0) break;
+      if (GetTickCount64() - idle < 20) { SwitchToThread(); continue; }
+      InterlockedExchange(state, 1); // park, unless a request slipped in
+      if (*req != last) { InterlockedExchange(state, 0); spins = 0; continue; }
+      parked = true;
+      continue;
+    }
+    MemoryBarrier(); // acquire: the request is visible after REQ
+    last = seq;
+    files_chan_serve(c);
+    MemoryBarrier(); // release: the answer is visible before RESP
+    InterlockedExchange(resp, seq);
+    spins = 0;
+    idle = GetTickCount64();
+  }
+  InterlockedExchange(state, 2);
+  tiny_dispatch(files_chan_free, c);
+  return 0;
+}
+// op "chan" (UI thread): make a channel for this window and post it to the page.
+static std::string files_chan_open(ICoreWebView2 *wv, ICoreWebView2Environment *env, const std::string &win) {
+  {
+    std::lock_guard<std::mutex> lk(g_fchan_mx);
+    int n = 0;
+    for (auto &kv : g_fchans) n += kv.second->win == win;
+    if (n >= kChanMax) return "{\"err\":\"EBUSY\"}";
+  }
+  LPWSTR src = nullptr; // only ever to the app's own top-level document
+  bool ours = SUCCEEDED(wv->get_Source(&src)) && src && narrow(src).rfind("app://localhost/", 0) == 0;
+  if (src) CoTaskMemFree(src);
+  if (!ours) return "{\"err\":\"EACCES\"}";
+  ICoreWebView2Environment12 *env12 = nullptr;
+  ICoreWebView2_17 *wv17 = nullptr;
+  ICoreWebView2SharedBuffer *sb = nullptr;
+  BYTE *p = nullptr;
+  std::string out = "{\"err\":\"ENOSYS\"}"; // an older WebView2 runtime: app:// only
+  if (SUCCEEDED(env->QueryInterface(IID_ICoreWebView2Environment12, (void **)&env12)) && env12 &&
+      SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_17, (void **)&wv17)) && wv17 &&
+      SUCCEEDED(env12->CreateSharedBuffer(FC_DATA + kChanData, &sb)) && sb &&
+      SUCCEEDED(sb->get_Buffer(&p)) && p) {
+    memset(p, 0, FC_DATA);
+    FilesChan *c = new FilesChan;
+    c->id = tf::rand_hex(8);
+    c->win = win;
+    c->sb = sb;
+    c->p = p;
+    c->size = FC_DATA + kChanData;
+    c->bell = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    c->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    *fc_i32(c, FC_STATE) = 1; // parked: the first request rings
+    std::string id = c->id;
+    HANDLE th = CreateThread(nullptr, 0, files_chan_thread, c, 0, nullptr);
+    if (!th) {
+      files_chan_free(nullptr, c);
+      out = "{\"err\":\"ENOMEM\"}";
+    } else {
+      CloseHandle(th);
+      {
+        std::lock_guard<std::mutex> lk(g_fchan_mx);
+        g_fchans[id] = c;
+      }
+      std::wstring extra = L"{\"tinyFilesChan\":\"" + widen(id) + L"\"}";
+      if (FAILED(wv17->PostSharedBufferToScript(sb, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, extra.c_str()))) {
+        std::lock_guard<std::mutex> lk(g_fchan_mx);
+        g_fchans.erase(id);
+        SetEvent(c->stop); // the thread frees it
+        out = "{\"err\":\"ENOSYS\"}";
+      } else {
+        out = "{\"c\":\"" + id + "\"}";
+      }
+    }
+    sb = nullptr; // the channel owns it now
+  }
+  if (sb) sb->Release();
+  if (wv17) wv17->Release();
+  if (env12) env12->Release();
+  return out;
+}
+// op "bell": wake a parked channel thread
+static std::string files_chan_bell(const std::string &win, const std::string &id) {
+  std::lock_guard<std::mutex> lk(g_fchan_mx);
+  auto it = g_fchans.find(id);
+  if (it == g_fchans.end() || it->second->win != win) return "{\"err\":\"EREVOKED\"}";
+  SetEvent(it->second->bell);
+  return "{}";
+}
+static void files_chan_close_win(const std::string &win) {
+  std::lock_guard<std::mutex> lk(g_fchan_mx);
+  for (auto it = g_fchans.begin(); it != g_fchans.end();) {
+    if (it->second->win == win) { SetEvent(it->second->stop); it = g_fchans.erase(it); } // the thread frees it
+    else ++it;
+  }
+}
+
 // A window's document went away (navigation, reload, close): its grants,
-// opens, locks, urls and watches go with it.
+// opens, locks, urls, watches and channels go with it.
 static void files_revoke_win(const std::string &win) {
   tf::revoke_win(win);
   files_unwatch_win(win);
+  files_chan_close_win(win);
 }
 
 // UNC media un-tainting: file://server/share/… has a HOST, so it's a
@@ -5691,6 +5913,22 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
       j->req.op = rest;
       size_t qs = u.find('?');
       if (qs != std::string::npos) files_parse_q(u.substr(qs + 1), j->req.q);
+      if (rest == "chan" || rest == "bell") { // the Workers' shared-buffer channel, UI thread
+        std::string out = rest == "chan" ? files_chan_open(sender, env, j->req.win)
+                                         : files_chan_bell(j->req.win, tf::qs(j->req, "c"));
+        delete j;
+        IStream *s = SHCreateMemStream((const BYTE *)out.data(), (UINT)out.size());
+        ICoreWebView2WebResourceResponse *resp = nullptr;
+        if (s && SUCCEEDED(env->CreateWebResourceResponse(
+                     s, 200, L"OK",
+                     L"Content-Type: application/json\nCache-Control: no-store\nX-Content-Type-Options: nosniff",
+                     &resp)) && resp) {
+          args->put_Response(resp);
+          resp->Release();
+        }
+        if (s) s->Release();
+        return;
+      }
       // the body, only now that the request carries a token
       IStream *body = nullptr;
       if (j->req.method != "GET" && SUCCEEDED(req->get_Content(&body)) && body) {

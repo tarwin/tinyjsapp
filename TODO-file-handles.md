@@ -368,10 +368,55 @@ Defender on, `tinyjs dev`):
   `ThemeA\img21.jpg` and `Screen\img101.jpg` byte-identical, so the copy's
   nearest neighbour is at distance 0 either way.
 
-Stage 2 (not started): the shared buffer as the Worker transport, so
-sync-handle ops cost ~13 µs instead of ~1.1 ms (spike: initdb 13.3 s →
-1.3 s). One per grant, handed over in `forWorker`'s `transfer`, a doorbell
-instead of polling, `Close()` on revoke.
+### Stage 2: Workers' sync calls over a shared buffer (2026-12-04)
+
+`FilesChan` in launcher-win.cc, `chanCall` in runtime/tiny-files.js (the
+layout comment is in both; the offsets must match).
+
+- **One channel per Worker, not per grant.** A request carries its grant
+  token and runs through `tf::handle` with the window's id, the same check
+  as app://, so a channel gives a page nothing it doesn't already have. The
+  page (top-level app://localhost document only; the launcher checks the
+  webview's source too) keeps one ready: getDirectory / fromGrant / the
+  pickers / fromDrop wait for it (≤ 1 s, then app:// for good), forWorker()
+  puts it in `transfer` and makes the next in the background. At most 8 per
+  window; closed with the window's grants (navigation, reload, close).
+- **Doorbell.** The launcher thread spins ~20 ms after a request, then
+  parks on an event and sets STATE = parked. A request that finds it
+  parked rings with one app:// request (`op=bell`, ~1 ms). The Worker
+  stores REQ then reads STATE; the thread stores STATE then reads REQ:
+  one sees the other. Still parked 200 ms after a request: ring again. No
+  timeout on an answer (an fsync can take seconds); a closed channel
+  (STATE = closed, or the buffer detached) → EREVOKED.
+- **A copy is not a channel.** Posted without its transfer list, the
+  buffer arrives as a copy nobody answers: the Worker pings it with a 1 s
+  deadline before using it.
+- **SQLite WASM never calls fromMessage**, so the Worker module takes a
+  channel from any forWorker() message it receives (top level or one level
+  down) in its own `message` listener, which runs before the Worker's.
+  The app still has to send one: test/files' sq phase now does.
+- Answers bigger than the buffer (8 MiB): reads and writes go in pieces;
+  a JSON answer that doesn't fit (a huge `list`) is asked again over
+  app://.
+
+Results, same VM:
+
+| | app:// | shared buffer |
+|---|---|---|
+| Worker sync handle, 8 KB pages | ~910 writes/s, ~860 reads/s | 54–88k writes/s, 45–52k reads/s |
+| PGlite initdb (12,517 calls) | 19.4 s | **2.1–2.8 s** |
+| PGlite single-row commit | 2.76 ms | **0.35–0.38 ms** |
+| PGlite reopen after kill | 2.9 s | 0.66 s, 10,200/10,200 rows |
+| SQLite autocommit (synchronous=FULL) | 26.8 ms | **1.4–1.8 ms** |
+| SQLite indexed lookup | 2.1 ms | 0.05 ms |
+| Lookalike, index 120 photos | 3.9 s | 3.3 s (now mostly decoding) |
+
+main 108/108 (eight runs), pg1/pg2, sq1/sq2, perm-ok/perm-cancel all pass;
+Lookalike as before.
+
+Also fixed on the way, in stage 1's watcher: observe() resolved before the
+first ReadDirectoryChangesExW was queued, so a change right after it was
+lost (a new file read as "modified"). The watch op now waits for it.
 
 ## Spike endpoints (THROWAWAY: no tokens, fixed root only)
 
@@ -511,7 +556,8 @@ ffmpeg.wasm, transformers.js model loading on Windows, isomorphic-git.
 - [x] Windows: replace the spike endpoints with the real API
       (tiny_files_win.h), ReadDirectoryChangesW (2026-12-04, "The real API
       on Windows")
-- [ ] Windows: the shared buffer as the Worker transport, with a doorbell
+- [x] Windows: the shared buffer as the Worker transport, with a doorbell
+      (2026-12-04, "Stage 2")
 - [ ] Linux: the same (dlsym for the request-body symbol), inotify
 - [ ] Run `test/files` (main, pg1/pg2, sq1/sq2, perm-*) on Windows and Linux;
       tick TODO-verify.md (Windows done 2026-12-04)

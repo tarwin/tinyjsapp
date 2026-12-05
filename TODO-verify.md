@@ -48,6 +48,11 @@ Windows 11 ARM64 VM, x64 launcher emulated, 2026-12-04 (seen):
       moved / disappeared, recursive, a file watch
 - [x] Lookalike self-test (PGlite + pgvector): all PASS but a tie between
       two byte-identical Windows wallpapers
+- [x] Workers' sync calls over the shared buffer (stage 2): every phase
+      above again, PGlite initdb 19.4 s → 2.1–2.8 s, SQLite commit 26.8 →
+      1.4–1.8 ms
+- [ ] the shared buffer on an older WebView2 (< 1.0.1661, no
+      ICoreWebView2_17): should fall back to app:// quietly
 - [ ] with Developer Mode on: real file and folder symlinks
 - [ ] real x64 / ARM64 hardware with a native launcher; a built app
 - [ ] a OneDrive placeholder folder (non-surrogate reparse points), a network

@@ -10,7 +10,9 @@
 // the backend (pickers, drops, app.files.grant); the page never names a
 // path it wasn't given. Every call is one app:// request carrying the
 // token in X-Tiny-Files: fetch() for the async API, synchronous XHR for
-// the sync API, which is Worker-only, as in the spec.
+// the sync API, which is Worker-only, as in the spec. On Windows a
+// Worker's sync calls take a shared buffer instead when forWorker() gave it
+// one (chanCall below).
 // Must not contain the gen-client raw-string delimiter.
 const __tinyFilesMake = (call) => {
   const BASE = '/__tiny/files/';
@@ -44,6 +46,9 @@ const __tinyFilesMake = (call) => {
     return e;
   };
 
+  // why a request failed in transport (not the op): e.cause, for debugging
+  const withCause = (e, cause) => { try { Object.defineProperty(e, 'cause', { value: cause }); } catch {} return e; };
+
   const qstr = (q) => Object.entries(q || {})
     .filter(([, v]) => v !== undefined && v !== null)
     .map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
@@ -59,8 +64,8 @@ const __tinyFilesMake = (call) => {
         method: method || (body ? 'PUT' : 'POST'),
         headers: { 'X-Tiny-Files': t || '-' }, body: body ?? undefined, cache: 'no-store',
       });
-    } catch (e) { throw fail('EACCES', what); }
-    if (r.status !== 200) throw fail('EACCES', what);
+    } catch (e) { throw withCause(fail('EACCES', what), e); } // e.g. the page went away mid-request
+    if (r.status !== 200) throw withCause(fail('EACCES', what), 'HTTP ' + r.status);
     if (isJson(r.headers.get('content-type'))) {
       const j = await r.json();
       if (j.err) throw fail(j.err, what);
@@ -69,7 +74,7 @@ const __tinyFilesMake = (call) => {
     return r;
   }
   // sync: XHR, Workers only. bytes: ask for an ArrayBuffer (a read).
-  function sreq(t, op, q, body, what, method, bytes) {
+  function xreq(t, op, q, body, what, method, bytes) {
     if (!appPage()) throw unsupported();
     const x = new XMLHttpRequest();
     x.open(method || (body ? 'PUT' : 'POST'), url(op, q), false);
@@ -83,6 +88,166 @@ const __tinyFilesMake = (call) => {
       return j;
     }
     return x;
+  }
+
+  // Windows: a Worker's sync calls over a WebView2 shared buffer (a
+  // "channel") instead of one app:// request each, ~13 µs a call instead
+  // of ~1.1 ms. The page keeps one ready and forWorker() hands it over in
+  // `transfer`; without one (macOS, Linux, a Worker that got no message, an
+  // old WebView2) everything goes over app:// as before. The launcher side,
+  // and the protocol, are FilesChan in launcher-win.cc: the offsets below
+  // must match its FC_* (Int32 indexes = byte offset / 4).
+  const CH = { REQ: 0, RESP: 16, STATE: 32, METHOD: 48, HLEN: 49, BLEN: 50, OUTLEN: 64, OUTKIND: 65,
+    SIZE: 33 /* Float64 index */, HDR: 512, HDRMAX: 4096 - 512, DATA: 4096 };
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let chan = null; // the Worker's: { id, buf, i32, f64, data, seq, dead }
+  // One request; null if the channel can't take it (use app://). The
+  // answer is in chan.data until the next call.
+  function chanCall(t, op, q, body, method, what, deadline) {
+    const c = chan;
+    if (!c || c.dead) return null;
+    if (c.buf.byteLength === 0 || Atomics.load(c.i32, CH.STATE) === 2) { c.dead = true; return null; }
+    const hdr = enc.encode(op + '\n' + (t || '-') + '\n' + qstr(q));
+    if (hdr.length > CH.HDRMAX || (body && body.byteLength > c.data.length)) return null;
+    new Uint8Array(c.buf, CH.HDR, hdr.length).set(hdr);
+    if (body) c.data.set(body);
+    c.i32[CH.METHOD] = method === 'GET' ? 0 : method === 'PUT' ? 1 : 2;
+    c.i32[CH.HLEN] = hdr.length;
+    c.i32[CH.BLEN] = body ? body.byteLength : 0;
+    const seq = (c.seq = (c.seq + 1) | 0);
+    Atomics.store(c.i32, CH.REQ, seq);
+    // parked after a quiet spell: ring (store REQ, then read STATE: see
+    // launcher-win.cc for why no wake-up is lost)
+    if (Atomics.load(c.i32, CH.STATE) === 1) { try { xreq(t, 'bell', { c: c.id }, null, what); } catch {} }
+    // No timeout: an op can rightly take seconds (fsync, a big remove on a
+    // share). Belt and braces: still parked 200 ms on, ring again.
+    let n = 0, rang = performance.now();
+    while (Atomics.load(c.i32, CH.RESP) !== seq) {
+      if ((++n & 0x3ff) !== 0) continue;
+      const st = c.buf.byteLength === 0 ? 2 : Atomics.load(c.i32, CH.STATE);
+      if (st === 2) { c.dead = true; throw fail('EREVOKED', what); }
+      const now = performance.now();
+      if (deadline && now > deadline) { c.dead = true; return null; }
+      if (st === 1 && now - rang > 200) { rang = now; try { xreq(t, 'bell', { c: c.id }, null, what); } catch {} }
+    }
+    return { kind: c.i32[CH.OUTKIND], n: c.i32[CH.OUTLEN], size: c.f64[CH.SIZE] };
+  }
+  const chanJson = (r, what) => {
+    const j = r.kind === 0 ? JSON.parse(dec.decode(chan.data.subarray(0, r.n))) : { err: 'EINVAL' };
+    if (j.err) throw fail(j.err, what);
+    return j;
+  };
+  // fromMessage, in a Worker: take the channel a forWorker() message
+  // carries (the first one; later ones stay unused). A channel posted
+  // without its transfer list arrives as a copy that nobody answers: a
+  // ping with a deadline catches that.
+  function useChan(ch) {
+    if (chan || !inWorker || !ch || !(ch.buf instanceof ArrayBuffer) || ch.buf.byteLength <= CH.DATA) return;
+    chan = {
+      id: String(ch.id), buf: ch.buf, i32: new Int32Array(ch.buf, 0, CH.DATA / 4),
+      f64: new Float64Array(ch.buf, 0, CH.DATA / 8), data: new Uint8Array(ch.buf, CH.DATA), seq: 0, dead: false,
+    };
+    chan.seq = Atomics.load(chan.i32, CH.REQ);
+    let ok = false;
+    try { ok = !!chanCall('-', 'ping', {}, null, 'POST', 'fromMessage', performance.now() + 1000); } catch {}
+    if (!ok) chan = null;
+  }
+  // Code that only uses install() + navigator.storage.getDirectory() in the
+  // Worker (SQLite WASM) never calls fromMessage: take a channel from any
+  // forWorker() message the Worker receives, at the top of its data or one
+  // level down. This module's listener runs before the Worker's own.
+  if (inWorker && typeof addEventListener === 'function') {
+    const plain = (o) => o && typeof o === 'object' && Object.getPrototypeOf(o) === Object.prototype;
+    addEventListener('message', (e) => {
+      if (chan || !plain(e.data)) return;
+      if (e.data.__tinyFiles === 1) { if (e.data.ch) useChan(e.data.ch); return; }
+      for (const k in e.data) {
+        const v = e.data[k];
+        if (plain(v) && v.__tinyFiles === 1 && v.ch) { useChan(v.ch); return; }
+      }
+    });
+  }
+  // sync calls: the channel, else app://
+  function sreq(t, op, q, body, what, method, bytes) {
+    if (chan && !chan.dead) {
+      const r = chanCall(t, op, q, body, method || (body ? 'PUT' : 'POST'), what);
+      if (r && r.kind === 0) return chanJson(r, what);
+      if (r && r.kind === 1) { // bytes; past the buffer's size the rest comes in more calls
+        const { at = 0, len, ...base } = q;
+        const total = Math.max(0, Math.min(len ?? Infinity, r.size - at));
+        if (r.n >= total) return { response: chan.data.slice(0, r.n).buffer };
+        const out = new Uint8Array(total);
+        out.set(chan.data.subarray(0, r.n));
+        const got = r.n + sreadInto(t, base, at + r.n, out.subarray(r.n), what);
+        return { response: got === total ? out.buffer : out.slice(0, got).buffer };
+      }
+      // r.kind 2: the answer didn't fit the buffer; null: the request didn't
+    }
+    return xreq(t, op, q, body, what, method, bytes);
+  }
+  // a positioned read into v; returns the bytes read (short at EOF)
+  function sreadInto(t, q, at, v, what) {
+    let off = 0;
+    while (off < v.byteLength && chan && !chan.dead) {
+      const want = Math.min(v.byteLength - off, chan.data.length);
+      const r = chanCall(t, 'read', { ...q, at: at + off, len: want }, null, 'GET', what);
+      if (!r) break;
+      if (r.kind !== 1) chanJson(r, what);
+      v.set(chan.data.subarray(0, r.n), off);
+      off += r.n;
+      if (r.n < want) return off;
+    }
+    if (off >= v.byteLength) return off;
+    const x = xreq(t, 'read', { ...q, at: at + off, len: v.byteLength - off }, null, what, 'GET', true);
+    const got = new Uint8Array(x.response);
+    v.set(got, off);
+    return off + got.byteLength;
+  }
+  // a positioned write of v, in buffer-sized pieces
+  function swrite(t, q, at, v, what) {
+    let off = 0;
+    while (off < v.byteLength && chan && !chan.dead) {
+      const n = Math.min(v.byteLength - off, chan.data.length);
+      const r = chanCall(t, 'write', { ...q, at: at + off }, v.subarray(off, off + n), 'PUT', what);
+      if (!r) break;
+      chanJson(r, what);
+      off += n;
+    }
+    if (off < v.byteLength) xreq(t, 'write', { ...q, at: at + off }, sendable(v.subarray(off)), what);
+  }
+
+  // The page's side: one channel kept ready for the next forWorker().
+  const canChan = !inWorker && !!call && typeof window !== 'undefined' && window === window.top
+    && typeof globalThis.chrome?.webview?.addEventListener === 'function';
+  let chanReady = null, chanWarming = null, chanOff = false;
+  const chanArrived = new Map(); // id -> buffer, or id -> resolve while waited for
+  if (canChan) {
+    globalThis.chrome.webview.addEventListener('sharedbufferreceived', (e) => {
+      const id = e.additionalData?.tinyFilesChan;
+      if (!id) return;
+      const buf = e.getBuffer();
+      const w = chanArrived.get(id);
+      if (typeof w === 'function') { chanArrived.delete(id); w(buf); } else chanArrived.set(id, buf);
+    });
+  }
+  function warmChan() {
+    if (!canChan || chanOff || chanReady || !appPage()) return Promise.resolve();
+    return (chanWarming ??= (async () => {
+      try {
+        const { c } = await areq('-', 'chan', {}, null, 'chan');
+        let buf = chanArrived.get(c);
+        if (buf) chanArrived.delete(c);
+        else {
+          buf = await new Promise((res) => {
+            chanArrived.set(c, res);
+            setTimeout(() => { if (chanArrived.get(c) === res) { chanArrived.delete(c); res(null); } }, 1000);
+          });
+        }
+        if (buf) chanReady = { id: c, buf };
+        else chanOff = true;
+      } catch { chanOff = true; } // an older WebView2, or the window's limit: app:// it is
+      finally { chanWarming = null; }
+    })());
   }
 
   // BufferSource -> Uint8Array view (no copy)
@@ -390,18 +555,16 @@ const __tinyFilesMake = (call) => {
       const v = u8(buffer, 'read');
       const p = at ?? this.#pos;
       if (!v.byteLength) return 0;
-      const x = sreq(this.#t, 'read', { f: this.#f, at: p, len: v.byteLength }, null, 'read', 'GET', true);
-      const got = new Uint8Array(x.response);
-      v.set(got);
-      this.#pos = p + got.byteLength;
-      return got.byteLength;
+      const n = sreadInto(this.#t, { f: this.#f }, p, v, 'read');
+      this.#pos = p + n;
+      return n;
     }
     write(buffer, { at } = {}) {
       this.#live();
       if (this.#ro) throw new DOMException('write: the handle is read-only', 'NoModificationAllowedError');
       const v = u8(buffer, 'write');
       const p = at ?? this.#pos;
-      if (v.byteLength) sreq(this.#t, 'write', { f: this.#f, at: p }, sendable(v), 'write');
+      if (v.byteLength) swrite(this.#t, { f: this.#f }, p, v, 'write');
       this.#pos = p + v.byteLength;
       return v.byteLength;
     }
@@ -518,8 +681,8 @@ const __tinyFilesMake = (call) => {
   // The app's own folder (<app data>/files): navigator.storage.getDirectory()
   // for real files. Page and Worker alike; the launcher grants it directly.
   let appDir = null;
-  const getDirectory = () => (appDir ??= areq('', 'appdir', {}, null, 'getDirectory')
-    .then((g) => mk({ t: g.t, p: '', name: g.name, kind: 'directory', write: g.write }))
+  const getDirectory = () => (appDir ??= Promise.all([areq('', 'appdir', {}, null, 'getDirectory'), warmChan()])
+    .then(([g]) => mk({ t: g.t, p: '', name: g.name, kind: 'directory', write: g.write }))
     .catch((e) => { appDir = null; throw e; }));
 
   const pageOnly = (what) => {
@@ -536,8 +699,9 @@ const __tinyFilesMake = (call) => {
     }
     return out.map((e) => String(e).replace(/^\./, '')).filter(Boolean);
   };
-  const picked = (list, what) => {
+  const picked = async (list, what) => {
     if (!list) throw new DOMException(`${what}: the user aborted a request.`, 'AbortError');
+    await warmChan();
     return list.map((g) => mk({ t: g.t, p: '', name: g.name, kind: g.kind, write: g.write }));
   };
   async function showOpenFilePicker({ multiple = false, types, mode = 'read' } = {}) {
@@ -546,11 +710,11 @@ const __tinyFilesMake = (call) => {
   }
   async function showSaveFilePicker({ suggestedName, types } = {}) {
     pageOnly('showSaveFilePicker');
-    return picked(await call('files.pick', { kind: 'save', types: extsOf(types), name: suggestedName }), 'showSaveFilePicker')[0];
+    return (await picked(await call('files.pick', { kind: 'save', types: extsOf(types), name: suggestedName }), 'showSaveFilePicker'))[0];
   }
   async function showDirectoryPicker({ mode = 'read' } = {}) {
     pageOnly('showDirectoryPicker');
-    return picked(await call('files.pick', { kind: 'directory', mode }), 'showDirectoryPicker')[0];
+    return (await picked(await call('files.pick', { kind: 'directory', mode }), 'showDirectoryPicker'))[0];
   }
   // A path from tiny.win.onDrop / open-files: only those, so a page can't
   // turn an arbitrary path into a grant.
@@ -559,22 +723,31 @@ const __tinyFilesMake = (call) => {
     let g;
     try { g = await call('files.fromDrop', { path, mode }); }
     catch (e) { throw new DOMException(`fromDrop: ${e?.message ?? e}`, 'NotAllowedError'); }
-    return picked([g], 'fromDrop')[0];
+    return (await picked([g], 'fromDrop'))[0];
   }
   // A token from the backend's app.files.grant(win, path, opts).
   async function fromGrant(t) {
-    const i = await areq(String(t), 'info', {}, null, 'fromGrant');
+    const [i] = await Promise.all([areq(String(t), 'info', {}, null, 'fromGrant'), warmChan()]);
     return mk({ t: String(t), p: '', name: i.name, kind: i.kind, write: i.write });
   }
   // Handles lose their class through postMessage; send this instead and
   // rebuild with files.fromMessage(msg) in the Worker. `transfer` is for
-  // postMessage's second argument (Windows' shared buffer rides there).
+  // postMessage's second argument: on Windows it carries the page's ready
+  // channel (each message takes one; the next is made in the background).
   function forWorker(h) {
     if (!(h instanceof FileSystemHandle)) throw new TypeError('forWorker: not a tiny.files handle');
-    return { __tinyFiles: 1, s: { ...h[H] }, transfer: [] };
+    const m = { __tinyFiles: 1, s: { ...h[H] }, transfer: [] };
+    if (chanReady && chanReady.buf.byteLength) {
+      m.ch = chanReady;
+      m.transfer.push(chanReady.buf);
+      chanReady = null;
+      warmChan();
+    }
+    return m;
   }
   function fromMessage(m) {
     if (!m || m.__tinyFiles !== 1 || !m.s) throw new TypeError('fromMessage: not a tiny.files.forWorker() message');
+    if (m.ch) useChan(m.ch);
     return mk(m.s);
   }
 

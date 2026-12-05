@@ -52,11 +52,14 @@ if (S.phase === 'pg1' || S.phase === 'pg2') {
 }
 
 if (S.phase === 'sq1' || S.phase === 'sq2') {
+  // the Worker only uses navigator.storage.getDirectory(), but a
+  // forWorker() message is what carries Windows' fast path for sync calls
+  const m = F.forWorker(await F.getDirectory());
   const wk = new Worker('/sqlite-worker.js', { type: 'module' });
   await new Promise((res) => {
     wk.onmessage = (e) => { if (e.data.line) line(...e.data.line); if (e.data.end) res(); };
     wk.onerror = (e) => { line('FAIL', 'sqlite worker: ' + (e.message || 'load failed')); res(); };
-    wk.postMessage({ phase: S.phase });
+    wk.postMessage({ phase: S.phase, app: m }, m.transfer);
   });
   await call('report');
   throw new Error('end of phase');

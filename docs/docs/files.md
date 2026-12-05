@@ -98,6 +98,8 @@ const msg = tiny.files.forWorker(dir);
 worker.postMessage(msg, msg.transfer);
 ```
 
+Always pass `msg.transfer`. On Windows it carries a buffer shared with the launcher, and a Worker that has one makes its sync calls through it, about 13 µs a call instead of about 1 ms (PGlite starts several times faster, SQLite commits ten times faster). A Worker that only uses `navigator.storage.getDirectory()` (SQLite WASM after `install()`) still gets the fast path from any `forWorker()` message it receives, so send it one. Each message takes one buffer, so post it once. Without one, and on macOS and Linux, the same calls go over `app://`.
+
 ```js
 // worker (type: 'module')
 import { files } from '/__tiny/files.js';     // served by the launcher
