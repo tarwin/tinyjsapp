@@ -11,26 +11,43 @@ https://tinyjs.app/changelog.
   `createWritable()`, `createSyncAccessHandle()` in Workers,
   `showOpenFilePicker` / `showSaveFilePicker` / `showDirectoryPicker` and
   `FileSystemObserver`, but the files are ordinary files on disk, and reads
-  and writes go straight through the app, not through the backend. It's
-  fast enough for a database in the page: SQLite WASM (the official build,
-  `opfs-sahpool`, unmodified after `tiny.files.install()`) and PGlite with
-  pgvector keep their data in a normal folder and survive the app being
-  killed mid-write. The page reaches only what it was given: the app's own
-  folder (`tiny.files.getDirectory()`), what the user picks or drops, and
-  what the backend grants with `app.files.grant(win, path, opts)`. Access
-  belongs to one window and ends when its page reloads, navigates or
-  closes. Symlinks are never followed out of a granted folder, and a
-  read-only grant asks the user before it becomes read-write. Other uses:
-  saving back to the file the user opened, writing a recording or a big
-  download straight to disk, reading huge files in ranges with `getFile({
-  lazy: true })`, playing or seeking a big local file through
-  `fileHandle.url()`, and folders (notes vaults, photo libraries) that
-  update live when something changes them outside the app. Needs
-  [`"pageOrigin": "app"`](https://tinyjs.app/docs/config#pageOrigin); on Linux, writes need
-  WebKitGTK 2.40 or newer. Docs: [files](https://tinyjs.app/docs/files). The example app is
-  [Lookalike](https://github.com/tarwin/tinyjsapp-examples/tree/main/lookalike),
-  a photo library that finds pictures that look alike with PGlite and
-  pgvector.
+  and writes go straight through the app, not through the backend. The page
+  reaches only what it was given: the app's own folder
+  (`tiny.files.getDirectory()`), what the user picks or drops, and what the
+  backend grants with `app.files.grant(win, path, opts)`. Access belongs to
+  one window and ends when its page reloads, navigates or closes. Symlinks
+  are never followed out of a granted folder, and a read-only grant asks
+  the user before it becomes read-write. Needs
+  [`"pageOrigin": "app"`](https://tinyjs.app/docs/config#pageOrigin); on
+  Linux, writes need WebKitGTK 2.40 or newer. Docs:
+  [files](https://tinyjs.app/docs/files). What it makes possible:
+  - **Databases in the page:** the official SQLite WASM build, unmodified
+    on its `opfs-sahpool` storage after `tiny.files.install()`, and PGlite
+    (Postgres, with pgvector) through a
+    [140-line adapter](https://tinyjs.app/docs/files#pglite). Both keep
+    every committed row when the app is killed mid-write.
+  - **Save in place:** "Save" writes back to the file the user opened
+    (`showSaveFilePicker` + `createWritable()`, as browser-fs-access does),
+    replacing it atomically.
+  - **Big files without loading them:** `getFile({ lazy: true })` reads
+    only the ranges asked for, for log and hex viewers, archive readers or
+    Parquet/CSV queried in DuckDB-WASM; `fileHandle.url()` gives `<video>`
+    and `<audio>` a URL they can seek in.
+  - **Writing straight to disk:** a download through
+    `response.body.pipeTo(await h.createWritable())`, a WebCodecs recording,
+    a long audio capture appended from a Worker.
+  - **AI models and other big assets** (transformers.js, WebLLM, ONNX
+    weights) kept as files in the app's folder instead of IndexedDB.
+  - **Folders of files:** notes vaults, editors, photo and media managers.
+    `list({ recursive: true, stat: true })` gets a whole tree with sizes and
+    dates in one call, and `FileSystemObserver` reports what changes outside
+    the app while it's open.
+  - **Games:** save files, mod folders and asset packs.
+
+  The new example, [Lookalike](https://github.com/tarwin/tinyjsapp-examples/tree/main/lookalike),
+  puts several of these together: a photo library with "more like this",
+  colour search and a near-duplicate finder on Postgres + pgvector in the
+  page.
 - **`tinyjs dev` warns when a backend `api` function can never be called**
   because a built-in call has the same name (`log`, `fetch`,
   `dialog.openFile`, …). The built-in always won, silently; now each clash

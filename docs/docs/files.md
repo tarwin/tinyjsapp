@@ -111,13 +111,30 @@ onmessage = async (e) => {
 };
 ```
 
-`files.syncDirectory(dir)` adds blocking directory operations by path (`stat`, `readdir`, `mkdir`, `rename`, `unlink`, `open`, `readFile`, `writeFile` …). The standard has none, and filesystems compiled with Emscripten need them. The PGlite example's adapter is built on it.
+`files.syncDirectory(dir)` adds blocking directory operations by path (`stat`, `readdir`, `mkdir`, `rename`, `unlink`, `open`, `readFile`, `writeFile` …). The standard has none, and filesystems compiled with Emscripten need them. The [PGlite adapter](#pglite) is built on it.
 
 ## databases in the page {#databases}
 
-A database compiled to WASM runs in a Worker and keeps its files in a folder through sync handles:
+A database compiled to WASM runs in a Worker and keeps its files in a folder through sync handles. SQLite WASM and PGlite both survive the app being killed mid-write: every committed row is there when it opens again.
 
-- **SQLite WASM** (the official build) with its `opfs-sahpool` storage, after `tiny.files.install()` in the Worker.
-- **PGlite** (Postgres, with extensions such as pgvector) through a small adapter. See the PGlite example in tinyjsapp-examples.
+**SQLite WASM** (the official build) works unmodified with its `opfs-sahpool` storage, after `tiny.files.install()` in the Worker. On Windows, post that Worker any `forWorker()` message too, so its calls take the fast path (see [workers](#workers)).
+
+### PGlite {#pglite}
+
+[PGlite](https://pglite.dev) (Postgres, with extensions such as pgvector) needs a small filesystem adapter: [`tinyfs.js`](https://github.com/tarwin/tinyjsapp-examples/blob/main/lookalike/src/frontend/tinyfs.js), about 140 lines on `files.syncDirectory()`. It isn't part of tinyjs. Copy it into your app, and point its `BaseFilesystem` import at your copy of PGlite's `dist/fs/base.js`:
+
+```js
+// worker (type: 'module')
+import { PGlite } from './vendor/pglite/index.js';
+import { vector } from './vendor/pglite/vector/index.js';
+import { files } from '/__tiny/files.js';
+import { TinyFS } from './tinyfs.js';
+
+const dir = await (await files.getDirectory()).getDirectoryHandle('postgres', { create: true });
+const db = await PGlite.create({ fs: new TinyFS(dir), extensions: { vector } });
+await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
+```
+
+[Lookalike](https://github.com/tarwin/tinyjsapp-examples/tree/main/lookalike) is a whole app built this way: a photo library with "more like this", colour search and a near-duplicate finder on pgvector HNSW indexes, and `scripts/vendor-pglite.mjs` to copy PGlite's browser files out of `node_modules`.
 
 For a database only the backend uses, [`tjs:sqlite`](./sqlite) is simpler.
