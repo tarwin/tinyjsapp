@@ -195,8 +195,17 @@ await step('errors the spec names', async () => {
 
 await step('symlinks never lead out', async () => {
   await rejects('getDirectoryHandle(link to a parent)', rw.getDirectoryHandle('up'), 'NotAllowedError');
-  await rejects('getFileHandle(link to a file outside)', rw.getFileHandle('outside-link.txt'), 'NotAllowedError');
-  for (const p of ['../outside.txt', 'up/outside.txt', 'up', '/etc/hosts', 'a/../../outside.txt']) {
+  if (S.links?.file === false) info('no file symlink (Windows without Developer Mode): that check skipped');
+  else await rejects('getFileHandle(link to a file outside)', rw.getFileHandle('outside-link.txt'), 'NotAllowedError');
+  // a link swapped in AFTER the page holds a handle into that folder
+  const sw = await rw.getDirectoryHandle('swap', { create: true });
+  const inner = await sw.getFileHandle('inner.txt', { create: true });
+  check(await call('outside', { op: 'swaplink', path: 'scratch/swap' }), 'scratch/swap replaced by a link out of the grant');
+  await rejects('a handle under a folder swapped for a link', inner.getFile(), 'NotAllowedError');
+  await rejects('getFileHandle through the swapped folder', sw.getFileHandle('outside.txt'), 'NotAllowedError');
+  // Windows names: an NTFS alternate data stream, DOS devices (elsewhere: just missing files)
+  for (const p of ['../outside.txt', 'up/outside.txt', 'up', '/etc/hosts', 'a/../../outside.txt',
+    'one.txt::$DATA', 'one.txt:x', 'CON', 'nul.txt', 'swap/outside.txt']) {
     const r = await fetch('/__tiny/files/read?p=' + encodeURIComponent(p), { headers: { 'X-Tiny-Files': S.rw } });
     const ct = r.headers.get('content-type');
     const body = ct?.startsWith('application/json') ? await r.json() : null;
@@ -240,8 +249,8 @@ await step('a file grant: just that file', async () => {
   check(await (await one.getFile()).text() === 'one file\n', 'reads');
   const r = await fetch('/__tiny/files/read?p=../outside.txt', { headers: { 'X-Tiny-Files': S.one } });
   check(!!(await r.json()).err, 'a path under a file grant: refused');
-  await rejects('move(name) onto a sibling the grant does not cover', one.move('outside-link.txt'), 'InvalidModificationError');
-  check(await call('exists', { path: 'scratch/outside-link.txt' }), 'the sibling is untouched');
+  await rejects('move(name) onto a sibling the grant does not cover', one.move('sibling.txt'), 'InvalidModificationError');
+  check(await call('readText', { path: 'scratch/sibling.txt' }) === 'sibling\n', 'the sibling is untouched');
   await one.move('one-renamed.txt');
   check(one.name === 'one-renamed.txt' && await call('exists', { path: 'scratch/one-renamed.txt' }), 'move(name) renames it');
   check(await (await one.getFile()).text() === 'one file\n', 'still readable after the rename');

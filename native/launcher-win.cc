@@ -92,6 +92,8 @@
 #include <thread>
 #include <vector>
 
+#include "tiny_files_win.h" // tiny.files: grants + ops behind app://localhost/__tiny/files/
+
 // ---------------------------------------------------------------------------
 // globals
 
@@ -5136,412 +5138,333 @@ struct OffsetStream : public IStream {
   HRESULT STDMETHODCALLTYPE Clone(IStream **) override { return E_NOTIMPL; }
 };
 
-// SPIKE(file-handles) — throwaway endpoints to measure a binary page↔disk
-// path (#128); port of the macOS spike, spec in TODO-file-handles.md.
-//   /__tiny/spike/echo        any method: what body did WebView2 hand us?
-//   /__tiny/spike/f/<name>    GET (Range) reads; PUT writes the body at X-At;
-//                             POST ?op=size|fsync|truncate&n=
-//   /__tiny/spike/fs/<rel>    a tree for PGlite; always 200, {"err":…} on failure
-// Files live under $TINYJS_SPIKE_DIR only; segments are [A-Za-z0-9._-]. No
-// tokens. Disk work runs on the thread pool under a WebResourceRequested
-// deferral; TINYJS_SPIKE_INLINE=1 does it on the UI thread instead (to measure
-// what the hop costs).
-struct SpikeJob {
-  ICoreWebView2WebResourceRequestedEventArgs *args = nullptr;
-  ICoreWebView2Deferral *def = nullptr;
-  ICoreWebView2Environment *env = nullptr;
-  std::string kind;                         // echo | f | fs
-  std::string method, rel, how, ctype, xat;
-  std::map<std::string, std::string> q;
-  std::string body;
-  std::wstring root;
-  // shared-buffer transport (spike_sb_thread): body/result in place, no copies
-  const char *bodyp = nullptr;
-  size_t bodyn = 0;
-  char *outp = nullptr;
-  size_t outcap = 0, outn = 0;
-  // result
-  int code = 200;
-  bool bytes = false;                       // out is raw bytes, not JSON
-  std::string out;
-};
-static std::string spike_q_decode(const std::string &s) {
-  std::string out;
-  for (size_t i = 0; i < s.size(); i++) {
-    if (s[i] == '%' && i + 2 < s.size()) {
-      out += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16);
-      i += 2;
-    } else out += s[i] == '+' ? ' ' : s[i];
-  }
-  return out;
-}
-static void spike_parse_q(std::string qstr, std::map<std::string, std::string> &q) {
+// --- tiny.files (#128): app://localhost/__tiny/files/<op> --------------------
+// The transport of the page's File System API: runtime/tiny-files.js is the
+// client, native/tiny_files_win.h the ops and the grant table (the Windows
+// twin of tiny_files.h), TODO-file-handles.md the spec. serve_app has
+// already checked the request comes from the app's own pages. Every op
+// carries a grant token in X-Tiny-Files (checked in tf::handle, with the
+// window it belongs to); a request without one is refused before its body
+// is read. url reads (u/<token>/<name>) carry their own read-only token,
+// since a media element can't send headers. Responses are never documents.
+// Disk work runs on the thread pool under a WebResourceRequested deferral;
+// the body is copied out on the UI thread (the IStream is WebView2's).
+
+// Which window each webview is (install_browser_affordances fills it, UI
+// thread only): a grant belongs to the window that asked.
+static std::map<ICoreWebView2 *, std::string> g_wv_winid;
+static void tiny_files_eval(const std::string &win, const std::string &js); // after do_eval_win
+
+static void files_parse_q(std::string qstr, std::map<std::string, std::string> &q) {
   size_t hs = qstr.find('#');
   if (hs != std::string::npos) qstr.erase(hs);
+  auto dec = [](const std::string &s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+      if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) &&
+          isxdigit((unsigned char)s[i + 2])) {
+        out += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16);
+        i += 2;
+      } else out += s[i];
+    }
+    return out;
+  };
   size_t i = 0;
   while (i < qstr.size()) {
     size_t amp = qstr.find('&', i);
     if (amp == std::string::npos) amp = qstr.size();
     std::string kv = qstr.substr(i, amp - i);
     size_t eq = kv.find('=');
-    if (eq != std::string::npos) q[spike_q_decode(kv.substr(0, eq))] = spike_q_decode(kv.substr(eq + 1));
+    if (eq != std::string::npos) q[dec(kv.substr(0, eq))] = dec(kv.substr(eq + 1));
     i = amp + 1;
   }
 }
-static bool spike_rel_ok(const std::string &rel) {
-  if (rel.empty()) return true;
-  size_t i = 0;
-  while (i <= rel.size()) {
-    size_t j = rel.find('/', i);
-    if (j == std::string::npos) j = rel.size();
-    std::string seg = rel.substr(i, j - i);
-    if (seg.empty() || seg == "." || seg == "..") return false;
-    for (char c : seg)
-      if (!isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-') return false;
-    i = j + 1;
-  }
-  return true;
-}
-static std::string spike_jstr(const std::string &s) {
-  std::string o = "\"";
-  for (char c : s) {
-    if (c == '"' || c == '\\') { o += '\\'; o += c; }
-    else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += c;
-  }
-  return o + "\"";
-}
-// Win32 error → the errno names TinyFS knows. Others are "E<win32 code>".
-static std::string spike_err(DWORD e, const std::wstring &p) {
-  switch (e) {
-    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_NAME:
-      return "ENOENT";
-    case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return "EEXIST";
-    case ERROR_DIRECTORY: return "ENOTDIR";
-    case ERROR_DIR_NOT_EMPTY: return "ENOTEMPTY";
-    case ERROR_INVALID_HANDLE: return "EBADF";
-    case ERROR_ACCESS_DENIED: { // what opening/deleting a directory as a file says
-      DWORD a = GetFileAttributesW(p.c_str());
-      if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) return "EISDIR";
-      return "EACCES";
+
+// [base, base+len) of an open file as a stream, read on demand with
+// positional reads (so WebView2 may read it from any thread). Big reads
+// and url() media go through this rather than a copy in memory.
+struct HandleStream : public IStream {
+  ULONG refs = 1;
+  tf::FdP fd;
+  ULONGLONG base, len, pos = 0;
+  HandleStream(tf::FdP f, ULONGLONG b, ULONGLONG l) : fd(std::move(f)), base(b), len(l) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ISequentialStream || riid == IID_IStream) {
+      *ppv = static_cast<IStream *>(this);
+      AddRef();
+      return S_OK;
     }
-    default: return "E" + std::to_string(e);
+    *ppv = nullptr;
+    return E_NOINTERFACE;
   }
-}
-static HANDLE spike_open_raw(const std::wstring &p, DWORD access, DWORD disp) {
-  return CreateFileW(p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                     nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
-}
-// Held handles, by path. Opening + closing a WRITTEN file costs ~6 ms here
-// (Defender scans it on close: 163 writes/s vs 100k/s on one handle), so the
-// spike keeps every file it touches open read/write, as a real handle API
-// would. TINYJS_SPIKE_NOCACHE=1 opens and closes per request instead.
-// unlink/rename/rmdir close the affected handles first (an open file's name
-// lingers after delete until its last handle closes).
-static std::mutex g_spike_mx;
-static std::map<std::wstring, HANDLE> g_spike_handles;
-static bool spike_nocache() {
-  static int v = -1;
-  if (v < 0) { char b[4]; v = GetEnvironmentVariableA("TINYJS_SPIKE_NOCACHE", b, 4) > 0; }
-  return v;
-}
-static HANDLE spike_open(const std::wstring &p, DWORD access, DWORD disp) {
-  if (spike_nocache()) return spike_open_raw(p, access, disp);
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  auto it = g_spike_handles.find(p);
-  if (it != g_spike_handles.end()) return it->second;
-  HANDLE h = spike_open_raw(p, GENERIC_READ | GENERIC_WRITE, disp);
-  if (h == INVALID_HANDLE_VALUE) return h;
-  if (g_spike_handles.size() >= 512) {
-    for (auto &kv : g_spike_handles) CloseHandle(kv.second);
-    g_spike_handles.clear();
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = InterlockedDecrement(&refs);
+    if (!r) delete this;
+    return r;
   }
-  g_spike_handles[p] = h;
-  return h;
-}
-static void spike_close(HANDLE h) { if (spike_nocache()) CloseHandle(h); }
-// Close held handles for p and everything under it.
-static void spike_forget(const std::wstring &p) {
-  std::lock_guard<std::mutex> lk(g_spike_mx);
-  for (auto it = g_spike_handles.begin(); it != g_spike_handles.end();) {
-    const std::wstring &k = it->first;
-    if (k == p || (k.size() > p.size() && !k.compare(0, p.size(), p) && k[p.size()] == L'\\')) {
-      CloseHandle(it->second);
-      it = g_spike_handles.erase(it);
-    } else ++it;
+  HRESULT STDMETHODCALLTYPE Read(void *pv, ULONG cb, ULONG *pcbRead) override {
+    ULONG n = pos >= len ? 0 : (ULONG)std::min<ULONGLONG>(cb, len - pos);
+    long long got = n ? tf::full_read(fd->h, (char *)pv, n, (long long)(base + pos)) : 0;
+    pos += (ULONGLONG)got;
+    if (pcbRead) *pcbRead = (ULONG)got;
+    return (ULONG)got < cb ? S_FALSE : S_OK;
   }
-}
-static long long spike_pread(HANDLE h, char *buf, long long len, long long at) {
-  long long got = 0;
-  while (got < len) {
-    OVERLAPPED ov = {};
-    ULONGLONG o = (ULONGLONG)(at + got);
-    ov.Offset = (DWORD)o; ov.OffsetHigh = (DWORD)(o >> 32);
-    DWORD n = 0, want = (DWORD)std::min<long long>(len - got, 1 << 30);
-    if (!ReadFile(h, buf + got, want, &n, &ov) || !n) break; // ERROR_HANDLE_EOF
-    got += n;
+  HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *) override { return STG_E_ACCESSDENIED; }
+  HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *np) override {
+    LONGLONG from = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? (LONGLONG)pos
+                  : origin == STREAM_SEEK_END ? (LONGLONG)len : -1;
+    if (from < 0) return STG_E_INVALIDFUNCTION;
+    LONGLONG p = from + move.QuadPart;
+    if (p < 0) return STG_E_INVALIDFUNCTION;
+    pos = (ULONGLONG)p;
+    if (np) np->QuadPart = pos;
+    return S_OK;
   }
-  return got;
-}
-static long long spike_pwrite(HANDLE h, const char *buf, long long len, long long at) {
-  long long done = 0;
-  while (done < len) {
-    OVERLAPPED ov = {};
-    ULONGLONG o = (ULONGLONG)(at + done);
-    ov.Offset = (DWORD)o; ov.OffsetHigh = (DWORD)(o >> 32);
-    DWORD n = 0, want = (DWORD)std::min<long long>(len - done, 1 << 30);
-    if (!WriteFile(h, buf + done, want, &n, &ov)) return -1;
-    done += n;
+  HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+  HRESULT STDMETHODCALLTYPE CopyTo(IStream *, ULARGE_INTEGER, ULARGE_INTEGER *, ULARGE_INTEGER *) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Revert() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+  HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+  HRESULT STDMETHODCALLTYPE Stat(STATSTG *st, DWORD) override {
+    if (!st) return STG_E_INVALIDPOINTER;
+    memset(st, 0, sizeof *st);
+    st->type = STGTY_STREAM;
+    st->cbSize.QuadPart = len;
+    return S_OK;
   }
-  return done;
-}
-static long long spike_size(HANDLE h) {
-  LARGE_INTEGER sz;
-  return GetFileSizeEx(h, &sz) ? sz.QuadPart : -1;
-}
-static bool spike_set_size(HANDLE h, long long n) {
-  FILE_END_OF_FILE_INFO e;
-  e.EndOfFile.QuadPart = n;
-  return SetFileInformationByHandle(h, FileEndOfFileInfo, &e, sizeof e);
-}
-static void spike_fs(SpikeJob *j) {
-  std::wstring p = j->root;
-  if (!j->rel.empty()) {
-    std::string r = j->rel;
-    for (auto &c : r) if (c == '/') c = '\\';
-    p += L"\\" + widen(r);
-  }
-  auto qn = [&](const char *k) { auto it = j->q.find(k); return it == j->q.end() ? 0LL : atoll(it->second.c_str()); };
-  std::string err;
-  if (j->method == "GET") {
-    long long len = std::max(0LL, std::min(qn("len"), 256LL << 20)), at = qn("at");
-    if (j->outp) len = std::min(len, (long long)j->outcap); // straight into the shared buffer
-    else j->out.assign((size_t)len, '\0');
-    char *dst = j->outp ? j->outp : (len ? &j->out[0] : nullptr);
-    HANDLE h = spike_open(p, GENERIC_READ, OPEN_EXISTING);
-    long long n = h == INVALID_HANDLE_VALUE || !len ? 0 : spike_pread(h, dst, len, at);
-    if (h != INVALID_HANDLE_VALUE) spike_close(h);
-    if (j->outp) j->outn = (size_t)n;
-    else j->out.resize((size_t)n);
-    j->bytes = true;
-    return;
-  }
-  if (j->method == "PUT") {
-    HANDLE h = spike_open(p, GENERIC_WRITE, OPEN_ALWAYS);
-    long long w = -1;
-    if (h == INVALID_HANDLE_VALUE) err = spike_err(GetLastError(), p);
-    else {
-      w = j->bodyp ? spike_pwrite(h, j->bodyp, (long long)j->bodyn, qn("at"))
-                   : spike_pwrite(h, j->body.data(), (long long)j->body.size(), qn("at"));
-      if (w < 0) err = spike_err(GetLastError(), p);
-      spike_close(h);
-    }
-    j->out = err.empty() ? "{\"n\":" + std::to_string(w) + "}" : "{\"err\":\"" + err + "\"}";
-    return;
-  }
-  std::string op = j->q.count("op") ? j->q["op"] : "stat";
-  if (op == "stat") {
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) err = spike_err(GetLastError(), p);
-    else {
-      bool dir = fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-      long long size = dir ? 0 : (((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow);
-      ULONGLONG ft = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
-      long long mtime = (long long)((ft - 116444736000000000ULL) / 10000ULL); // ms since 1970
-      j->out = std::string("{\"dir\":") + (dir ? "true" : "false") + ",\"size\":" + std::to_string(size) +
-               ",\"mode\":" + std::to_string(dir ? 040755 : 0100644) + ",\"mtime\":" + std::to_string(mtime) + "}";
-    }
-  } else if (op == "readdir") {
-    DWORD a = GetFileAttributesW(p.c_str());
-    if (a == INVALID_FILE_ATTRIBUTES) err = spike_err(GetLastError(), p);
-    else if (!(a & FILE_ATTRIBUTE_DIRECTORY)) err = "ENOTDIR";
-    else {
-      WIN32_FIND_DATAW fd;
-      HANDLE f = FindFirstFileExW((p + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
-                                  nullptr, FIND_FIRST_EX_LARGE_FETCH);
-      std::string names;
-      if (f != INVALID_HANDLE_VALUE) {
-        do {
-          if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-          if (!names.empty()) names += ',';
-          names += spike_jstr(narrow(fd.cFileName));
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-      }
-      j->out = "{\"names\":[" + names + "]}";
-    }
-  } else if (op == "mkdir") { if (!CreateDirectoryW(p.c_str(), nullptr)) err = spike_err(GetLastError(), p); }
-  else if (op == "rmdir") { spike_forget(p); if (!RemoveDirectoryW(p.c_str())) err = spike_err(GetLastError(), p); }
-  else if (op == "unlink") { spike_forget(p); if (!DeleteFileW(p.c_str())) err = spike_err(GetLastError(), p); }
-  else if (op == "rename") {
-    std::string to = j->q.count("to") ? j->q["to"] : "";
-    for (auto &c : to) if (c == '/') c = '\\';
-    std::wstring tp = j->root + L"\\" + widen(to);
-    // POSIX rename replaces an existing target; MoveFileEx does with this flag.
-    if (to.empty()) err = "EINVAL";
-    else if (spike_forget(p), spike_forget(tp), !MoveFileExW(p.c_str(), tp.c_str(), MOVEFILE_REPLACE_EXISTING)) err = spike_err(GetLastError(), p);
-  } else if (op == "create") {
-    HANDLE h = spike_open(p, GENERIC_WRITE, OPEN_ALWAYS);
-    if (h == INVALID_HANDLE_VALUE) err = spike_err(GetLastError(), p); else spike_close(h);
-  } else if (op == "truncate") {
-    HANDLE h = spike_open(p, GENERIC_WRITE, OPEN_EXISTING);
-    if (h == INVALID_HANDLE_VALUE) err = spike_err(GetLastError(), p);
-    else { if (!spike_set_size(h, qn("n"))) err = spike_err(GetLastError(), p); spike_close(h); }
-  } else if (op == "fsync") {
-    // FlushFileBuffers needs write access; it flushes the file, not the handle.
-    HANDLE h = spike_open(p, GENERIC_WRITE, OPEN_EXISTING);
-    if (h == INVALID_HANDLE_VALUE) err = spike_err(GetLastError(), p);
-    else { if (!FlushFileBuffers(h)) err = spike_err(GetLastError(), p); spike_close(h); }
-  } else err = "EINVAL";
-  if (j->out.empty()) j->out = err.empty() ? "{}" : "{\"err\":\"" + err + "\"}";
-}
-static void spike_work(SpikeJob *j) {
-  if (j->kind == "fs") { spike_fs(j); return; }
-  if (j->kind == "echo") {
-    j->out = "{\"method\":" + spike_jstr(j->method) + ",\"how\":" + spike_jstr(j->how) +
-             ",\"len\":" + std::to_string(j->body.size()) + ",\"ctype\":" + spike_jstr(j->ctype) + "}";
-    return;
-  }
-  // flat file, PUT or POST ?op=
-  std::wstring p = j->root + L"\\" + widen(j->rel);
-  HANDLE h = spike_open(p, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS);
-  if (j->method == "PUT") {
-    long long w = h == INVALID_HANDLE_VALUE ? -1
-                : spike_pwrite(h, j->body.data(), (long long)j->body.size(), atoll(j->xat.c_str()));
-    long long sz = h == INVALID_HANDLE_VALUE ? -1 : spike_size(h);
-    if (w < 0) j->code = 500;
-    j->out = "{\"how\":" + spike_jstr(j->how) + ",\"written\":" + std::to_string(w) +
-             ",\"size\":" + std::to_string(sz) + "}";
+  HRESULT STDMETHODCALLTYPE Clone(IStream **) override { return E_NOTIMPL; }
+};
+// A byte answer: small ones are copied into memory on the worker thread
+// (cheaper for WebView2 to pull), big ones stream from the file.
+static const long long kFilesMemMax = 4 << 20;
+
+struct FilesJob {
+  ICoreWebView2WebResourceRequestedEventArgs *args = nullptr;
+  ICoreWebView2Deferral *def = nullptr;
+  ICoreWebView2Environment *env = nullptr;
+  tf::Req req;
+  tf::Resp resp;
+  std::string mem;     // resp.fd's range, read already (small reads)
+  // url reads
+  bool url = false;
+  std::string utok, name, range;
+  int err = 0;
+  tf::St st;
+  tf::FdP ufd;
+};
+static std::string files_watch_op(const tf::Req &r); // below
+static void files_respond(webview_t, void *a);       // below
+// inst == nullptr: run inline from the request handler (no deferral), so
+// answer right here rather than through the message queue.
+static void CALLBACK files_pool(PTP_CALLBACK_INSTANCE inst, void *a) {
+  FilesJob *j = (FilesJob *)a;
+  if (j->url) {
+    j->err = tf::url_open(j->req.win, j->utok, j->ufd, j->st);
   } else {
-    std::string op = j->q.count("op") ? j->q["op"] : "size";
-    int rc = h == INVALID_HANDLE_VALUE ? -1 : 0;
-    if (!rc && op == "fsync") rc = FlushFileBuffers(h) ? 0 : -1;
-    else if (!rc && op == "truncate") rc = spike_set_size(h, atoll(j->q["n"].c_str())) ? 0 : -1;
-    long long sz = h == INVALID_HANDLE_VALUE ? -1 : spike_size(h);
-    j->out = "{\"op\":" + spike_jstr(op) + ",\"rc\":" + std::to_string(rc) + ",\"size\":" + std::to_string(sz) + "}";
+    if (j->req.op == "watch" || j->req.op == "unwatch") j->resp.json = files_watch_op(j->req);
+    else tf::handle(j->req, j->resp);
+    if (j->resp.fd && j->resp.len <= kFilesMemMax) {
+      j->mem.resize((size_t)j->resp.len);
+      long long n = j->resp.len ? tf::full_read(j->resp.fd->h, &j->mem[0], j->resp.len, j->resp.at) : 0;
+      j->mem.resize((size_t)std::max(0LL, n));
+      j->resp.fd.reset();
+    }
   }
-  if (h != INVALID_HANDLE_VALUE) spike_close(h);
-}
-// UI thread: hand the result to WebView2 and release the job.
-static void spike_finish(webview_t, void *a) {
-  SpikeJob *j = (SpikeJob *)a;
-  IStream *s = SHCreateMemStream((const BYTE *)j->out.data(), (UINT)j->out.size());
-  std::wstring h = std::wstring(L"Content-Type: ") +
-                   (j->bytes ? L"application/octet-stream" : L"application/json") +
-                   L"\nCache-Control: no-cache\nContent-Length: " + std::to_wstring(j->out.size());
-  ICoreWebView2WebResourceResponse *resp = nullptr;
-  if (s && SUCCEEDED(j->env->CreateWebResourceResponse(s, j->code, j->code == 200 ? L"OK" : L"Error",
-                                                         h.c_str(), &resp)) && resp) {
-    j->args->put_Response(resp);
-    resp->Release();
-  }
-  if (s) s->Release();
-  if (j->def) { j->def->Complete(); j->def->Release(); }
-  j->args->Release();
-  j->env->Release();
-  delete j;
-}
-static void CALLBACK spike_pool(PTP_CALLBACK_INSTANCE, void *a) {
-  spike_work((SpikeJob *)a);
-  tiny_dispatch(spike_finish, a);
+  if (!inst) files_respond(nullptr, j);
+  else tiny_dispatch(files_respond, j);
 }
 
-// SPIKE(file-handles) — the same fs ops over a WebView2 shared buffer
-// (CreateSharedBuffer + PostSharedBufferToScript): no request IPC at all.
-// The page writes a request into the buffer and bumps REQ; this thread spins
-// on REQ, runs spike_fs in place, and sets RESP = REQ; the page spins on RESP
-// (Atomics.load). Layout (Int32, little-endian), each counter on its own
-// cache line:
-//   @0 REQ seq · @64 RESP seq · @128 method (0 GET, 1 PUT, 2 POST), qlen,
-//   body len · @192 out len, out is bytes (1) or JSON (0)
-//   @256 "rel?query" UTF-8 (rel under $TINYJS_SPIKE_DIR, as /__tiny/spike/fs/)
-//   @4096 data: the PUT body in, the GET bytes / JSON out
-// Polling: pause-spin, then SwitchToThread, then Sleep(1) once idle for 1 s.
-// Throwaway: one thread per buffer, never stopped, the buffer never freed.
-enum { SB_REQ = 0, SB_RESP = 64, SB_METHOD = 128, SB_QLEN = 132, SB_BLEN = 136,
-       SB_OUTLEN = 192, SB_OUTBYTES = 196, SB_QUERY = 256, SB_DATA = 4096 };
-struct SpikeSB {
-  BYTE *p;
-  size_t size;
-  std::wstring root;
+// --- FileSystemObserver on ReadDirectoryChangesExW --------------------------
+// observe() → op "watch": the grant is checked and the folder opened
+// (tf::watch_open, handle-relative as every op), then a thread per watch
+// pushes change records into the window's page (window.__tinyFilesWatch,
+// set up by tiny-files.js). A watch belongs to its window and stops with
+// its grants (navigation, close) or on unobserve. A file is watched through
+// its folder. A buffer overflow (events dropped) is "unknown": rescan.
+struct FilesWatch {
+  std::string id, win, file; // file: the one name watched in dir, or ""
+  bool recursive = false;
+  HANDLE dir = nullptr, stop = nullptr;
 };
-static DWORD WINAPI spike_sb_thread(void *a) {
-  SpikeSB *s = (SpikeSB *)a;
-  volatile LONG *req = (volatile LONG *)(s->p + SB_REQ), *resp = (volatile LONG *)(s->p + SB_RESP);
-  auto i32 = [&](int off) { return *(volatile LONG *)(s->p + off); };
-  LONG last = *req;
-  unsigned spins = 0;
-  DWORD idle = GetTickCount();
-  for (;;) {
-    LONG seq = *req;
-    if (seq == last) {
-      if (++spins < 20000) YieldProcessor();
-      else if (GetTickCount() - idle < 1000) SwitchToThread();
-      else Sleep(1);
-      continue;
-    }
-    MemoryBarrier(); // acquire: the request body is visible after REQ
-    last = seq;
-    spins = 0;
-    SpikeJob j;
-    j.root = s->root;
-    LONG m = i32(SB_METHOD), qlen = i32(SB_QLEN), blen = i32(SB_BLEN);
-    j.method = m == 0 ? "GET" : m == 1 ? "PUT" : "POST";
-    std::string qs = qlen > 0 && qlen <= SB_DATA - SB_QUERY ? std::string((char *)s->p + SB_QUERY, qlen) : "";
-    size_t qm = qs.find('?');
-    j.rel = qs.substr(0, qm);
-    if (qm != std::string::npos) spike_parse_q(qs.substr(qm + 1), j.q);
-    size_t cap = s->size - SB_DATA;
-    j.bodyp = (const char *)s->p + SB_DATA;
-    j.bodyn = blen > 0 ? std::min((size_t)blen, cap) : 0;
-    j.outp = (char *)s->p + SB_DATA;
-    j.outcap = cap;
-    auto to = j.q.find("to");
-    if (!spike_rel_ok(j.rel) || (to != j.q.end() && !spike_rel_ok(to->second))) j.out = "{\"err\":\"EACCES\"}";
-    else spike_fs(&j);
-    size_t n = j.bytes ? j.outn : std::min(j.out.size(), cap);
-    if (!j.bytes) memcpy(s->p + SB_DATA, j.out.data(), n);
-    *(volatile LONG *)(s->p + SB_OUTLEN) = (LONG)n;
-    *(volatile LONG *)(s->p + SB_OUTBYTES) = j.bytes ? 1 : 0;
-    MemoryBarrier(); // release: the result is visible before RESP
-    *resp = seq;
-    idle = GetTickCount();
+static std::mutex g_fwatch_mx;
+static std::map<std::string, FilesWatch *> g_fwatches;
+struct FileNotifyExt { // FILE_NOTIFY_EXTENDED_INFORMATION (not in every SDK header)
+  DWORD NextEntryOffset, Action;
+  LARGE_INTEGER CreationTime, LastModificationTime, LastChangeTime, LastAccessTime, AllocatedLength, FileSize;
+  DWORD FileAttributes, ReparsePointTag;
+  LARGE_INTEGER FileId, ParentFileId;
+  DWORD FileNameLength;
+  WCHAR FileName[1];
+};
+typedef BOOL(WINAPI *RdcwExFn)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD, LPOVERLAPPED,
+                                LPOVERLAPPED_COMPLETION_ROUTINE, int);
+static std::string files_path_json(const std::string &rel) {
+  std::string out = "[";
+  size_t i = 0;
+  bool first = true;
+  while (i < rel.size()) {
+    size_t j = rel.find('/', i);
+    if (j == std::string::npos) j = rel.size();
+    if (j > i) { out += (first ? "" : ",") + tf::jstr(rel.substr(i, j - i)); first = false; }
+    i = j + 1;
   }
+  return out + "]";
+}
+static DWORD WINAPI files_watch_thread(void *a) {
+  FilesWatch *w = (FilesWatch *)a;
+  static RdcwExFn rdcw = (RdcwExFn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                                                          "ReadDirectoryChangesExW");
+  std::vector<DWORD> buf(64 * 1024 / sizeof(DWORD)); // DWORD-aligned, as the API needs
+  OVERLAPPED ov = {};
+  ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                       FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+  std::string pendingFrom; // a rename's old half, waiting for its new half
+  bool pendingDir = false, havePending = false;
+  for (;;) {
+    ResetEvent(ov.hEvent);
+    if (!rdcw || !rdcw(w->dir, buf.data(), (DWORD)(buf.size() * sizeof(DWORD)), w->recursive, filter,
+                       nullptr, &ov, nullptr, 2 /* ReadDirectoryNotifyExtendedInformation */)) {
+      tiny_files_eval(w->win, "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) +
+                                  ",[{\"type\":\"errored\",\"path\":[],\"kind\":\"directory\"}])");
+      break;
+    }
+    HANDLE hs[2] = {ov.hEvent, w->stop};
+    if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0) {
+      CancelIoEx(w->dir, &ov);
+      DWORD n;
+      GetOverlappedResult(w->dir, &ov, &n, TRUE);
+      break;
+    }
+    DWORD n = 0;
+    std::string recs;
+    auto add = [&](const std::string &type, const std::string &rel, bool dir, const std::string *from) {
+      std::string r = "{\"type\":\"" + type + "\",\"path\":" + files_path_json(rel) + ",\"kind\":\"" +
+                      (dir ? "directory" : "file") + "\"" +
+                      (from ? ",\"from\":" + files_path_json(*from) : std::string()) + "}";
+      // NTFS reports one write as several MODIFIEDs: one record per batch
+      if (recs.find(r) != std::string::npos) return;
+      recs += (recs.empty() ? "" : ",") + r;
+    };
+    if (!GetOverlappedResult(w->dir, &ov, &n, FALSE)) {
+      DWORD le = GetLastError();
+      if (le == ERROR_NOTIFY_ENUM_DIR) add("unknown", "", true, nullptr);
+      else {
+        add("errored", "", true, nullptr); // the folder went away, or access did
+        tiny_files_eval(w->win, "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) + ",[" + recs + "])");
+        break;
+      }
+    } else if (n == 0) {
+      add("unknown", "", true, nullptr); // the buffer overflowed: events were dropped
+    } else {
+      // map a reported name to the watch's relative path; false = not ours
+      auto relOf = [&](std::string rel, std::string &out) -> bool {
+        for (auto &c : rel) if (c == '\\') c = '/';
+        if (!w->file.empty()) {               // a file: only that name, reported as the root
+          if (_stricmp(rel.c_str(), w->file.c_str()) != 0) return false;
+          out.clear();
+          return true;
+        }
+        if (rel.size() > 7 && rel.compare(rel.size() - 7, 7, ".crswap") == 0) return false; // our swap files
+        out = rel;
+        return !rel.empty();
+      };
+      char *p = (char *)buf.data();
+      for (;;) {
+        FileNotifyExt *fi = (FileNotifyExt *)p;
+        std::string name = tf::n8(std::wstring(fi->FileName, fi->FileNameLength / sizeof(wchar_t)));
+        bool dir = fi->FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        std::string rel;
+        bool ours = relOf(name, rel);
+        if (fi->Action == FILE_ACTION_RENAMED_OLD_NAME) {
+          if (havePending) add("disappeared", pendingFrom, pendingDir, nullptr);
+          havePending = ours;
+          pendingFrom = rel;
+          pendingDir = dir;
+        } else if (fi->Action == FILE_ACTION_RENAMED_NEW_NAME) {
+          if (havePending && ours) add("moved", rel, dir, &pendingFrom);
+          else if (havePending) add("disappeared", pendingFrom, pendingDir, nullptr);
+          else if (ours) add("appeared", rel, dir, nullptr);
+          havePending = false;
+        } else if (ours) {
+          if (fi->Action == FILE_ACTION_ADDED) add("appeared", rel, dir, nullptr);
+          else if (fi->Action == FILE_ACTION_REMOVED) add("disappeared", rel, dir, nullptr);
+          // a folder's own MODIFIED is noise from its children changing
+          else if (fi->Action == FILE_ACTION_MODIFIED && !dir) add("modified", rel, dir, nullptr);
+        }
+        if (!fi->NextEntryOffset) break;
+        p += fi->NextEntryOffset;
+      }
+      // an old name with no new one in this batch: it left the watched tree
+      if (havePending) { add("disappeared", pendingFrom, pendingDir, nullptr); havePending = false; }
+    }
+    if (!recs.empty())
+      tiny_files_eval(w->win, "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) + ",[" + recs + "])");
+  }
+  { // ended on its own (an error): off the table first, so nobody stops a freed watch
+    std::lock_guard<std::mutex> lk(g_fwatch_mx);
+    auto it = g_fwatches.find(w->id);
+    if (it != g_fwatches.end() && it->second == w) g_fwatches.erase(it);
+  }
+  CloseHandle(ov.hEvent);
+  CloseHandle(w->dir);
+  CloseHandle(w->stop);
+  delete w;
   return 0;
 }
-// Make a shared buffer of `mb` MiB of data for this webview, start its
-// thread, and post it to the page ("sharedbufferreceived", additionalData
-// {"spike":"sb"}). Returns "" or what failed.
-static std::string spike_sb_start(ICoreWebView2 *wv, ICoreWebView2Environment *env,
-                                  const std::wstring &root, int mb) {
-  ICoreWebView2Environment12 *env12 = nullptr;
-  ICoreWebView2_17 *wv17 = nullptr;
-  ICoreWebView2SharedBuffer *buf = nullptr;
-  std::string err;
-  UINT64 size = SB_DATA + ((UINT64)std::max(1, std::min(mb, 512)) << 20);
-  BYTE *p = nullptr;
-  if (!wv || FAILED(env->QueryInterface(IID_ICoreWebView2Environment12, (void **)&env12)) || !env12)
-    err = "no ICoreWebView2Environment12";
-  else if (FAILED(wv->QueryInterface(IID_ICoreWebView2_17, (void **)&wv17)) || !wv17)
-    err = "no ICoreWebView2_17";
-  else if (FAILED(env12->CreateSharedBuffer(size, &buf)) || !buf)
-    err = "CreateSharedBuffer failed";
-  else if (FAILED(buf->get_Buffer(&p)) || !p)
-    err = "get_Buffer failed";
-  else {
-    memset(p, 0, SB_DATA);
-    SpikeSB *s = new SpikeSB{p, (size_t)size, root};
-    HANDLE th = CreateThread(nullptr, 0, spike_sb_thread, s, 0, nullptr);
-    if (th) CloseHandle(th);
-    HRESULT hr = wv17->PostSharedBufferToScript(buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
-                                                L"{\"spike\":\"sb\"}");
-    if (FAILED(hr)) { char b[64]; snprintf(b, sizeof b, "PostSharedBufferToScript 0x%08lx", (unsigned long)hr); err = b; }
-    buf = nullptr; // leaked on purpose: the thread uses its memory forever
+// with g_fwatch_mx held, and w just taken off the table: the thread frees w
+static void files_watch_stop(FilesWatch *w) { SetEvent(w->stop); }
+static void files_unwatch_win(const std::string &win) {
+  std::lock_guard<std::mutex> lk(g_fwatch_mx);
+  for (auto it = g_fwatches.begin(); it != g_fwatches.end();) {
+    if (it->second->win == win) { files_watch_stop(it->second); it = g_fwatches.erase(it); }
+    else ++it;
   }
-  if (buf) buf->Release();
-  if (wv17) wv17->Release();
-  if (env12) env12->Release();
-  return err;
+}
+// ops "watch" (p, recursive) → {w} and "unwatch" (w) → {}
+static std::string files_watch_op(const tf::Req &r) {
+  if (r.op == "unwatch") {
+    std::lock_guard<std::mutex> lk(g_fwatch_mx);
+    auto it = g_fwatches.find(tf::qs(r, "w"));
+    if (it != g_fwatches.end() && it->second->win == r.win) { files_watch_stop(it->second); g_fwatches.erase(it); }
+    return "{}";
+  }
+  HANDLE dh = nullptr;
+  std::string file;
+  int e = tf::watch_open(r, dh, file);
+  if (e) return e < 0 ? "{\"err\":\"EREVOKED\"}" : tf::jerr(e);
+  FilesWatch *w = new FilesWatch;
+  w->win = r.win;
+  w->file = file;
+  w->recursive = file.empty() && tf::qs(r, "recursive") == "1";
+  w->dir = dh;
+  w->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  w->id = tf::rand_hex(8);
+  std::string id = w->id;
+  {
+    std::lock_guard<std::mutex> lk(g_fwatch_mx);
+    g_fwatches[id] = w;
+  }
+  HANDLE th = CreateThread(nullptr, 0, files_watch_thread, w, 0, nullptr);
+  if (!th) {
+    std::lock_guard<std::mutex> lk(g_fwatch_mx);
+    g_fwatches.erase(id);
+    CloseHandle(w->dir);
+    CloseHandle(w->stop);
+    delete w;
+    return tf::jerr(EINVAL);
+  }
+  CloseHandle(th);
+  return "{\"w\":" + tf::jstr(id) + "}";
+}
+// A window's document went away (navigation, reload, close): its grants,
+// opens, locks, urls and watches go with it.
+static void files_revoke_win(const std::string &win) {
+  tf::revoke_win(win);
+  files_unwatch_win(win);
 }
 
 // UNC media un-tainting: file://server/share/… has a HOST, so it's a
@@ -5727,114 +5650,71 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     }
     return f;
   }
-  // SPIKE(file-handles): see SpikeJob above. path is decoded, u is the raw url.
-  void serve_spike(ICoreWebView2 *sender, ICoreWebView2WebResourceRequest *req,
-                   ICoreWebView2WebResourceRequestedEventArgs *args,
-                   const std::string &u, const std::string &path,
-                   const std::string &range) {
-    wchar_t dirw[MAX_PATH * 2];
-    DWORD dn = GetEnvironmentVariableW(L"TINYJS_SPIKE_DIR", dirw, MAX_PATH * 2);
-    std::wstring root = dn > 0 && dn < MAX_PATH * 2 ? std::wstring(dirw, dn) : L"";
-    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
-    SpikeJob *j = new SpikeJob();
-    j->root = root;
-    // query (raw url, so an encoded '/' in to= survives until decoded here)
-    size_t qs = u.find('?');
-    if (qs != std::string::npos) spike_parse_q(u.substr(qs + 1), j->q);
-    if (path == "/__tiny/spike/sb") { // shared-buffer transport, see spike_sb_thread
-      int mb = j->q.count("mb") ? atoi(j->q["mb"].c_str()) : 64;
-      delete j;
-      if (root.empty()) {
-        respond_status(args, 403, L"Forbidden", "spike: no TINYJS_SPIKE_DIR");
+  // tiny.files (#128): /__tiny/files/<op> and the url reads u/<token>/<name>
+  // (see the comment above HandleStream). path is decoded, u is the raw url.
+  void serve_files(ICoreWebView2 *sender, ICoreWebView2WebResourceRequest *req,
+                   ICoreWebView2WebResourceRequestedEventArgs *args, const std::string &u,
+                   const std::string &path, const std::string &accept, const std::string &range) {
+    if (accept.find("text/html") != std::string::npos) {
+      respond_status(args, 403, L"Forbidden", "tiny.files: not loadable as a page");
+      return;
+    }
+    auto wi = g_wv_winid.find(sender);
+    if (wi == g_wv_winid.end()) {
+      respond_status(args, 403, L"Forbidden", "tiny.files: no window");
+      return;
+    }
+    FilesJob *j = new FilesJob();
+    j->req.win = wi->second;
+    std::string rest = path.substr(14); // after "/__tiny/files/"
+    if (rest.rfind("u/", 0) == 0) {
+      size_t sl = rest.find('/', 2);
+      j->url = true;
+      j->utok = rest.substr(2, sl == std::string::npos ? std::string::npos : sl - 2);
+      j->name = sl == std::string::npos ? "" : rest.substr(rest.find_last_of('/') + 1);
+      j->range = range;
+    } else {
+      LPWSTR v = nullptr;
+      ICoreWebView2HttpRequestHeaders *hdrs = nullptr;
+      if (SUCCEEDED(req->get_Headers(&hdrs)) && hdrs) {
+        if (SUCCEEDED(hdrs->GetHeader(L"X-Tiny-Files", &v)) && v) { j->req.token = narrow(v); CoTaskMemFree(v); }
+        hdrs->Release();
+      }
+      if (j->req.token.empty()) {
+        delete j;
+        respond_status(args, 403, L"Forbidden", "tiny.files: no grant token");
         return;
       }
-      std::string err = spike_sb_start(sender, env, root, mb);
-      std::string out = err.empty() ? "{\"ok\":true}" : "{\"err\":" + spike_jstr(err) + "}";
-      IStream *s = SHCreateMemStream((const BYTE *)out.data(), (UINT)out.size());
-      ICoreWebView2WebResourceResponse *resp = nullptr;
-      if (s && SUCCEEDED(env->CreateWebResourceResponse(s, 200, L"OK",
-              L"Content-Type: application/json\nCache-Control: no-cache", &resp)) && resp) {
-        args->put_Response(resp);
-        resp->Release();
+      LPWSTR m = nullptr;
+      j->req.method = SUCCEEDED(req->get_Method(&m)) && m ? narrow(m) : "GET";
+      if (m) CoTaskMemFree(m);
+      j->req.op = rest;
+      size_t qs = u.find('?');
+      if (qs != std::string::npos) files_parse_q(u.substr(qs + 1), j->req.q);
+      // the body, only now that the request carries a token
+      IStream *body = nullptr;
+      if (j->req.method != "GET" && SUCCEEDED(req->get_Content(&body)) && body) {
+        STATSTG st = {};
+        if (SUCCEEDED(body->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart)
+          j->req.body.reserve((size_t)st.cbSize.QuadPart);
+        std::vector<char> buf(256 * 1024);
+        for (;;) {
+          ULONG got = 0;
+          HRESULT hr = body->Read(buf.data(), (ULONG)buf.size(), &got);
+          if (got) j->req.body.append(buf.data(), got);
+          if (FAILED(hr) || !got) break;
+        }
+        body->Release();
+        j->req.has_body = true;
       }
-      if (s) s->Release();
-      return;
-    }
-    LPWSTR m = nullptr;
-    j->method = SUCCEEDED(req->get_Method(&m)) && m ? narrow(m) : "GET";
-    if (m) CoTaskMemFree(m);
-    ICoreWebView2HttpRequestHeaders *hdrs = nullptr;
-    if (SUCCEEDED(req->get_Headers(&hdrs)) && hdrs) {
-      LPWSTR v = nullptr;
-      if (SUCCEEDED(hdrs->GetHeader(L"X-At", &v)) && v) { j->xat = narrow(v); CoTaskMemFree(v); v = nullptr; }
-      if (SUCCEEDED(hdrs->GetHeader(L"Content-Type", &v)) && v) { j->ctype = narrow(v); CoTaskMemFree(v); v = nullptr; }
-      hdrs->Release();
-    }
-    bool bad = root.empty();
-    if (path.rfind("/__tiny/spike/fs", 0) == 0) {
-      std::string rel = path.substr(16);
-      while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
-      while (!rel.empty() && rel.back() == '/') rel.pop_back();
-      j->kind = "fs";
-      j->rel = rel;
-      auto to = j->q.find("to");
-      bad = bad || !spike_rel_ok(rel) || (to != j->q.end() && !spike_rel_ok(to->second));
-    } else if (path.rfind("/__tiny/spike/f/", 0) == 0) {
-      j->kind = "f";
-      j->rel = path.substr(16);
-      bad = bad || j->rel.empty() || j->rel[0] == '.' || j->rel.find('/') != std::string::npos ||
-            !spike_rel_ok(j->rel);
-    } else if (path == "/__tiny/spike/echo") {
-      j->kind = "echo";
-      bad = false;
-    } else {
-      delete j;
-      respond_status(args, 404, L"Not Found", "spike: unknown");
-      return;
-    }
-    if (bad) {
-      delete j;
-      respond_status(args, 403, L"Forbidden", "spike: bad path or no TINYJS_SPIKE_DIR");
-      return;
-    }
-    if (j->kind == "f" && j->method == "GET") { // reuse the Range-aware file path
-      std::string file = narrow(root) + "\\" + j->rel;
-      delete j;
-      respond_file(args, file, range, L"");
-      return;
-    }
-    // The body, read here on the UI thread (the IStream is WebView2's).
-    j->how = "none";
-    IStream *body = nullptr;
-    if (j->method != "GET" && SUCCEEDED(req->get_Content(&body)) && body) {
-      j->how = "Content";
-      STATSTG st = {};
-      if (SUCCEEDED(body->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart)
-        j->body.reserve((size_t)st.cbSize.QuadPart);
-      std::vector<char> buf(256 * 1024);
-      for (;;) {
-        ULONG got = 0;
-        HRESULT hr = body->Read(buf.data(), (ULONG)buf.size(), &got);
-        if (got) j->body.append(buf.data(), got);
-        if (FAILED(hr) || !got) break;
-      }
-      body->Release();
     }
     j->args = args;
     args->AddRef();
     j->env = env;
     env->AddRef();
-    static int inl = -1;
-    if (inl < 0) { char b[4]; inl = GetEnvironmentVariableA("TINYJS_SPIKE_INLINE", b, 4) > 0; }
-    if (inl || FAILED(args->GetDeferral(&j->def)) || !j->def) {
-      j->def = nullptr;
-      spike_work(j);
-      spike_finish(nullptr, j);
-      return;
-    }
-    if (!TrySubmitThreadpoolCallback(spike_pool, j, nullptr)) {
-      spike_work(j);
-      spike_finish(nullptr, j);
+    if (FAILED(args->GetDeferral(&j->def)) || !j->def || !TrySubmitThreadpoolCallback(files_pool, j, nullptr)) {
+      if (j->def) { j->def->Release(); j->def = nullptr; }
+      files_pool(nullptr, j); // inline (it still answers via tiny_dispatch: no deferral to wait on)
     }
   }
   // pageOrigin "app" (#123): app://localhost/ — same rules as the macOS
@@ -5894,8 +5774,22 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
       respond_status(args, 400, L"Bad Request", "bad path");
       return;
     }
-    if (path.rfind("/__tiny/spike/", 0) == 0) { // SPIKE(file-handles) — throwaway
-      serve_spike(sender, req, args, u, path, range);
+    if (path.rfind("/__tiny/files/", 0) == 0) { // tiny.files (#128)
+      serve_files(sender, req, args, u, path, accept, range);
+      return;
+    }
+    if (path == "/__tiny/files.js") { // the client as an ES module, for Workers
+      std::string js = std::string(TINY_FILES_JS) +
+                       "\nconst files = __tinyFilesMake(null);\nexport { files };\nexport default files;\n";
+      IStream *s = SHCreateMemStream((const BYTE *)js.data(), (UINT)js.size());
+      ICoreWebView2WebResourceResponse *resp = nullptr;
+      if (s && SUCCEEDED(env->CreateWebResourceResponse(
+                   s, 200, L"OK", L"Content-Type: text/javascript; charset=utf-8\nCache-Control: no-cache",
+                   &resp)) && resp) {
+        args->put_Response(resp);
+        resp->Release();
+      }
+      if (s) s->Release();
       return;
     }
     if (path.rfind("/__tiny/file/", 0) == 0) {
@@ -5931,10 +5825,7 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
       respond_status(args, 404, L"Not Found", "Not found");
       return;
     }
-    static int coi = -1; // SPIKE(file-handles): crossOriginIsolated
-    if (coi < 0) { char b[4]; coi = GetEnvironmentVariableA("TINYJS_SPIKE_COI", b, 4) > 0; }
-    respond_file(args, f, range, coi ? L"\nCross-Origin-Opener-Policy: same-origin"
-                                       L"\nCross-Origin-Embedder-Policy: require-corp" : L"");
+    respond_file(args, f, range, L"");
   }
   HRESULT STDMETHODCALLTYPE
   Invoke(ICoreWebView2 *sender,
@@ -6035,6 +5926,79 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
     return S_OK;
   }
 };
+
+// tiny.files: hand a FilesJob's answer to WebView2 (UI thread) and free it.
+static void files_respond(webview_t, void *a) {
+  FilesJob *j = (FilesJob *)a;
+  const std::wstring safe = L"\nCache-Control: no-store\nX-Content-Type-Options: nosniff"
+                            L"\nContent-Security-Policy: sandbox";
+  IStream *body = nullptr;
+  int code = 200;
+  const wchar_t *reason = L"OK";
+  std::wstring h;
+  if (j->url) {
+    if (j->err) {
+      code = j->err == EACCES ? 403 : 404;
+      reason = code == 403 ? L"Forbidden" : L"Not Found";
+      std::string msg = "tiny.files: no such file, or the url's access ended";
+      body = SHCreateMemStream((const BYTE *)msg.data(), (UINT)msg.size());
+      h = L"Content-Type: text/plain; charset=utf-8" + safe;
+    } else {
+      // one byte range, as respond_file (media seeks, range readers)
+      long long size = j->st.size, start = 0, end = size - 1;
+      bool partial = false;
+      const std::string &range = j->range;
+      if (range.rfind("bytes=", 0) == 0 && range.find(',') == std::string::npos) {
+        size_t dash = range.find('-', 6);
+        if (dash != std::string::npos) {
+          std::string x = range.substr(6, dash - 6), y = range.substr(dash + 1);
+          if (x.empty() && !y.empty()) start = std::max(0LL, size - _atoi64(y.c_str()));
+          else { start = _atoi64(x.c_str()); if (!y.empty()) end = _atoi64(y.c_str()); }
+          if (end >= size) end = size - 1;
+          partial = true;
+        }
+      }
+      h = L"Content-Type: " + widen(UncHandler::app_mime(j->name)) + L"\nAccept-Ranges: bytes" + safe;
+      if (partial && (start > end || start >= size)) {
+        code = 416;
+        reason = L"Range Not Satisfiable";
+        body = SHCreateMemStream(nullptr, 0);
+        h += L"\nContent-Range: bytes */" + std::to_wstring(size);
+      } else {
+        long long len = size > 0 ? end - start + 1 : 0;
+        body = new HandleStream(j->ufd, (ULONGLONG)start, (ULONGLONG)len);
+        h += L"\nContent-Length: " + std::to_wstring(len);
+        if (partial) {
+          code = 206;
+          reason = L"Partial Content";
+          h += L"\nContent-Range: bytes " + std::to_wstring(start) + L"-" + std::to_wstring(end) + L"/" +
+               std::to_wstring(size);
+        }
+      }
+    }
+  } else if (!j->resp.json.empty()) {
+    body = SHCreateMemStream((const BYTE *)j->resp.json.data(), (UINT)j->resp.json.size());
+    h = L"Content-Type: application/json\nContent-Length: " + std::to_wstring(j->resp.json.size()) + safe;
+  } else {
+    long long len = j->resp.fd ? j->resp.len : (long long)j->mem.size();
+    body = j->resp.fd ? (IStream *)new HandleStream(j->resp.fd, (ULONGLONG)j->resp.at, (ULONGLONG)j->resp.len)
+                      : SHCreateMemStream(j->mem.empty() ? nullptr : (const BYTE *)j->mem.data(),
+                                          (UINT)j->mem.size());
+    h = L"Content-Type: application/octet-stream\nContent-Length: " + std::to_wstring(len) +
+        L"\nX-Size: " + std::to_wstring(j->resp.size) + L"\nX-Mtime: " +
+        std::to_wstring((long long)j->resp.mtime) + safe;
+  }
+  ICoreWebView2WebResourceResponse *resp = nullptr;
+  if (body && SUCCEEDED(j->env->CreateWebResourceResponse(body, code, reason, h.c_str(), &resp)) && resp) {
+    j->args->put_Response(resp);
+    resp->Release();
+  }
+  if (body) body->Release();
+  if (j->def) { j->def->Complete(); j->def->Release(); }
+  j->args->Release();
+  j->env->Release();
+  delete j;
+}
 
 // Register the UNC interceptor on ANY webview (main + every secondary —
 // a satellite window playing a network-share track needs it just as much).
@@ -7545,6 +7509,8 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
       g_windows.erase(id);
       g_last_winstate.erase(id);
       nav_forget_window(id);
+      files_revoke_win(id);
+      if (tw->wv) g_wv_winid.erase(tw->wv);
       pipe_write_line("WINCLOSED " + id);
       if (tw->ctrl) {
         tw->ctrl->Close();
@@ -8492,6 +8458,8 @@ struct ContentLoadingHandler : public ICoreWebView2ContentLoadingEventHandler {
       url = narrow(s);
       CoTaskMemFree(s);
     }
+    // a new document: the old one's tiny.files grants die with it
+    files_revoke_win(winid);
     nav_event(winid, "commit", url);
     return S_OK;
   }
@@ -9210,6 +9178,7 @@ static void install_browser_affordances(ICoreWebView2 *wv,
                                         const std::string &winid) {
   if (!wv)
     return;
+  g_wv_winid[wv] = winid; // tiny.files: which window a request comes from
   EventRegistrationToken tok;
   {
     NavStartHandler *h = new NavStartHandler();
@@ -9358,6 +9327,10 @@ static void do_eval_win(webview_t w, void *arg) {
     secwin_eval(er->win, er->js);
   }
   delete er;
+}
+// tiny.files watch records into one window's page (from any thread)
+static void tiny_files_eval(const std::string &win, const std::string &js) {
+  tiny_dispatch(do_eval_win, new EvalReq{win, js});
 }
 
 // ---------------------------------------------------------------------------
@@ -10707,6 +10680,32 @@ static void pipe_read_loop() {
                          new EvalReq{line.substr(6), "window.print()"});
       } else if (line == "RELOAD") {
         tiny_dispatch(do_reload, nullptr);
+      } else if (line.rfind("FGRANT ", 0) == 0 || line.rfind("FUPGRADE ", 0) == 0) {
+        // tiny.files grants, minted for the backend (pickers, drops,
+        // app.files.grant, a confirmed requestPermission):
+        //   FGRANT <qid> <win>\t<file|directory|any>\t<r|rw>\t<create 0|1>\t<path>
+        //   FUPGRADE <qid> <win>\t<token>\t<commit 0|1>
+        // answered GOT <qid> <json>, off the reader thread (a path on a
+        // network share can stall).
+        bool up = line[1] == 'U';
+        size_t at = up ? 9 : 7, sp = line.find(' ', at);
+        if (sp == std::string::npos) continue;
+        std::string qid = line.substr(at, sp - at);
+        std::vector<std::string> p = split_tabs(line.substr(sp + 1));
+        std::thread([up, qid, p]() {
+          std::string j;
+          // EXACT field counts: a stray tab in a field must never shift
+          // another into place (a dry-run upgrade read as a commit)
+          if (up)
+            j = p.size() == 3 && (p[2] == "0" || p[2] == "1") ? tf::upgrade(p[0], p[1], p[2] == "1")
+                                                               : tf::jerr(EINVAL);
+          else
+            j = p.size() == 5 ? tf::grant(p[0], wire_unescape(p[4]), p[1], p[2] == "rw", p[3] == "1")
+                              : tf::jerr(EINVAL);
+          pipe_write_line("GOT " + qid + " " + j);
+        }).detach();
+      } else if (line.rfind("FAPPDIR ", 0) == 0) {
+        tf::set_appdir(wire_unescape(line.substr(8)));
       } else if (line.rfind("NAVR ", 0) == 0) {
         size_t sp = line.find(' ', 5);
         if (sp == std::string::npos)

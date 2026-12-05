@@ -307,10 +307,77 @@ Things the build taught (keep):
   EINVAL on PGlite's first readdir. Fixed in the client; the TinyFS debug
   trace (`TINYJS_FILES_DEBUG=1`) found it.
 
+## The real API on Windows (2026-12-04, stage 1: over app://)
+
+`native/tiny_files_win.h` is the Windows twin of `tiny_files.h`: same
+`tf::` API (grant / revoke_win / upgrade / set_appdir / handle /
+watch_open / url_open), same ops and JSON, same error names. Two copies of
+the op logic is the price of not refactoring the POSIX header blind (it
+can't be built on a Mac from here, and Linux was being ported at the same
+time): **a change to an op lands in both.** launcher-win.cc routes
+`/__tiny/files/*` and `/__tiny/files.js` in `serve_app` (deferral, disk
+work on the thread pool, body copied out on the UI thread first), FGRANT /
+FUPGRADE / FAPPDIR on the pipe (exact field counts, as macOS), and revokes
+a window's grants and watches on ContentLoading (a new document) and on
+its WM_DESTROY. Spike code removed.
+
+How a name is opened (the security core, `open_at`): `NtCreateFile` with
+`RootDirectory` = the parent handle, one component at a time, always
+`FILE_OPEN_REPARSE_POINT`. A name-surrogate reparse point (symlink,
+**junction**, mount point) → ELOOP, never followed. A non-surrogate one
+(OneDrive placeholders, dedup) is reopened without the flag and its file id
+must match. Names are refused before the kernel sees them: `<>:"|?*` (so no
+`:` alternate streams), control chars, trailing dot/space, DOS device names
+(`CON`, `nul.txt`…). Renames and deletes go on the handle, POSIX semantics:
+`NtSetInformationFile` FileRenameInformationEx with a `RootDirectory` (the
+same handle-relative target; kernel32's SetFileInformationByHandle refuses
+a RootDirectory, which cost the first run 11 FAILs), the plain classes as
+fallback for filesystems without the Ex ones.
+
+Watcher: `ReadDirectoryChangesExW` (extended info, so a removed item still
+says file or folder) on a thread per watch, stopped by an event. Renames
+pair OLD/NEW within a batch → `moved`; NTFS's repeated MODIFIEDs are folded
+per batch; a folder's own MODIFIED is dropped; overflow → `unknown`; a file
+watch watches its folder and reports only that name, as the root.
+
+Results (Windows 11 ARM64 VM on Apple Silicon, x64 launcher emulated,
+Defender on, `tinyjs dev`):
+
+- `main`: 108/108 PASS. Junctions stand in for the folder symlinks (no
+  Developer Mode here, and a junction is what a hostile Windows program
+  would plant anyway); the file-symlink check is skipped with an INFO when
+  one can't be made. Probes added for Windows, run on every OS: a folder the
+  page holds handles into swapped for a link out of the grant (getFile /
+  getFileHandle → ELOOP), `one.txt::$DATA`, `one.txt:x`, `CON`, `nul.txt`
+  → EINVAL. The move-onto-a-sibling check now uses a real sibling file (it
+  used the file symlink).
+- 50 MB write 1.05 s, read 1.38 s; Worker sync handle 8 KB ~910 writes/s,
+  ~860 reads/s (~1.1 ms a request: WebView2's per-request IPC, as the spike
+  measured; stage 2 is for this).
+- PGlite `pg1`/`pg2`: initdb 19.4 s (12,517 calls), 10k-row insert 349 ms,
+  single-row commit 2.76 ms, reopen after kill 2.9 s, 10,200/10,200 rows.
+- SQLite WASM `sq1`/`sq2`: 10k-row transaction 113 ms, autocommit ~26 ms
+  (6 flushes of ~1.2 ms), reopen after kill: all rows, integrity ok, pool in
+  the app folder.
+- `perm-ok` / `perm-cancel` with `TINYJS_TEST_AUTODLG`: PASS (the hook
+  still answers dialogs on Windows).
+- **Lookalike** (tinyjsapp-examples, PGlite + pgvector): self-test all PASS
+  on a 120-photo library (Windows wallpapers, 4× shrunken copies, 90
+  generated pictures): observer add/remove, `url()` detail, HNSW plan.
+  The one miss, "more like this" 4/5, is a tie: Windows ships
+  `ThemeA\img21.jpg` and `Screen\img101.jpg` byte-identical, so the copy's
+  nearest neighbour is at distance 0 either way.
+
+Stage 2 (not started): the shared buffer as the Worker transport, so
+sync-handle ops cost ~13 µs instead of ~1.1 ms (spike: initdb 13.3 s →
+1.3 s). One per grant, handed over in `forWorker`'s `transfer`, a doorbell
+instead of polling, `Close()` on revoke.
+
 ## Spike endpoints (THROWAWAY: no tokens, fixed root only)
 
 All under the app:// handler, on pages served with `"pageOrigin": "app"`,
-marked `SPIKE(file-handles)` in launcher-macos.cc, launcher-win.cc and launcher-linux.cc. Port these exactly so
+marked `SPIKE(file-handles)`, now only in launcher-linux.cc (macOS and
+Windows have the real API). Port these exactly so
 the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 (403) if unset. Path segments must match `[A-Za-z0-9._-]+` and not be
 `.`/`..`. Do disk work off the UI thread.
@@ -338,6 +405,8 @@ the same test app runs on every OS. Root = `$TINYJS_SPIKE_DIR`; refuse
 ### Per-OS notes
 
 - **Windows (WebView2)**: done, see "What the Windows port showed" above.
+  Replaced by the real API: the spike code is gone, so `test/file-handles/`
+  no longer runs there.
   Errors other than the named ones come back as `E<win32 error code>`.
 - **Linux (WebKitGTK)**: done, see "What the Linux port showed" above.
   Body via `webkit_uri_scheme_request_get_http_body()` (2.40+). A Blob body
@@ -439,11 +508,13 @@ ffmpeg.wasm, transformers.js model loading on Windows, isomorphic-git.
 - [x] Types (tiny.d.ts), docs/docs/files.md, api-map (2026-12-04)
 - [x] FileSystemObserver on macOS (FSEvents), page only (2026-12-04)
 - [x] SQLite WASM unmodified on `install()` + opfs-sahpool (2026-12-04)
-- [ ] Windows: replace the spike endpoints with tiny_files.h (+ the shared
-      buffer as the Worker transport, with a doorbell), ReadDirectoryChangesW
+- [x] Windows: replace the spike endpoints with the real API
+      (tiny_files_win.h), ReadDirectoryChangesW (2026-12-04, "The real API
+      on Windows")
+- [ ] Windows: the shared buffer as the Worker transport, with a doorbell
 - [ ] Linux: the same (dlsym for the request-body symbol), inotify
 - [ ] Run `test/files` (main, pg1/pg2, sq1/sq2, perm-*) on Windows and Linux;
-      tick TODO-verify.md
+      tick TODO-verify.md (Windows done 2026-12-04)
 - [ ] Delete `test/file-handles/` (the spike app) once both are ported.
       Spike code must not reach main.
 - [ ] FileSystemObserver in Workers (needs a push channel into a Worker)

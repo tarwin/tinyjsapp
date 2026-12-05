@@ -10,8 +10,8 @@ like one that was never implemented.
 
 ## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
 
-Built on macOS only; Windows and Linux still have the spike endpoints, so
-everything below is owed there once they're ported (TODO-file-handles.md).
+Built on macOS and Windows; Linux still has the spike endpoints, so
+everything below is owed there once it's ported (TODO-file-handles.md).
 Self-driving app: `test/files/` (how to run it is in TODO-file-handles.md,
 "Running the test app"). Every line should be PASS or INFO.
 
@@ -36,8 +36,23 @@ macOS 27.2 arm64, 2026-12-04 (seen):
 - [ ] pickers and drops by hand: showOpenFilePicker / showSaveFilePicker /
       showDirectoryPicker, a dropped file through fromDrop
 
-Windows (not ported yet):
-- [ ] main phase, perm-*, pg1/pg2, sq1/sq2, observer (ReadDirectoryChangesW)
+Windows 11 ARM64 VM, x64 launcher emulated, 2026-12-04 (seen):
+- [x] main phase 108/108 PASS (junctions for the folder links: no Developer
+      Mode, so the file-symlink check is skipped); the reload kills every grant
+- [x] Windows-only escapes: a held folder swapped for a junction, `::$DATA`
+      and `:x` streams, `CON` / `nul.txt`: all refused
+- [x] perm-ok / perm-cancel via `TINYJS_TEST_AUTODLG`
+- [x] PGlite pg1 → taskkill /F → pg2: 10,200/10,200 rows
+- [x] SQLite WASM sq1 → taskkill /F → sq2: all rows, integrity_check ok
+- [x] FileSystemObserver (ReadDirectoryChangesExW): appeared / modified /
+      moved / disappeared, recursive, a file watch
+- [x] Lookalike self-test (PGlite + pgvector): all PASS but a tie between
+      two byte-identical Windows wallpapers
+- [ ] with Developer Mode on: real file and folder symlinks
+- [ ] real x64 / ARM64 hardware with a native launcher; a built app
+- [ ] a OneDrive placeholder folder (non-surrogate reparse points), a network
+      share, a FAT/exFAT stick (no POSIX rename/delete classes)
+- [ ] pickers and drops by hand
 
 Linux (not ported yet):
 - [ ] main phase, perm-*, pg1/pg2, sq1/sq2, observer (inotify), x86_64 and arm64

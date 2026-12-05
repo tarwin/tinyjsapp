@@ -10,8 +10,8 @@ title: "files"
 
 It needs [`"pageOrigin": "app"`](./config#pageOrigin): the page has to be served from `app://localhost/`. On other pages the calls throw `NotSupportedError`.
 
-::: warning macOS only for now
-Windows and Linux are in progress.
+::: warning macOS and Windows for now
+Linux is in progress.
 :::
 
 ```js
