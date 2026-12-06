@@ -63,6 +63,7 @@ export const api = {
     else if (op === 'mkdir') await mkdirp(p);
     else if (op === 'rename') await tjs.rename(p, ROOT + '/' + to);
     else if (op === 'remove') await tjs.remove(p);
+    else if (op === 'link') return dirLink(ROOT + '/' + to, p);
     else if (op === 'swaplink') {
       // replace a folder the page holds a handle into with a link out of
       // the grant (a symlink, or a junction on Windows without Developer Mode)

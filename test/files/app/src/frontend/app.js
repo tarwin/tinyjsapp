@@ -374,6 +374,10 @@ await step('big files (eager)', async () => {
 
 await step('FileSystemObserver: changes made outside the page', async () => {
   const d = await rw.getDirectoryHandle('watched', { create: true });
+  // links out of the watched tree, one made before observe() and one after:
+  // a recursive watch never follows either (Linux: O_NOFOLLOW openat chain)
+  await call('outside', { op: 'mkdir', path: 'escdir' });
+  const linked = await call('outside', { op: 'link', path: 'scratch/watched/esc1', to: 'escdir' });
   const got = [];
   const obs = new F.FileSystemObserver((recs) => { for (const r of recs) got.push(r); });
   await obs.observe(d, { recursive: true });
@@ -397,6 +401,15 @@ await step('FileSystemObserver: changes made outside the page', async () => {
     || (r.type === 'appeared' && rel(r) === 'm.txt'), 'renamed: moved n.txt → m.txt');
   await call('outside', { op: 'remove', path: 'scratch/watched/m.txt' });
   await waitFor((r) => r.type === 'disappeared' && rel(r) === 'm.txt', 'deleted: disappeared m.txt');
+  if (linked) {
+    await call('outside', { op: 'link', path: 'scratch/watched/esc2', to: 'escdir' });
+    await new Promise((r) => setTimeout(r, 300));
+    const n0 = got.length;
+    await call('outside', { op: 'write', path: 'escdir/leak.txt', text: 'l' });
+    await new Promise((r) => setTimeout(r, 500));
+    const leaked = got.slice(n0).filter((r) => rel(r).includes('leak'));
+    check(!leaked.length, `links out of the tree are not followed (${leaked.map(rel).join(', ') || 'no records'})`);
+  } else info('no symlink privilege: link-follow check skipped');
   // a file watch
   const fh = await d.getFileHandle('solo.txt', { create: true });
   const fgot = [];

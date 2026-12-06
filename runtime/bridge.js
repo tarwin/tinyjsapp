@@ -5052,7 +5052,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         const appIdStr = id || 'tinyjs-app';
         const safeId = appIdStr.toLowerCase().replace(/[^a-z0-9.-]/g, '-');
         const desktopEsc = (s) => String(s ?? '').replace(/[\r\n]/g, ' ');
-        const execQuote = (s) => '"' + String(s ?? '').replace(/[\r\n]/g, '').replace(/[\\"$`]/g, '\\$&').replace(/%/g, '%%') + '"';
+        // Exec quoting (\ " $ ` get a backslash), then the key-file layer
+        // doubles every backslash — single-escaped, GLib rejects the value.
+        const execQuote = (s) => '"' + String(s ?? '').replace(/[\r\n]/g, '').replace(/[\\"$`]/g, (c) => (c === '\\' ? '\\\\\\\\' : '\\\\' + c)).replace(/%/g, '%%') + '"';
         const xmlEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
         const openCmd = `${execQuote(exeDir + 'launcher')} --open ${execQuote(instPipe)} ${execQuote(tjs.exePath)} %u`;
         let iconLine = '';

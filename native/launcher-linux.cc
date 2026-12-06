@@ -2126,8 +2126,8 @@ static void app_scheme_cb(WebKitURISchemeRequest* req, gpointer) {
 //  - Host must be our own 127.0.0.1:<port> (DNS rebinding); an Origin
 //    header must be app://localhost (crossorigin media, for Web Audio); a
 //    document load (Accept: text/html) is refused;
-//  - only what a media element plays: audio/*, video/*, application/ogg,
-//    application/octet-stream. Never anything a browser would render or run;
+//  - only what a media element plays: audio/*, video/*, application/ogg
+//    (not octet-stream). Never anything a browser would render or run;
 //  - GET/HEAD, one byte range, streamed from the file in chunks (no copy of
 //    the whole file, no mmap a truncated file could SIGBUS);
 //    ACAO app://localhost, nosniff, CSP sandbox.
@@ -6966,11 +6966,16 @@ static std::string desktop_clean_line(const std::string& s) {
   return out;
 }
 
+// Two layers (Desktop Entry spec, "The Exec key"): Exec quoting escapes
+// \ " $ ` with a backslash, then the key-file string layer escapes every
+// backslash again. Without the second layer GLib refuses the whole value
+// (`\"`, `\$` are not key-file escapes) and the entry never launches.
 static std::string desktop_exec_quote(const std::string& arg) {
   std::string out = "\"";
   for (unsigned char c : arg) {
     if (c == '\r' || c == '\n' || c == 0) continue;
-    if (c == '\\' || c == '"' || c == '$' || c == '`') { out += '\\'; out += (char)c; }
+    if (c == '\\') out += "\\\\\\\\";
+    else if (c == '"' || c == '$' || c == '`') { out += "\\\\"; out += (char)c; }
     else if (c == '%') out += "%%";
     else out += (char)c;
   }

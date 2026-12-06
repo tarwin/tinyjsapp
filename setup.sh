@@ -73,13 +73,15 @@ if [ "$OS" = "Linux" ]; then
       echo "==> downloading tjs (linux-$TJS_ARCH) from $REPO releases"
       if curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPD/$TJS_ASSET" "$TJS_URL" 2>/dev/null &&
          curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPD/checksums.txt" "$TJS_BASE/checksums.txt" 2>/dev/null; then
-        WANT="$(awk -v f="$TJS_ASSET" '$2 == f && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1); exit }' "$TMPD/checksums.txt")"
+        # No {64} interval: mawk 1.3.4 20200120 (Ubuntu 22.04, Debian 12) has
+        # none, matches nothing, and every genuine download read as a mismatch.
+        WANT="$(awk -v f="$TJS_ASSET" '$2 == f && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ { print tolower($1); exit }' "$TMPD/checksums.txt")"
         if command -v sha256sum >/dev/null 2>&1; then
-          GOT="$(sha256sum "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
+          SUM="$(sha256sum "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
         else
-          GOT="$(shasum -a 256 "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
+          SUM="$(shasum -a 256 "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
         fi
-        if [ -n "$WANT" ] && [ "$GOT" = "$WANT" ]; then
+        if [ -n "$WANT" ] && [ "$SUM" = "$WANT" ]; then
           gunzip -c "$TMPD/$TJS_ASSET" > bin/tjs && GOT=1
         else
           echo "    (checksum mismatch or missing entry for $TJS_ASSET — building from source)" >&2

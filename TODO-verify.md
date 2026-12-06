@@ -111,58 +111,132 @@ Windows (x64 and ARM64) - NOT YET VERIFIED:
 - [ ] `cli.js` Windows checks: `nodeToolArgv` rejects cmd.exe metacharacters
       (`&|<>^%!"`), `test/signed-updates/check.py`, `test/update-fetch/check.js`
 
-Linux (Ubuntu 22.04 glibc floor + Ubuntu 24.04, x86_64 and ARM64) - NOT YET VERIFIED:
-- [ ] `setup.sh` compiles `native/launcher-linux` cleanly on Ubuntu 22.04
-      (GCC 11/12, glibc 2.35 floor, WebKitGTK 2.50, PipeWire 0.3.48) and Ubuntu
-      24.04 with `-DTINYJS_APPINDICATOR -DTINYJS_X11 -DTINYJS_PIPEWIRE` and
-      passes CI ABI floor assertions in `.github/workflows/release.yml`
-- [ ] `setup.sh` prebuilt `tjs-linux-<arch>.gz` download verifies SHA256
-      against `checksums.txt` (and falls back to source build if missing/mismatched)
-- [ ] PipeWire audio filters (`tiny.audio.filters`) & `tiny.audioTap`: verify
-      shell-free `pw_list_nodes()` + `pw_run_sync()` route streams, apply
-      balance, retune params, destroy tap sinks, and sweep stale sinks without
-      blocking the GTK UI thread; verify `AUDIOFILTERS` rejects unknown filter
-      labels and non-finite numbers; verify `g_app_id` sanitization
-- [ ] PipeWire `tiny.audio.sampler`: verify playback still works cleanly and
-      `NaN`/`Infinity`/`<= 0` rates or oversized audio files do not crash the RT
-      audio thread
-- [ ] `app://` and loopback media server: run `test/page-origin` and `test/files`
-      full suites; verify `/__tiny/file/` is confined to `TINYJS_READ_ACCESS` or
-      `g_app_root` + sibling `shared/` (with `nosniff`), `app_stream` streams
-      bounded `Range` requests via `TfPreadStream` without main-thread OOM,
-      loopback media server rejects `/__tiny/file/` and `application/octet-stream`,
-      uses the real granted leaf name for `utok` MIME checks, and caps concurrent
-      streams at 64
-- [ ] `tiny-media://proxy`: verify `u=` parsing via `g_uri_parse_params`,
-      `Referer` check when `Origin` is absent, `nosniff`, and `"restarted"`
-      redirect cancellation for non-`http(s)` targets
-- [ ] `FileSystemObserver` (`inotify`): verify recursive watch works via
-      `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `/proc/self/fd/<fd>`
-      without following symlinks, and `window.__tinyFilesWatch` is origin-guarded
-      to `app://localhost`
-- [ ] IPC sockets (`main` and `--open`): verify `SO_PEERCRED` check passes for
-      same-UID backend and rejects cross-UID / oversized `sun_path` sockets, and
-      `reader_thread` survives `EINTR` and enforces the 16 MiB wire buffer cap
-- [ ] private `0700` temp dir: verify clipboard image, `captureScreen`, and
-      `thumbnail` save `0600` PNGs inside `$XDG_RUNTIME_DIR/tinyjs-<pid>-*` (or
-      `/tmp/tinyjs-<pid>-*`) and clean up on launcher exit
-- [ ] X11 / CLI arg hardening: verify `do_keystroke` handles unmapped modifier
-      keycodes safely, `x11_hotkey_register` requires a modifier for non-F-keys,
-      `do_sound`/`do_say`/`do_spotlight` pass `--` before user strings, and
-      `do_login` writes properly escaped `.desktop` `Name=` and `Exec=`
-- [ ] navigation, popups, downloads, flags: `NAVHOOK 1` fails closed on `NAVQ`
-      timeout, remote `"url"` wrappers default to `downloads: "ask"`, download
-      names strip path separators/control/BiDi chars and append random suffix
-      after 999 collisions, `TINYJS_DEBUG=0`/`false` keeps inspector off,
-      `TINYJS_TEST_AUTODLG` is ignored in built apps, clipboard access is not
-      globally enabled (`javascript_can_access_clipboard(FALSE)`)
-- [ ] `docs/public/install`: verify real Linux install, `--no-same-owner` tar
-      extraction into sibling staging dir + swap, exact `awk` checksum check,
-      and quoted PATH profile snippet for bash/zsh/fish
+Linux arm64 (Ubuntu 24.04 VM, GNOME Wayland + XWayland; Ubuntu 22.04 in a
+container, Debian 12 for the awk check), 2026-12-06 (seen). Three bugs found here, all
+fixed on this branch (marked FIXED):
+- [x] `setup.sh` compiles `native/launcher-linux` with zero errors on 24.04
+      (`-Wall -Wextra`: only missing-initializer / unused-parameter notes) and
+      in an `ubuntu:22.04` container with `-DTINYJS_APPINDICATOR -DTINYJS_X11
+      -DTINYJS_PIPEWIRE`; the CI floor assertions pass on both binaries
+      (GLIBC 2.35, GLIBCXX 3.4.30, CXXABI 1.3.13, libXtst + appindicator +
+      libpipewire linked, AArch64)
+- [x] FIXED `setup.sh` + `docs/public/install` checksum: the
+      `$1 ~ /^[0-9a-fA-F]{64}$/` awk test matches NOTHING under mawk 1.3.4
+      20200120 (default awk on Ubuntu 22.04 and Debian 12: no `{n}`
+      intervals). The installer refused every genuine release there
+      ("checksum verification FAILED"); setup.sh refused the genuine tjs.
+      Now `length($1) == 64 && $1 !~ /[^0-9a-fA-F]/`, checked under mawk and gawk
+- [x] FIXED `setup.sh` fallback: after a mismatch `GOT` still held the
+      computed hash, so the source build was skipped and setup died at
+      `chmod: cannot access 'bin/tjs'`. Now (22.04 container): genuine download
+      verifies and installs; tampered `checksums.txt` and missing
+      `checksums.txt` both fall back to the source build;
+      `TINYJS_TJS_RELEASE=v1/../x` is refused
+- [x] `docs/public/install` (22.04 container, real v0.80.0): installs for bash,
+      zsh and fish with `TINYJS_MODIFY_PATH=1` and `command -v tinyjs` resolves
+      in each shell; a second install swaps cleanly (no `.tinyjs-install.*`
+      left); a root install leaves no foreign-owned files (`--no-same-owner`);
+      a `$HOME` containing `'` writes a snippet that sources correctly; a
+      tampered `checksums.txt` fails closed and installs nothing
+- [x] headless suites PASS: `test/api-gate` (43), `test/audio-filter-rows`,
+      `test/capabilities`, `test/config-schema/coverage.py`, `test/event-gate`,
+      `test/linux-mime`, `test/shell-open-gate` (19),
+      `test/signed-updates/runtime-check.js` (73), `test/update-win-arch`
+- [x] `test/page-origin/app` 29 PASS 0 FAIL; `test/files/app` main phase
+      110 PASS 0 FAIL, including a NEW observer check: links out of a
+      recursively watched tree (one made before `observe()`, one after) are
+      not followed, and writes behind them produce no records
+- [x] `/__tiny/file/` (probe app, `readAccess` set): in-grant file 200 with
+      `nosniff`; `/etc/hosts`, `/etc/passwd`, `<ra>/../x`, `<ra>/%2e%2e/x`
+      and a symlink out of `readAccess` all 404; `Range: bytes=1000-1999` of a
+      1 GB file = 206 with exactly 1000 bytes; streaming the whole 1 GB
+      through the page kept the launcher at 160 MB peak RSS
+- [x] loopback media server, by curl with the real port + secret: media 200
+      (`nosniff`, `CSP sandbox`, ACAO `app://localhost`), Range 206; 403 for
+      octet-stream `.bin`, `.html`, `/__tiny/file/` (also `%5F%5Ftiny`),
+      `Accept: text/html`, foreign Host, `localhost` Host, foreign Origin,
+      wrong or truncated secret, `..` and `%2e%2e`; 405 POST; 400 `%00`.
+      70 concurrent slow readers: exactly 64 served, 6 got 503, and a new
+      request succeeds once they finish
+- [x] `tiny-media://proxy` (own `file://` page, logging upstream): `u=` among
+      other params parsed right, `a=1&b=2` reaches upstream intact when
+      encoded; `u=file:///etc/passwd` and a 302 to `file://` fail; a 302 to
+      http is followed; `Accept: text/html` refused; responses carry `nosniff`
+      + `CSP sandbox`. A cross-origin iframe's cors and no-cors `fetch()` are
+      refused (Origin / Referer = the iframe's)
+- [ ] KNOWN, accepted class: a cross-origin iframe's plain
+      `<img src="tiny-media://proxy/?u=…">` DOES reach upstream. WebKitGTK
+      sends neither Origin nor Referer for it, so the check falls back to the
+      main frame's (trusted) origin. Same as page-origin's accepted no-cors
+      app:// loads: blind (no cookies, the proxy's SoupSession has no jar;
+      response tainted). The launcher can't tell it from the app's own
+      `file://` page, which also sends no Referer. Closing it needs
+      per-frame attribution WebKitGTK doesn't expose
+- [x] `FileSystemObserver` recursion works through the `openat(O_NOFOLLOW)` +
+      `/proc/self/fd` chain (above); the delivery script is origin-guarded
+      to `app://localhost` (seen in `watch_flush_cb`)
+- [x] IPC sockets: a root-owned listening socket (made via docker, mode 0777)
+      -> main mode exits "socket peer uid mismatch"; `--open` connects but
+      writes NOTHING (server read 0 bytes), then runs its 10 s app-start retry
+      and exits 1; a 120-char `sun_path` -> "invalid socket path". 16 MiB wire
+      cap: a 10 MB RET arrives, a 20 MB one closes the launcher ("wire line
+      exceeded 16777216 bytes") — same cap as macOS, so a backend result over
+      16 MiB now ends the app (Windows has no cap). EINTR loop: inspected only
+- [x] private temp dir: clipboard image, `thumbnail`, and (X11)
+      `captureScreen` PNGs are 0600 in a 0700
+      `$XDG_RUNTIME_DIR/tinyjs-<pid>-XXXXXX`; the dir is gone after a normal
+      quit and after SIGTERM
+- [x] X11 / CLI: hotkey `k` refused, `F9` alone and `ctrl+alt+k` accepted
+      (F13 has no keycode on this keymap, so it's "unknown key");
+      `keystroke('shift+F9')` ok; `playSound('<dir>/-v.oga')` plays,
+      `playSound('--help')` false; `say('--help')` and `spotlight('--version')`
+      don't treat them as options. Unmapped-modifier keystroke: inspected only
+      (would need a keymap edit)
+- [x] FIXED `.desktop` Exec escaping (`do_login` autostart AND bridge.js's
+      URL-scheme/file-type handler): `\"`, `\$`, `` \` `` were written
+      single-escaped, which GLib refuses ("value that cannot be interpreted"),
+      so with a `"` `$` `` ` `` or `\` in the app's path the entry never
+      launched. Now escaped for both layers; seen: a built app in
+      `` we"ird $HOME `x` %u\dir/ `` writes an entry GLib parses back to the
+      exact path, and `Gio.DesktopAppInfo.launch_uris` runs it with
+      `--open myapp://hi`. (A literal `%` still trips GLib's own executable
+      check, which is GLib's problem and needs a very odd path)
+- [x] navigation / downloads / flags: a slow `onNavigate` (2 s) on main-frame
+      http -> page stays put (denied); a prompt one -> navigates (control).
+      Download names: `../../escape.txt` -> `escape.txt`, `..\..\win.txt` ->
+      `win.txt`, BiDi / control chars -> `_` (WebKit) and stripped (ours),
+      leading dots stripped, `coll.txt` with 999 taken -> `coll-<hex>.txt`.
+      `TINYJS_DEBUG=open` opens an inspector, `0` / `false` don't.
+      `TINYJS_TEST_AUTODLG=ok`: dev auto-answers `confirm()` in 206 ms; a
+      built app leaves it up (9 s and counting), and its launcher doesn't even
+      see `TINYJS_DEBUG` / `TINYJS_TEST_AUTODLG`. Page `execCommand('paste')`
+      -> false; `navigator.clipboard.readText()` with no gesture ->
+      NotAllowedError
+- [x] PipeWire filters / balance / tap / sampler, through a fake backend
+      driving raw wire lines (so the launcher's own checks are tested, not
+      the bridge's): unknown labels, NaN, ±Infinity, a `"} evil {` label ->
+      no chain built; a valid chain builds, the app's WebKit stream is
+      `target.object`-routed to `tinyjs-eq-<pid>`; `AUDIOFILTERSET` retunes
+      in place (f0 1000 -> 2500 Hz in the node's Props), and NaN / 1e999 /
+      index 99 are ignored; balance 1 -> `[0, 1]`, NaN -> `[1, 1]`; clear
+      destroys both nodes and leaves no stream targeting them; tap app scope
+      creates `tinyjs-tap-<pid>`, delivers data, and stop destroys it; a
+      SIGKILLed launcher's orphan tap sink is swept by the next tap start;
+      sampler PLAY / SET / MASTER with NaN, Inf, 0, -5, 1e-320, 1e308 ->
+      launcher alive; a 70M-sample WAV -> "decoded audio exceeds limit" in
+      0.5 s; worst UI-thread GET round trip across all of it 18 ms; no
+      `tinyjs-*` nodes left after quit. `TINYJS_APP_ID='tinyjs.fake"} evil {
+      x=1'` -> streams named `tinyjs.fakeevilx1`, still routed
+- [x] x86_64 build (ubuntu:22.04 amd64 container, Rosetta): the fixed setup.sh
+      verifies and installs the genuine `tjs-linux-x86_64.gz`, compiles the
+      launcher, and both binaries pass the CI floor (GLIBC 2.35, GLIBCXX
+      3.4.30, CXXABI 1.3.13, all three optional libs, X86-64)
+- [ ] x86_64 live runs (everything above ran on arm64 only)
 - [ ] `.github/workflows/release.yml`: dry-run on a `release-test/**` branch to
       confirm scoped `permissions`, `persist-credentials: false`, and updated
       cache keys build and pass all smoke tests on Windows (x64+ARM64), Linux
-      (x64+ARM64), and macOS
+      (x64+ARM64), and macOS (needs a push; not run). setup.sh changed again,
+      so its `hashFiles('setup.sh')` cache key rolls over too
 
 ## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
 

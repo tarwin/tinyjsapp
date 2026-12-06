@@ -94,7 +94,8 @@ curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/$ASSET" "$URL"
 echo "==> verifying checksum"
 curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/checksums.txt" \
   "https://github.com/$REPO/releases/download/$VERSION/checksums.txt"
-WANT="$(awk -v f="$ASSET" '$2 == f && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1); exit }' "$TMP/checksums.txt")"
+# No {64} interval: mawk 1.3.4 20200120 (Ubuntu 22.04, Debian 12) has none.
+WANT="$(awk -v f="$ASSET" '$2 == f && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ { print tolower($1); exit }' "$TMP/checksums.txt")"
 if command -v shasum >/dev/null 2>&1; then
   GOT="$(shasum -a 256 "$TMP/$ASSET" | awk '{ print tolower($1) }')"
 else
