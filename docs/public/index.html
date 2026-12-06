@@ -188,9 +188,10 @@
   .ex-tab:hover span { color: var(--text); }
   .ex-tab.on { color: var(--accent); border-color: var(--accent); background: var(--wash); }
   .ex-tab.on span { color: var(--accent); }
-  html[data-ex="amp"] [data-ex-panel]:not([data-ex-panel="amp"]),
+  html[data-ex="tiny-tally"] [data-ex-panel]:not([data-ex-panel="tiny-tally"]),
+  html[data-ex="tiny-time"] [data-ex-panel]:not([data-ex-panel="tiny-time"]),
   html[data-ex="nib"] [data-ex-panel]:not([data-ex-panel="nib"]),
-  html[data-ex="platter"] [data-ex-panel]:not([data-ex-panel="platter"]),
+  html[data-ex="amp"] [data-ex-panel]:not([data-ex-panel="amp"]),
   html[data-ex="worldclock"] [data-ex-panel]:not([data-ex-panel="worldclock"]),
   html[data-ex="kitchen-sink"] [data-ex-panel]:not([data-ex-panel="kitchen-sink"]) {
     display: none !important;
@@ -512,43 +513,73 @@
     </div>
 
     <div class="ex-tabs" role="tablist" aria-label="example apps">
-      <button class="ex-tab" id="extab-amp" data-ex="amp" role="tab" aria-controls="expanel-amp" aria-selected="true" onclick="setExample('amp')">
-        <img src="images/amp-icon.png" alt="" width="22" height="22" loading="lazy"><span>amp</span></button>
+      <button class="ex-tab" id="extab-tiny-tally" data-ex="tiny-tally" role="tab" aria-controls="expanel-tiny-tally" aria-selected="true" onclick="setExample('tiny-tally')">
+        <img src="images/tiny-tally-icon.png" alt="" width="22" height="22" loading="lazy"><span>Tally</span></button>
+      <button class="ex-tab" id="extab-tiny-time" data-ex="tiny-time" role="tab" aria-controls="expanel-tiny-time" aria-selected="false" onclick="setExample('tiny-time')">
+        <img src="images/tiny-time-icon.png" alt="" width="22" height="22" loading="lazy"><span>Time</span></button>
       <button class="ex-tab" id="extab-nib" data-ex="nib" role="tab" aria-controls="expanel-nib" aria-selected="false" onclick="setExample('nib')">
         <img src="images/nib-icon.png" alt="" width="22" height="22" loading="lazy"><span>Nib</span></button>
-      <button class="ex-tab" id="extab-platter" data-ex="platter" role="tab" aria-controls="expanel-platter" aria-selected="false" onclick="setExample('platter')">
-        <img src="images/platter-icon.png" alt="" width="22" height="22" loading="lazy"><span>Platter</span></button>
+      <button class="ex-tab" id="extab-amp" data-ex="amp" role="tab" aria-controls="expanel-amp" aria-selected="false" onclick="setExample('amp')">
+        <img src="images/amp-icon.png" alt="" width="22" height="22" loading="lazy"><span>amp</span></button>
       <button class="ex-tab" id="extab-worldclock" data-ex="worldclock" role="tab" aria-controls="expanel-worldclock" aria-selected="false" onclick="setExample('worldclock')">
-        <img src="images/worldclock-icon.png" alt="" width="22" height="22" loading="lazy"><span>World Clock</span></button>
+        <img src="images/worldclock-icon.png" alt="" width="22" height="22" loading="lazy"><span>Clock</span></button>
       <button class="ex-tab" id="extab-kitchen-sink" data-ex="kitchen-sink" role="tab" aria-controls="expanel-kitchen-sink" aria-selected="false" onclick="setExample('kitchen-sink')">
-        <img src="images/kitchen-sink-icon.png" alt="" width="22" height="22" loading="lazy"><span>Tiny Deck</span></button>
+        <img src="images/kitchen-sink-icon.png" alt="" width="22" height="22" loading="lazy"><span>Deck</span></button>
     </div>
 
     <div class="shows">
-      <div class="show" data-ex-panel="amp" id="expanel-amp" role="tabpanel" aria-labelledby="extab-amp">
-        <a class="shot" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/amp">
-          <img src="images/amp.webp" alt="amp — player, playlist, EQ and a visualizer, each in its own window" width="1296" height="964" loading="lazy" decoding="async"></a>
+      <div class="show" data-ex-panel="tiny-tally" id="expanel-tiny-tally" role="tabpanel" aria-labelledby="extab-tiny-tally">
+        <a class="shot" href="https://apps.tarwin.art/tiny-tally/">
+          <img src="images/tiny-tally.webp" alt="Tally — a small business dashboard with bank balances, money owed and a twelve-month income chart" width="1440" height="900" loading="lazy" decoding="async"></a>
         <div class="show-body">
-          <b>amp</b> <i>— a Winamp for the desktop</i>
-          <p>Player, playlist, 10-band EQ and six visualizer engines, each pane
-          a real native window that snaps, docks and windowshades. Plus a
-          podcast deck and a fullscreen 80s hi-fi mode with VU needles and a
-          world-radio globe. Plays <b>mp3 · m4a/aac · flac · wav · aiff ·
-          caf · ogg/opus</b> — and, synthesized on the fly in-app, <b>MIDI</b>
-          (real SoundFont banks) and <b>tracker modules</b> (mod · s3m · xm ·
-          it, via the OpenMPT engine). A webview can't play any of those
-          last two; amp renders them itself.</p>
+          <b>Tally</b> <i>— the books for a small business, in one file</i>
+          <p>Transactions, bank reconciliation, invoices and quotes from your
+          own templates, bills, budgets, and the reports an accountant asks
+          for: profit &amp; loss, balance sheet, cash flow, and <b>GST, BAS and
+          Schedule C</b> figures for Australia, New Zealand and the US. Import
+          bank CSVs with rules that sort them, open several sets of books in
+          tabs and windows. Everything lives in <b>one <code style="font-size:13px">.tally</code>
+          file you own</b>, with no account and nothing in the cloud.
+          <a href="https://apps.tarwin.art/tiny-tally/docs/">User guide</a>.</p>
           <span class="show-dl">
-            <span class="lin" data-os-panel="mac">⬇ .dmg · 8.3 MB
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-macos-arm64.dmg">Apple Silicon</a>
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-macos-x86_64.dmg">Intel</a>
+            <span class="lin" data-os-panel="mac">⬇ .dmg · 4.8 MB
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-tally-v0.17.0/tiny-tally-0.17.0-macos-arm64.dmg">Apple Silicon</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-tally-v0.17.0/tiny-tally-0.17.0-macos-x86_64.dmg">Intel</a>
             </span>
-            <a data-os-panel="win" href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.2/amp-0.15.2-win.zip">⬇ .zip · 7.6 MB</a>
+            <a data-os-panel="win" href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-tally-v0.17.0/tiny-tally-0.17.0-win.zip">⬇ .zip · 4.2 MB</a>
             <span class="lin" data-os-panel="linux">⬇ .tar.gz
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-linux-x86_64.tar.gz">x86_64</a>
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-linux-arm64.tar.gz">arm64</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-tally-v0.17.0/tiny-tally-0.17.0-linux-x86_64.tar.gz">x86_64</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-tally-v0.17.0/tiny-tally-0.17.0-linux-arm64.tar.gz">arm64</a>
             </span>
-            <a class="src" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/amp">source ↗</a>
+            <a class="src" href="https://github.com/tarwin/tiny-tally">source ↗</a>
+          </span>
+        </div>
+      </div>
+
+      <div class="show" data-ex-panel="tiny-time" id="expanel-tiny-time" role="tabpanel" aria-labelledby="extab-tiny-time">
+        <a class="shot tall" href="https://apps.tarwin.art/tiny-time/">
+          <img src="images/tiny-time.webp" alt="Time — a menu-bar popover with the week strip, a running timer and today's entries" width="760" height="1040" loading="lazy" decoding="async"></a>
+        <div class="show-body">
+          <b>Time</b> <i>— a time tracker that lives in the menu bar</i>
+          <p>Start and stop a timer from the menu bar, or drop down the popover
+          to see your day and log time, and tear it off into its own window
+          when you want it to stay. Track <b>clients, projects and tasks</b>
+          with hourly rates, then open the dashboard for a weekly timesheet,
+          reports with charts, billing with each client's currency, tax and
+          terms, and CSV export. With no window open there's no web view
+          running at all: about <b>26 MB</b>. One SQLite file, no account.
+          <a href="https://apps.tarwin.art/tiny-time/docs/">User guide</a>.</p>
+          <span class="show-dl">
+            <span class="lin" data-os-panel="mac">⬇ .dmg · 4.9 MB
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-time-v0.6.0/tiny-time-0.6.0-macos-arm64.dmg">Apple Silicon</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-time-v0.6.0/tiny-time-0.6.0-macos-x86_64.dmg">Intel</a>
+            </span>
+            <a data-os-panel="win" href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-time-v0.6.0/tiny-time-0.6.0-win.zip">⬇ .zip · 3.7 MB</a>
+            <span class="lin" data-os-panel="linux">⬇ .tar.gz
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-time-v0.6.0/tiny-time-0.6.0-linux-x86_64.tar.gz">x86_64</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/tiny-time-v0.6.0/tiny-time-0.6.0-linux-arm64.tar.gz">arm64</a>
+            </span>
+            <a class="src" href="https://github.com/tarwin/tiny-time">source ↗</a>
           </span>
         </div>
       </div>
@@ -577,29 +608,30 @@
         </div>
       </div>
 
-      <div class="show" data-ex-panel="platter" id="expanel-platter" role="tabpanel" aria-labelledby="extab-platter">
-        <a class="shot" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/platter">
-          <img src="images/platter.webp" alt="Platter — an album spinning, with its cover art and side listing" width="1180" height="760" loading="lazy" decoding="async"></a>
+      <div class="show" data-ex-panel="amp" id="expanel-amp" role="tabpanel" aria-labelledby="extab-amp">
+        <a class="shot" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/amp">
+          <img src="images/amp.webp" alt="amp — player, playlist, EQ and a visualizer, each in its own window" width="1296" height="964" loading="lazy" decoding="async"></a>
         <div class="show-body">
-          <b>Platter</b> <i>— a record player, not a music player</i>
-          <p>Albums, one side at a time, and deliberately slow. Point it at a
-          music folder and the scanner reads it the way a person would:
-          <code style="font-size:13px">Artist/Album/</code> trees, year
-          prefixes stripped, <b>CD1</b>/<b>CD2</b> merged back into one LP,
-          an artist's strays filed as <i>Singles</i>. No library to commit to
-          — it ships with a sample record to spin, and connects Spotify if
-          you'd rather bring your own.</p>
+          <b>amp</b> <i>— a Winamp for the desktop</i>
+          <p>Player, playlist, 10-band EQ and six visualizer engines, each pane
+          a real native window that snaps, docks and windowshades. Plus a
+          podcast deck and a fullscreen 80s hi-fi mode with VU needles and a
+          world-radio globe. Plays <b>mp3 · m4a/aac · flac · wav · aiff ·
+          caf · ogg/opus</b> — and, synthesized on the fly in-app, <b>MIDI</b>
+          (real SoundFont banks) and <b>tracker modules</b> (mod · s3m · xm ·
+          it, via the OpenMPT engine). A webview can't play any of those
+          last two; amp renders them itself.</p>
           <span class="show-dl">
-            <span class="lin" data-os-panel="mac">⬇ .dmg · 6.0 MB
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/platter-v0.4.0/platter-0.4.0.dmg">Apple Silicon</a>
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/platter-v0.4.0/platter-0.4.0-macos-x86_64.dmg">Intel</a>
+            <span class="lin" data-os-panel="mac">⬇ .dmg · 8.3 MB
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-macos-arm64.dmg">Apple Silicon</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-macos-x86_64.dmg">Intel</a>
             </span>
-            <a data-os-panel="win" href="https://github.com/tarwin/tinyjsapp-examples/releases/download/platter-v0.4.1/platter-0.4.1-win.zip">⬇ .zip · 5.2 MB</a>
+            <a data-os-panel="win" href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.2/amp-0.15.2-win.zip">⬇ .zip · 7.6 MB</a>
             <span class="lin" data-os-panel="linux">⬇ .tar.gz
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/platter-v0.4.0/platter-0.4.0-linux-x86_64.tar.gz">x86_64</a>
-              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/platter-v0.4.0/platter-0.4.0-linux-arm64.tar.gz">arm64</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-linux-x86_64.tar.gz">x86_64</a>
+              <a href="https://github.com/tarwin/tinyjsapp-examples/releases/download/amp-v0.15.1/amp-0.15.1-linux-arm64.tar.gz">arm64</a>
             </span>
-            <a class="src" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/platter">source ↗</a>
+            <a class="src" href="https://github.com/tarwin/tinyjsapp-examples/tree/main/amp">source ↗</a>
           </span>
         </div>
       </div>
@@ -964,7 +996,7 @@ function copyCmd(btn) {
   // An unknown/absent value falls back to the first tab rather than leaving
   // every panel up (the no-JS state) — a returning reader whose saved example
   // has since been renamed would otherwise get the tall page back.
-  if (!document.querySelector('[data-ex-panel="' + ex + '"]')) ex = 'amp';
+  if (!document.querySelector('[data-ex-panel="' + ex + '"]')) ex = 'tiny-tally';
   setExample(ex);
 })();
 </script>
