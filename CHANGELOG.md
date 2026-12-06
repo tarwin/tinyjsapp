@@ -4,6 +4,70 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## 0.81.0 — 2026-12-06
+
+Security hardening across the runtime, the three launchers, the CLI, the
+installers and the release workflow, from a full review. Verified on macOS,
+Windows and Linux (TODO-verify.md lists every check).
+
+- **Breaking: a slow `onNavigate` now blocks the navigation.** Once a
+  backend exports `onNavigate`, an ask it hasn't answered after about
+  400 ms is denied, for `http(s)` as for every other scheme. Before, a slow
+  answer let an `http(s)` load go ahead. Without an `onNavigate`, `http(s)`
+  loads are unchanged. Docs:
+  [site wrappers](https://tinyjs.app/docs/site-wrappers#navigation).
+- **Breaking (Windows): a project whose path contains `& % ! ^ " < > |`
+  can't build a TypeScript backend.** The CLI refuses to hand such a path
+  to esbuild/npm through `cmd`, where those characters are not safe.
+- **Calls from a page carry the origin the launcher saw, nothing else.**
+  On Windows a page could post a message shaped to look like it came from
+  another origin; every window, main and secondary, now goes through the
+  same check, and a page can't add an origin of its own.
+- **Remote `"url"` wrappers ask before every download** (`TINYJS_DOWNLOADS`
+  defaults to `ask` for them).
+- **`popups: "window"` popups get no `tiny` client.** A third-party page
+  opened that way can't reach `window.tiny` or receive the app's events.
+- **Local files from `app://`:** `/__tiny/file/` refuses anything outside
+  `readAccess`, including UNC, device (`\\?\`, `\\.\`) and alternate-data-
+  stream paths on Windows, and serves what it does allow with `nosniff` and
+  a sandboxing CSP. The same headers go on the Linux media proxy, which now
+  refuses `file://` targets and cross-origin frames.
+- **`tiny.files`:** Windows device names (`CON`, `COM1`, `LPT¹`…) are
+  refused, a window can hold at most 256 open handles, a file can't be moved
+  while it is open for writing, and deep `mkdir` chains are capped.
+- **Windows:** `search:` links are blocked in `shell.open` like
+  `search-ms:`; the clipboard-read permission is granted only to the app's
+  own pages (third-party windows still prompt); `WebView2Loader.dll` is
+  never loaded from the app or working folder; the single-instance pipe
+  refuses a pipe held by another user; `WebView2.h` is checksum-pinned in
+  `setup.ps1`.
+- **Linux:** clipboard images, thumbnails and screen captures are written
+  to a private temp folder (0700, files 0600) that is removed on quit; the
+  IPC socket refuses a socket owned by someone else; hotkeys, `playSound`,
+  `say` and `spotlight` refuse arguments that look like options. One
+  message between backend and launcher is capped at 16 MiB, as on macOS:
+  a bigger backend result now ends the app, so pass large data as a file.
+- **Linux: autostart and URL-scheme entries launch from any folder.** An
+  app whose path contained `"`, `$`, `` ` `` or `\` wrote a `.desktop`
+  entry GLib couldn't read, so login items and `myapp://` links never
+  started it.
+- **macOS updates check the signer.** A Developer ID signed app only
+  accepts an update signed by the same Team ID for the same bundle ID.
+- **`tinyjs build` / `publish`:** `name`, `title` and `backend` can't be
+  options or reach outside the project, symlinks in `src/` are refused,
+  `.env` and `.npmrc` are left out of root-backend builds, and built apps
+  always run with `isDev: false`.
+- **Installers:** `install` and `install.ps1` reject an unsafe
+  `TINYJS_VERSION` or `TINYJS_HOME` (`/`, your home folder, a git repo, or
+  on Windows a relative path) before downloading anything, and
+  `install.ps1` no longer reads `TINYJS_INSTALL_ZIP`.
+- **Fix: `install` and `setup.sh` on Ubuntu 22.04 and Debian 12.** Their
+  default awk (mawk) made every genuine download fail the checksum check;
+  `setup.sh` then died instead of building tjs from source.
+- **Release builds:** the workflow runs with read-only permissions except
+  for the publish step, and tagged builds compile tjs fresh instead of
+  using a cache.
+
 ## 0.80.0 — 2026-12-04
 
 - **`tiny.files`: the browser's File System API, on real files** (#128).
