@@ -26,9 +26,32 @@ public func tiny_ai_available() -> Int32 {
 
 // Blocking generate. prompt + optional instructions (system prompt) in;
 // returns the completion (caller frees), or NULL with *errOut set on failure.
+private final class TinyResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  var out: String?
+  var err: String?
+  func setOut(_ v: String) { lock.lock(); out = v; lock.unlock() }
+  func setErr(_ v: String) { lock.lock(); err = v; lock.unlock() }
+  func take() -> (String?, String?) { lock.lock(); defer { lock.unlock() }; return (out, err) }
+}
+
+final class TinyCallBudget: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+  private let limit: Int
+  init(_ limit: Int) { self.limit = limit }
+  func tryTake() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if count >= limit { return false }
+    count += 1
+    return true
+  }
+}
+
 @_cdecl("tiny_ai_generate")
 public func tiny_ai_generate(
-  _ prompt: UnsafePointer<CChar>,
+  _ prompt: UnsafePointer<CChar>?,
   _ instructions: UnsafePointer<CChar>?,
   _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutablePointer<CChar>? {
@@ -36,25 +59,33 @@ public func tiny_ai_generate(
     errOut?.pointee = strdup("needs macOS 26")
     return nil
   }
+  guard let prompt else {
+    errOut?.pointee = strdup("missing prompt")
+    return nil
+  }
   let p = String(cString: prompt)
   let instr = instructions.map { String(cString: $0) }
 
   let sem = DispatchSemaphore(value: 0)
-  var out: String?
-  var err: String?
-  Task {
+  let box = TinyResultBox()
+  let task = Task {
     do {
       let session = instr.map { LanguageModelSession(instructions: $0) }
         ?? LanguageModelSession()
       let response = try await session.respond(to: p)
-      out = response.content
+      box.setOut(response.content)
     } catch {
-      err = String(describing: error)
+      box.setErr(error.localizedDescription)
     }
     sem.signal()
   }
-  sem.wait()
+  if sem.wait(timeout: .now() + 120) == .timedOut {
+    task.cancel()
+    errOut?.pointee = strdup("generation timed out")
+    return nil
+  }
 
+  let (out, err) = box.take()
   if let out { return strdup(out) }
   errOut?.pointee = strdup(err ?? "generation failed")
   return nil
@@ -78,9 +109,11 @@ struct TinyDynamicTool: Tool {
   var description: String
   var parameters: GenerationSchema
   var invoke: @Sendable (String, String) -> String    // (name, argsJson) -> result
+  var budget: TinyCallBudget
 
   func call(arguments: GeneratedContent) async throws -> String {
-    let payload = String(describing: arguments)
+    guard budget.tryTake() else { return "{\"error\":\"tool call limit reached\"}" }
+    let payload = arguments.jsonString
     let toolName = name
     let fn = invoke
     return await withCheckedContinuation { cont in
@@ -104,18 +137,19 @@ private func nodeFor(_ type: String) -> DynamicGenerationSchema {
 
 @available(macOS 26.0, *)
 private func toolsFrom(_ json: String,
+                       _ budget: TinyCallBudget,
                        _ invoke: @escaping @Sendable (String, String) -> String)
     -> [any Tool] {
   guard let data = json.data(using: .utf8),
         let specs = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
   else { return [] }
   var tools: [any Tool] = []
-  for spec in specs {
+  for spec in specs.prefix(32) {
     guard let name = spec["name"] as? String else { continue }
     let desc = spec["description"] as? String ?? name
     let props = spec["parameters"] as? [String: Any] ?? [:]
     var fields: [DynamicGenerationSchema.Property] = []
-    for (key, raw) in props {
+    for (key, raw) in props.prefix(32) {
       let info = raw as? [String: Any] ?? ["type": raw]
       let type = info["type"] as? String ?? "string"
       fields.append(DynamicGenerationSchema.Property(
@@ -127,7 +161,7 @@ private func toolsFrom(_ json: String,
                                        properties: fields)
     guard let built = try? GenerationSchema(root: root, dependencies: []) else { continue }
     tools.append(TinyDynamicTool(name: name, description: desc,
-                                 parameters: built, invoke: invoke))
+                                 parameters: built, invoke: invoke, budget: budget))
   }
   return tools
 }
@@ -137,14 +171,18 @@ private func toolsFrom(_ json: String,
 // caller frees, or NULL for "no result".
 @_cdecl("tiny_ai_generate_tools")
 public func tiny_ai_generate_tools(
-  _ prompt: UnsafePointer<CChar>,
+  _ prompt: UnsafePointer<CChar>?,
   _ instructions: UnsafePointer<CChar>?,
   _ toolsJson: UnsafePointer<CChar>?,
-  _ invoke: @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?,
+  _ invoke: (@convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?)?,
   _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutablePointer<CChar>? {
   guard #available(macOS 26.0, *) else {
     errOut?.pointee = strdup("needs macOS 26")
+    return nil
+  }
+  guard let prompt, let invoke else {
+    errOut?.pointee = strdup("missing prompt or tool callback")
     return nil
   }
   let p = String(cString: prompt)
@@ -157,26 +195,31 @@ public func tiny_ai_generate_tools(
     free(raw)
     return out
   }
-  let tools = toolsFrom(specs, bridge)
+  let budget = TinyCallBudget(32)
+  let tools = toolsFrom(specs, budget, bridge)
 
   let sem = DispatchSemaphore(value: 0)
-  var out: String?
-  var err: String?
-  Task {
+  let box = TinyResultBox()
+  let task = Task {
     do {
       let session = tools.isEmpty
         ? (instr.map { LanguageModelSession(instructions: $0) } ?? LanguageModelSession())
         : (instr.map { LanguageModelSession(tools: tools, instructions: $0) }
            ?? LanguageModelSession(tools: tools))
       let response = try await session.respond(to: p)
-      out = response.content
+      box.setOut(response.content)
     } catch {
-      err = String(describing: error)
+      box.setErr(error.localizedDescription)
     }
     sem.signal()
   }
-  sem.wait()
+  if sem.wait(timeout: .now() + 120) == .timedOut {
+    task.cancel()
+    errOut?.pointee = strdup("generation timed out")
+    return nil
+  }
 
+  let (out, err) = box.take()
   if let out { return strdup(out) }
   errOut?.pointee = strdup(err ?? "generation failed")
   return nil

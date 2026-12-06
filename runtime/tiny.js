@@ -17,7 +17,7 @@
   };
   // tiny.clipboard.onChange starts a watch only if this page hasn't one.
   let clipWatching = false;
-  const handlers = {};
+  const handlers = Object.create(null);
   // tiny.app.onBeforeQuit handlers, and the answer to the bridge's ask:
   // ack at once (the bridge counts an unacked ask as "page gone" after 2s),
   // then run them in order; the first false cancels the quit. A handler
@@ -1087,7 +1087,7 @@
     // must not make forEach skip the next one. And one handler's mistake must
     // not silence the rest (the backend's fire() works the same way): report
     // it as an uncaught error — it still shows in the console — and go on.
-    (handlers[msg.event] || []).slice().forEach((fn) => {
+    (Object.hasOwn(handlers, msg.event) ? handlers[msg.event] : []).slice().forEach((fn) => {
       try { fn(msg.data); }
       catch (e) {
         if (typeof reportError === 'function') reportError(e);
@@ -1377,7 +1377,12 @@
   // so Web Audio can tap them (the server answers ACAO app://localhost).
   (() => {
     let base = null;
-    try { if (location.protocol === 'app:') base = window.__TINY_MEDIA_BASE || null; } catch {}
+    try {
+      if (location.protocol === 'app:') {
+        base = window.__TINY_MEDIA_BASE || null;
+        try { delete window.__TINY_MEDIA_BASE; } catch {}
+      }
+    } catch {}
     if (!base) return;
     const isMedia = (el) => el instanceof HTMLMediaElement || el instanceof HTMLSourceElement;
     const toLoopback = (v) => {

@@ -161,7 +161,7 @@ const __tinyFilesMake = (call) => {
     addEventListener('message', (e) => {
       if (chan || !plain(e.data)) return;
       if (e.data.__tinyFiles === 1) { if (e.data.ch) useChan(e.data.ch); return; }
-      for (const k in e.data) {
+      for (const k of Object.keys(e.data)) {
         const v = e.data[k];
         if (plain(v) && v.__tinyFiles === 1 && v.ch) { useChan(v.ch); return; }
       }
@@ -296,7 +296,10 @@ const __tinyFilesMake = (call) => {
     mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', pdf: 'application/pdf',
     zip: 'application/zip', wasm: 'application/wasm',
   };
-  const mime = (name) => MIME[(/\.([^.]+)$/.exec(name)?.[1] || '').toLowerCase()] || '';
+  const mime = (name) => {
+    const ext = (/\.([^.]+)$/.exec(name)?.[1] || '').toLowerCase();
+    return Object.hasOwn(MIME, ext) ? MIME[ext] : '';
+  };
 
   const H = Symbol('tiny.files.handle');
   const mk = (s) => (s.kind === 'directory' ? new FileSystemDirectoryHandle(s) : new FileSystemFileHandle(s));

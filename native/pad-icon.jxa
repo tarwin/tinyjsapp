@@ -5,9 +5,19 @@
 ObjC.import('Cocoa');
 
 function run(argv) {
+  if (!argv || argv.length < 1 || !argv[0]) {
+    throw new Error('usage: pad-icon.jxa <png-path>');
+  }
   const path = argv[0];
-  const src = $.NSImage.alloc.initWithContentsOfFile(path);
-  if (src.isNil()) return 'no image at ' + path;
+  const raw = $.NSData.dataWithContentsOfFile(path);
+  if (raw.isNil()) throw new Error('no image at ' + path);
+  const srcRep = $.NSBitmapImageRep.imageRepWithData(raw);
+  if (srcRep.isNil() || srcRep.pixelsWide <= 0 || srcRep.pixelsHigh <= 0 ||
+      srcRep.pixelsWide > 8192 || srcRep.pixelsHigh > 8192) {
+    throw new Error('not a valid raster image: ' + path);
+  }
+  const src = $.NSImage.alloc.initWithSize($.NSMakeSize(srcRep.pixelsWide, srcRep.pixelsHigh));
+  src.addRepresentation(srcRep);
 
   const S = 1024;
   const img = $.NSImage.alloc.initWithSize($.NSMakeSize(S, S));
@@ -24,6 +34,8 @@ function run(argv) {
   const tiff = img.TIFFRepresentation;
   const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-  png.writeToFileAtomically(path, true);
+  if (!png.writeToFileAtomically(path, true)) {
+    throw new Error('failed to write ' + path);
+  }
   return 'padded ' + path;
 }

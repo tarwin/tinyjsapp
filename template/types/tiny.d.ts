@@ -2006,8 +2006,8 @@ declare type TinyApiHandler = (
 /** 'navigate' page event / onNavigate backend hook (all three platforms).
  *  kind 'policy' reaches only the backend hook, for main-frame http(s)
  *  navigations before they run: return 'deny' or 'external' (hand the URL to
- *  the real browser) to stop them; anything else — or answering slower than
- *  ~400ms — allows. It also fires for any other URL scheme (mailto:,
+ *  the real browser) to stop them; anything else allows. Answering slower
+ *  than ~400ms denies (fails closed). It also fires for any other URL scheme (mailto:,
  *  someapp://…) in ANY frame; the webview never loads those, and only
  *  'external' hands them to the OS. No answer denies. isMainFrame is null
  *  where the engine can't tell (other schemes on Linux and Windows). The

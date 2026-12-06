@@ -81,10 +81,20 @@ export function winArch() {
   })());
 }
 
-function assertSafeUrl(u, what) {
+function assertSafeUrl(u, what, { allowHttpLocal = true } = {}) {
   const s = String(u ?? '');
-  if (/^https:\/\//i.test(s)) return;
-  if (/^http:\/\/(127\.0\.0\.1|localhost)([:/]|$)/i.test(s)) return; // local testing
+  let parsed;
+  try { parsed = new URL(s); } catch {
+    throw new Error(what + ' must be https:// (got ' + (s || 'nothing') + ')');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(what + ' must not contain URL credentials');
+  }
+  if (parsed.protocol === 'https:') return;
+  if (allowHttpLocal && parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+    return; // local testing
+  }
   throw new Error(what + ' must be https:// (got ' + (s || 'nothing') + ')');
 }
 
@@ -92,14 +102,18 @@ function assertSafeUrl(u, what) {
 // assertSafeUrl. Checking only where it ended (res.url) let https → http →
 // https through: a network attacker on the plain-http hop could send the
 // app to a manifest of their choosing — the sha256 protects the archive only
-// if the manifest that names it wasn't swapped.
+// if the manifest that names it wasn't swapped. Once a request starts on
+// https://, redirects may never downgrade to http://localhost either.
 async function fetchEveryHopSafe(url, what, init = {}) {
   let u = String(url ?? '');
+  let allowHttpLocal = true;
   for (let hop = 0; ; hop++) {
-    assertSafeUrl(u, hop ? what + ' (after redirect)' : what);
+    assertSafeUrl(u, hop ? what + ' (after redirect)' : what, { allowHttpLocal });
+    if (hop === 0 && new URL(u).protocol === 'https:') allowHttpLocal = false;
     const res = await fetch(u, { ...init, redirect: 'manual' });
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
     if (!loc) return res;
+    try { res.body?.cancel(); } catch {}
     if (hop >= 20) throw new Error(what + ': too many redirects');
     u = new URL(loc, u).href;
   }
@@ -179,13 +193,26 @@ async function runCapture(argv, which = 'stdout') {
   return { ok: st.exit_status === 0 && !st.term_signal, out };
 }
 
-// The Apple Team ID the bundle is signed with, or null for ad-hoc/unsigned.
-// (codesign -dvv prints to stderr.)
-async function teamIdentifier(bundle) {
-  const { ok, out } = await runCapture(['codesign', '-dvv', bundle], 'stderr');
-  if (!ok) return null;
-  const m = /^TeamIdentifier=(.+)$/m.exec(out);
-  return m && m[1] !== 'not set' ? m[1].trim() : null;
+// The Apple Team ID and Bundle Identifier the bundle is signed with.
+// Read from the LAST matching TeamIdentifier= line (never the first, since
+// Executable= and Identifier= appear before TeamIdentifier= in codesign -dvv
+// stderr and a newline in an ad-hoc bundle name or Identifier could inject a
+// fake TeamIdentifier= line ahead of TeamIdentifier=not set).
+async function codesignInfo(bundle) {
+  const { ok, out } = await runCapture(['/usr/bin/codesign', '-dvv', '--', bundle], 'stderr');
+  if (!ok) return { team: null, identifier: null };
+  let team = null;
+  let identifier = null;
+  for (const line of out.split(/\r?\n/)) {
+    if (line.startsWith('TeamIdentifier=')) {
+      const v = line.slice('TeamIdentifier='.length).trim();
+      team = /^[A-Z0-9]{10}$/.test(v) ? v : null;
+    } else if (identifier === null && line.startsWith('Identifier=')) {
+      const v = line.slice('Identifier='.length).trim();
+      if (/^[A-Za-z0-9._-]+$/.test(v)) identifier = v;
+    }
+  }
+  return { team, identifier };
 }
 
 // WebCrypto everywhere — no shasum spawn, identical on macOS and Windows.
@@ -235,7 +262,7 @@ async function portableBundleInit() {
   }
 }
 
-export async function checkForUpdate({ url, version, publicKey }) {
+export async function checkForUpdate({ url, version, publicKey, appId = null }) {
   // Copy the pinned key list before any await, so it can't change mid-check.
   const pin = pinnedKeys(publicKey);
   if (!url) throw new Error('no update url configured (tinyjs.json "update": { "url": … })');
@@ -243,6 +270,11 @@ export async function checkForUpdate({ url, version, publicKey }) {
   if (!res.ok) throw new Error('update check failed: HTTP ' + res.status);
   const response = await res.json();
   const manifest = pin ? await verifyManifest(response, pin) : response;
+  // Cross-app substitution defense: when a signed manifest carries appId and
+  // the running app knows its id, they must match.
+  if (pin && appId && manifest.appId != null && manifest.appId !== appId) {
+    throw new Error('update manifest is for a different app (' + String(manifest.appId) + ' ≠ ' + appId + ')');
+  }
   // Optional signed expiry (`tinyjs publish --expires`): past it, a host
   // replaying this manifest gets refused. Unsigned apps ignore it — anyone
   // who can edit their manifest can edit the date.
@@ -320,24 +352,17 @@ export async function checkForUpdate({ url, version, publicKey }) {
 // Downloads, verifies, swaps the bundle. Returns the bundle path on success;
 // the caller is expected to relaunch() + quit. Throws with a human-readable
 // reason on any failure (the running app is untouched or rolled back).
-export async function installUpdate({ url, version, manifest, publicKey }) {
+export async function installUpdate({ url, version, manifest, publicKey, appId = null }) {
   // A check result is mutable/untrusted. Fetch and authenticate again for
   // signed installs, even when the caller supplies a manifest. Parameters
   // (especially the baked key) are captured by value before any await.
   const pin = pinnedKeys(publicKey);
   if (pin) {
-    const checked = await checkForUpdate({ url, version, publicKey: pin });
+    const checked = await checkForUpdate({ url, version, publicKey: pin, appId });
     if (!checked.available) throw new Error('no newer signed update available for this platform');
     manifest = checked.manifest;
   } else if (!manifest) {
-    // Unsigned installs get the same rule: install only what check() calls
-    // an update for THIS OS and CPU. checkForUpdate answers available:false
-    // with the manifest's top-level url still in place when there's no entry
-    // for this platform or nothing newer — installing that put an
-    // arm64-only build on an Intel Mac, or the mac zip over a Windows arm64
-    // install (whose swap then pruned resources/ and executables/), and
-    // reinstalled or downgraded when nothing was newer.
-    const checked = await checkForUpdate({ url, version });
+    const checked = await checkForUpdate({ url, version, appId });
     if (!checked.available) throw new Error('no newer update available for this platform');
     manifest = checked.manifest;
   }
@@ -360,7 +385,7 @@ export async function installUpdate({ url, version, manifest, publicKey }) {
   const tmp = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-update-XXXXXX');
   const rmrf = (p) => IS_WIN
     ? tjs.remove(p, { recursive: true }).then(() => true, () => false)
-    : runOk(['rm', '-rf', p]);
+    : runOk(['/bin/rm', '-rf', '--', p]);
   try {
     const zipPath = tmp + '/update.zip';
     await tjs.writeFile(zipPath, data);
@@ -380,15 +405,17 @@ export async function installUpdate({ url, version, manifest, publicKey }) {
       ? await runOk([...winTar, WIN_TAR, '-xf', zipPath, '-C', tmp + '/x'])
       : IS_LINUX
       ? await runOk(['tar', '-xzf', zipPath, '-C', tmp + '/x'])
-      : await runOk(['ditto', '-x', '-k', zipPath, tmp + '/x']);
+      : await runOk(['/usr/bin/ditto', '-x', '-k', '--', zipPath, tmp + '/x']);
     if (!extractOk) throw new Error('could not extract the update archive');
 
     // The archive holds one top-level entry: MyApp.app (macOS) or a folder
-    // with the compiled backend + launcher (Windows/Linux).
+    // with the compiled backend + launcher (Windows/Linux). Reject symlinks,
+    // non-directories, and names containing control chars or separators.
     let newApp = null;
     const iter = await tjs.readDir(tmp + '/x');
     for await (const e of iter) {
-      if ((IS_WIN || IS_LINUX) ? e.isDirectory : e.name.endsWith('.app')) {
+      if (e.isSymbolicLink || !e.isDirectory || /[\x00-\x1f\x7f/\\]/.test(e.name)) continue;
+      if ((IS_WIN || IS_LINUX) ? true : e.name.endsWith('.app')) {
         newApp = tmp + '/x/' + e.name;
         break;
       }
@@ -398,17 +425,20 @@ export async function installUpdate({ url, version, manifest, publicKey }) {
     if (!IS_WIN && !IS_LINUX) {
       // Integrity check: the bundle's own seal must verify (ad-hoc or real
       // identity alike). A tampered or truncated download fails here.
-      if (!(await runOk(['codesign', '--verify', '--strict', '--deep', newApp]))) {
+      if (!(await runOk(['/usr/bin/codesign', '--verify', '--strict', '--deep', '--', newApp]))) {
         throw new Error('code signature verification failed on the update');
       }
-      // Identity pinning: when the running app is signed with a real identity,
-      // the update must come from the same Apple Team.
-      const currentTeam = await teamIdentifier(bundle);
+      // Identity pinning: when the running app is signed with a real Apple
+      // Developer ID, enforce a designated requirement matching both Team ID
+      // and bundle identifier so an ad-hoc bundle or a different app cannot
+      // slip past codesign -dvv parsing.
+      const { team: currentTeam, identifier: currentId } = await codesignInfo(bundle);
       if (currentTeam) {
-        const newTeam = await teamIdentifier(newApp);
-        if (newTeam !== currentTeam) {
-          throw new Error('update is signed by a different team (' +
-                          (newTeam ?? 'ad-hoc') + ' ≠ ' + currentTeam + ') — refusing to install');
+        const req = currentId
+          ? `anchor apple generic and certificate leaf[subject.OU] = "${currentTeam}" and identifier "${currentId}"`
+          : `anchor apple generic and certificate leaf[subject.OU] = "${currentTeam}"`;
+        if (!(await runOk(['/usr/bin/codesign', '--verify', '--strict', '--deep', '-R=' + req, '--', newApp]))) {
+          throw new Error('update signature does not match this app\'s Apple Team / bundle identity — refusing to install');
         }
       }
     }
@@ -472,7 +502,7 @@ async function copyTree(src, dst) {
 // stranding the real app at .update-backup.
 // `rename` is injectable so test/update-swap can force the copy path.
 export async function swapBundle(newApp, bundle, { rename = tjs.rename } = {}) {
-  const rmrf = (p) => runOk(['rm', '-rf', p]);
+  const rmrf = (p) => runOk(['/bin/rm', '-rf', '--', p]);
   const staged = bundle + '.update-new';
   const backup = bundle + '.update-backup';
   await rmrf(staged);
@@ -689,5 +719,5 @@ export function relaunch(bundle) {
               { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
     return;
   }
-  tjs.spawn(['open', '-n', bundle], { stdout: 'ignore', stderr: 'ignore' });
+  tjs.spawn(['/usr/bin/open', '-n', '--', bundle], { stdout: 'ignore', stderr: 'ignore' });
 }

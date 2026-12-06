@@ -8,6 +8,318 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## Security hardening pass (`feat/security-review-neon`, 2026-12-06)
+
+Full security review and defensive fixes across `runtime/` (`bridge.js`,
+`tiny.js`, `tiny-files.js`, `update.js`), `native/tiny_files*.h`, all three
+native launchers + vendored WebView headers, `native/tiny_ai.swift`,
+`native/*.jxa`, `cli.js`, `tinyjs`, `setup.sh`, `setup.ps1`,
+`docs/public/install*`, and `.github/workflows/{release,site}.yml`.
+
+macOS arm64, 2026-12-06 (seen):
+- [x] `./setup.sh` compiles `native/launcher-macos` + `native/tiny_ai.swift`
+      (FoundationModels enabled) with zero errors
+- [x] headless unit suites PASS: `test/api-gate`, `test/audio-filter-rows`,
+      `test/capabilities`, `test/config-schema/coverage.py`, `test/event-gate`,
+      `test/linux-mime`, `test/shell-open-gate`, `test/signed-updates/runtime-check.js`,
+      `test/update-win-arch`
+- [x] live macOS + loopback suites PASS: `test/update-fetch --quick`,
+      `test/update-redirects`, `test/update-versions`, `test/update-install-check`,
+      `test/signed-updates/check.py` (real signed publish -> verified bundle swap
+      -> relaunched 2.0.0), `test/resources/check.py`, `test/extras/check.py`,
+      `test/executables/check.py`
+- [x] `native/tiny_files.h` compiled and exercised under ASan+UBSan: single-file
+      `move` while siloed writable open returns `ELOCKED`, `read` with `at + len`
+      overflow clamps cleanly, concurrent double-`close` allows only one winner,
+      `truncate` respects exclusive lock, `url_open` returns real leaf name,
+      concurrent `move` + `stat` race-free with immutable `Grant` snapshots,
+      `mkdir` depth cap (>128 segments), 256 per-window open handle cap (`EMFILE`)
+- [x] macOS `.app` bundle-mode probe: launching `Contents/MacOS/<app>` with
+      `argc >= 3`, hostile `TINYJS_SOCKET`, `TINYJS_DEBUG=1`, and `TINYJS_INJECT`
+      still enters bundle mode and never connects to an attacker socket
+- [x] `cli.js` validation checks: rejects bad `name` (option-like / traversal),
+      bad `title`, traversal `backend`, symlinks inside `src/`, excludes `.env`
+      and `.npmrc` from root-backend builds, bakes `isDev: false` into built
+      `entry.js`, stamps `appId` into `cmdPublish` manifests
+- [x] `docs/public/install` negative probes: rejects path-traversal
+      `TINYJS_VERSION` and unsafe `TINYJS_HOME` (`/` and `$HOME`) before any
+      network request
+- [x] macOS Developer ID signed update pinning (caught and fixed `-R` vs `-R=`
+      in `runtime/update.js`): built real Developer ID signed `.app` bundles and
+      verified `codesign --verify --strict --deep -R='anchor apple generic and
+      certificate leaf[subject.OU] = "<team>" and identifier "<id>"'` passes for
+      matching Team + bundle ID, and rejects different bundle ID (same team),
+      wrong Team ID, and ad-hoc bundles
+- [x] macOS live UI and behavior checks: `test/page-origin/app` (29 PASS, 0 FAIL),
+      `test/files/app` main phase (109 PASS, 0 FAIL), `popups: "window"` does not
+      expose `window.tiny`/`window.__invoke` or receive `EVAL@*`, `NAVHOOK 1`
+      fails closed (denies) on slow `onNavigate` timeout, remote `"url"` wrappers
+      default `TINYJS_DOWNLOADS=ask`, and `app://` `/__tiny/file//etc/hosts` is
+      refused when `readAccess` is unset
+
+Windows (ARM64 laptop, x64 launcher via MinGW g++; Windows PowerShell 5.1), 2026-12-06 (seen):
+- [x] `native/launcher-win.cc` DID NOT COMPILE on this branch (`origin_from_uri`
+      used in `DropMsgHandler` before its forward declaration) - fixed, builds
+      clean with MinGW-w64 g++ 16.1 (x64)
+- [x] `setup.ps1` on Windows PowerShell 5.1 from a clean copy: ARM64
+      `tjs-windows-arm64.zip` passed `checksums.txt` (and is AA64), WebView2 header
+      fetched, no `tjs-arm64-*`/`webview2-*`/`txiki-*` left in `%TEMP%`, bad
+      `TINYJS_TJS_RELEASE` (`../../evil`) rejected before any download
+- [x] `WebView2.h` 1.0.2903.40 pinned in `setup.ps1` (sha256 `8d2986…ddedb1`, the
+      repo copy and a fresh NuGet download agree); a wrong pin aborts and leaves
+      no header behind
+- [x] DLL planting: canary `WebView2Loader.dll` (x64, writes a marker on load;
+      self-tested from an x64 loader) in the app dir, its frontend dir, `%TEMP%`,
+      the repo root, and next to `native/launcher-win.exe` - never loaded, app
+      ran normally (builtin loader)
+- [x] page RPC in main + secondary windows: `test/page-origin/app` 0 FAIL
+      (incl. `win.open` sub page), `test/files/app` main 108 PASS / 0 FAIL
+- [x] origin spoofing (scratch probe app, `pageOrigin: "app"`): object/number/
+      no-colon/non-digit/16-digit-seq posts and a payload trying to append its own
+      `"origin"` never reach the backend; a window hopping 9x between two
+      loopback origins while firing calls during unload: 133 calls, 0 with
+      stamped != the page's own origin; `TINYJS_LAUNCHER_DEBUG=1` output never
+      contains the payload secret. (`on_invoke` / `tinyjs_msg_sources` are now
+      dead code - main goes through `SecMsgHandler` too.)
+- [x] `origin_from_uri`: function compiled out of launcher-win.cc into a test, 23
+      cases (data/javascript/about/blob, `blob:https://`, UNC `file://server/`,
+      userinfo, `a.com@evil.com`, case, default ports, IPv6, bad schemes) all right
+- [x] `CLIPBOARD_READ`: third-party window prompts, cross-origin iframe is
+      rejected. FOUND + FIXED: leaving the app's OWN pages to the prompt meant a
+      window opened while that prompt was up got its first document with no
+      `chrome.webview` (no tiny client, `__invoke` undefined) - bisected to this
+      header. `win32_edge.hh` now grants only `file:///` and `app://localhost`;
+      own page reads silently again, hop-0 page wired
+- [x] `tiny_files_win.h` / `FilesChan` (scratch probe): `COM¹`, `LPT²`, `COM³.txt`,
+      `com¹.log`, CON/NUL/COM1/LPT9 rejected while COMX/COM⁴/COM10/LPT¹x are
+      allowed; single-file `move` with a writable open -> ELOCKED (works after
+      abort); 256 opens then EMFILE (reaches the page as `UnknownError`: tiny-files.js
+      has no name for it); truncate-by-path under an exclusive sync handle ->
+      ELOCKED, size untouched; `appdir`/`watch`/`chan`/`bell` on the shared buffer
+      -> EINVAL and the channel still answers; reload under a Worker spinning on
+      sync reads came back in 54 ms and tiny.files works after. Worker phases:
+      sq1/sq2 PASS, pg1 -> pg2 PASS (10200 rows survive the kill; needs a shared
+      `TINYJS_FILES_DIR`)
+- [x] `/__tiny/file/` (scratch probe): app-root file 200 with `nosniff` +
+      `CSP: sandbox`; `C:/Windows/win.ini`, `../..` traversal -> 403 outside
+      readAccess; `//localhost/C$`, `%5C%5C` UNC, `//?/`, `//./`, encoded `\\?\` -> 403;
+      ADS via fileURL -> 403, via an app path (plain and `%3A`) -> 400
+- [x] `NAVHOOK 1` fails closed: `onNavigate` answering after 1.5 s -> navigation
+      never started, page stayed; a prompt answer loads. Docs said slow = allow:
+      `tiny.d.ts`, `site-wrappers.md` and the bridge comment updated
+- [x] `do_shell`: FOUND + FIXED (code; not fired live - a miss would launch the
+      handler on the desktop): `search:` is registered on Windows with the same
+      Explorer handler as `search-ms:` (HKCR\search) and was not blocked; leading
+      blanks/controls also skipped the prefix check. Both now blocked
+- [x] single-instance `--open` on a built app with the new pipe flags: second
+      launch forwarded its file (`onOpenFiles`) and exited in 273 ms
+- [x] `docs/public/install.ps1` (PS 5.1): real v0.80.0 arm64 install into a
+      scratch `TINYJS_HOME` (PATH block removed for the test) with checksum
+      verified; `TINYJS_VERSION=../../x` rejected before anything is created;
+      guard refuses `C:\`, `C:` (CORRECTION, see the PS 7 entry: only because
+      that run's cwd held `.git`), `$env:USERPROFILE` (with/without `\`), and a git
+      repo (guard lines run on their own); `TINYJS_INSTALL_ZIP` no longer read
+- [x] `cli.js`: TS backend in a folder named `a&b` -> "unsafe argument for Windows
+      command invocation" (normal folder builds). NOTE: any project under a folder
+      with `& % ! ^ " < > |` in its path can no longer use esbuild/npm on Windows
+- [x] headless suites PASS: api-gate, audio-filter-rows, capabilities (needs
+      `TINY_JS=<abs>` here), event-gate, shell-open-gate, update-redirects,
+      update-versions, update-install-check, update-fetch (all 6 incl. tarpit;
+      harness fixed for mixed-slash paths), signed-updates runtime-check (73) and
+      check.py (packaged-app step is macOS-only). These txiki quirks predate this
+      branch: run them as `bin\tjs.exe run test\x\check.js` (forward slashes
+      can't resolve `../../runtime`)
+- [x] `UncHandler` range fix (code): an ignored `Range` (`bytes=-500`, start past
+      EOF) sent the whole file under a short `Content-Length`
+
+Windows, elevated session, same day (launcher rebuilt from HEAD, x64 g++):
+- [x] `pipe_server_is_us` vs another SID: squatter as SYSTEM (scheduled task,
+      .NET server, Everyone ReadWrite, unlimited instances; it logs every
+      connection, every byte, and the impersonation level it can get). Built
+      app `com.example.sqtest2`: "held by another user", app ran to its page's
+      own quit. `launcher --open <pipe> <exe> C:\Windows\win.ini` exit 2, no
+      app started. Launcher pointed at a squatted SESSION pipe with
+      `TINYJS_PIPE_TOKEN` set: "refusing session pipe not owned by current
+      user", 0 bytes (no `HELLO`). Every squatter connection got 0 bytes.
+      Impersonation: launcher connections -> Anonymous only (thread token
+      unopenable, 1347), so `SECURITY_ANONYMOUS` holds; the bridge's own libuv
+      probe (no SQOS flags) -> 1368 cannot-impersonate, only because it hangs up
+      unsent - keep it writing nothing on Windows. Also NON-elevated (Limited
+      task as tarwin, Medium integrity): `--open` exit 2, app "held by", 0
+      bytes. Control without the squatter: hand-off reaches `onOpenFiles`, pipe
+      DACL `D:P(D;;FA;;;NU)(A;;FA;;;SY)(A;;FA;;;<user>)`. Scheduled tasks on a
+      laptop: pass `-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries` or
+      the squatter is killed mid-test and later runs just queue
+- [x] `UncHandler` live on a real SMB share (`New-SmbShare`, `file://TSSE050/...`
+      from a `file://` page): 200 full + `ACAO: null`, `nosniff`, `CSP: sandbox`;
+      `0-9`, `990-`, `995-2000`, `5-2` -> 206 with the right `Content-Range`
+      and bytes; `-500` and past-EOF -> 200 whole file, `Content-Length` 1000;
+      empty file 200/0 with and without Range; 5 GiB sparse file `bytes=4294967296-`
+      -> `MARK4G-ok!`, `Content-Range .../5368709120` (no 32-bit truncation);
+      missing file, `:ads` and `%3Aads` -> not served; a WAV through
+      `createMediaElementSource` reads peak 0.37 (untainted). A share HTML doc in
+      an iframe loads opaque with its script never run (local-path control of
+      the same file runs and posts). From an `app://localhost` page, XHR and
+      fetch of the same UNC URL fail (gate holds)
+
+- [x] PowerShell 7.7.0 (arm64, Store/MSIX install) runs of `setup.ps1` and
+      `install.ps1`. setup.ps1 from a `git archive HEAD` copy: arm64 tjs
+      (checksums.txt) + pinned WebView2.h + launcher compiled; bad
+      `TINYJS_TJS_RELEASE` rejected before any download; a release with no arm64
+      prebuilt falls back to the pinned x64 txiki; a wrong WebView2.h pin or a
+      wrong txiki pin aborts and leaves nothing behind. install.ps1 (PATH block
+      removed; user PATH compared before/after): latest via the PS 7
+      `/releases/latest` HEAD branch -> v0.80.0 arm64 with `TINYJS_INSTALL_ZIP`
+      pointing at junk (ignored); pinned v0.80.0; reinstall over it leaves no
+      `.old`/`.new`; `TINYJS_VERSION=../../x` rejected before the home exists;
+      no temp files left. FOUND + FIXED: a relative or drive-relative
+      `TINYJS_HOME` (`C:`, `tinyjs-here`, `..\x`, `D:tinyjs`) resolved against the
+      cwd and passed the guard from any plain folder (same on 5.1), and the dir
+      swap would then work on that folder. The guard now requires `X:\` / `X:/`
+      or UNC; checked on 7 and 5.1 from a plain cwd (relative forms refused,
+      absolute and `\\host\share\...` allowed), and full installs still pass on both
+
+Windows - still NOT verified:
+- [ ] ARM64 launcher via llvm-mingw `aarch64-w64-mingw32-clang++` (not installed
+      here; CI builds it)
+- [ ] `DropMsgHandler` from a non-own origin with a real dropped file (WebView2
+      refuses synthetic File objects, so a page can't fake one; code reviewed)
+- [ ] `test/resources/check.py`: `tinyjs publish` crashes `C:\Windows\System32\tar.exe`
+      (0xC0000005) - same on main, not this branch; not reproduced by hand
+- [ ] downloads >999 collisions, `TINYJS_DEBUG=0`, `TINYJS_TEST_AUTODLG` in built
+      apps, remote `"url"` downloads default `ask` - code reviewed only
+- [ ] WebView2 quirk, only seen with a clipboard prompt: while a permission
+      prompt is pending, a window opened meanwhile gets an unwired first
+      document. Own pages no longer prompt for clipboard; check whether other
+      prompts (a wrapped site's camera/clipboard ask) do the same
+
+Linux arm64 (Ubuntu 24.04 VM, GNOME Wayland + XWayland; Ubuntu 22.04 in a
+container, Debian 12 for the awk check), 2026-12-06 (seen). Three bugs found here, all
+fixed on this branch (marked FIXED):
+- [x] `setup.sh` compiles `native/launcher-linux` with zero errors on 24.04
+      (`-Wall -Wextra`: only missing-initializer / unused-parameter notes) and
+      in an `ubuntu:22.04` container with `-DTINYJS_APPINDICATOR -DTINYJS_X11
+      -DTINYJS_PIPEWIRE`; the CI floor assertions pass on both binaries
+      (GLIBC 2.35, GLIBCXX 3.4.30, CXXABI 1.3.13, libXtst + appindicator +
+      libpipewire linked, AArch64)
+- [x] FIXED `setup.sh` + `docs/public/install` checksum: the
+      `$1 ~ /^[0-9a-fA-F]{64}$/` awk test matches NOTHING under mawk 1.3.4
+      20200120 (default awk on Ubuntu 22.04 and Debian 12: no `{n}`
+      intervals). The installer refused every genuine release there
+      ("checksum verification FAILED"); setup.sh refused the genuine tjs.
+      Now `length($1) == 64 && $1 !~ /[^0-9a-fA-F]/`, checked under mawk and gawk
+- [x] FIXED `setup.sh` fallback: after a mismatch `GOT` still held the
+      computed hash, so the source build was skipped and setup died at
+      `chmod: cannot access 'bin/tjs'`. Now (22.04 container): genuine download
+      verifies and installs; tampered `checksums.txt` and missing
+      `checksums.txt` both fall back to the source build;
+      `TINYJS_TJS_RELEASE=v1/../x` is refused
+- [x] `docs/public/install` (22.04 container, real v0.80.0): installs for bash,
+      zsh and fish with `TINYJS_MODIFY_PATH=1` and `command -v tinyjs` resolves
+      in each shell; a second install swaps cleanly (no `.tinyjs-install.*`
+      left); a root install leaves no foreign-owned files (`--no-same-owner`);
+      a `$HOME` containing `'` writes a snippet that sources correctly; a
+      tampered `checksums.txt` fails closed and installs nothing
+- [x] headless suites PASS: `test/api-gate` (43), `test/audio-filter-rows`,
+      `test/capabilities`, `test/config-schema/coverage.py`, `test/event-gate`,
+      `test/linux-mime`, `test/shell-open-gate` (19),
+      `test/signed-updates/runtime-check.js` (73), `test/update-win-arch`
+- [x] `test/page-origin/app` 29 PASS 0 FAIL; `test/files/app` main phase
+      110 PASS 0 FAIL, including a NEW observer check: links out of a
+      recursively watched tree (one made before `observe()`, one after) are
+      not followed, and writes behind them produce no records
+- [x] `/__tiny/file/` (probe app, `readAccess` set): in-grant file 200 with
+      `nosniff`; `/etc/hosts`, `/etc/passwd`, `<ra>/../x`, `<ra>/%2e%2e/x`
+      and a symlink out of `readAccess` all 404; `Range: bytes=1000-1999` of a
+      1 GB file = 206 with exactly 1000 bytes; streaming the whole 1 GB
+      through the page kept the launcher at 160 MB peak RSS
+- [x] loopback media server, by curl with the real port + secret: media 200
+      (`nosniff`, `CSP sandbox`, ACAO `app://localhost`), Range 206; 403 for
+      octet-stream `.bin`, `.html`, `/__tiny/file/` (also `%5F%5Ftiny`),
+      `Accept: text/html`, foreign Host, `localhost` Host, foreign Origin,
+      wrong or truncated secret, `..` and `%2e%2e`; 405 POST; 400 `%00`.
+      70 concurrent slow readers: exactly 64 served, 6 got 503, and a new
+      request succeeds once they finish
+- [x] `tiny-media://proxy` (own `file://` page, logging upstream): `u=` among
+      other params parsed right, `a=1&b=2` reaches upstream intact when
+      encoded; `u=file:///etc/passwd` and a 302 to `file://` fail; a 302 to
+      http is followed; `Accept: text/html` refused; responses carry `nosniff`
+      + `CSP sandbox`. A cross-origin iframe's cors and no-cors `fetch()` are
+      refused (Origin / Referer = the iframe's)
+- [ ] KNOWN, accepted class: a cross-origin iframe's plain
+      `<img src="tiny-media://proxy/?u=…">` DOES reach upstream. WebKitGTK
+      sends neither Origin nor Referer for it, so the check falls back to the
+      main frame's (trusted) origin. Same as page-origin's accepted no-cors
+      app:// loads: blind (no cookies, the proxy's SoupSession has no jar;
+      response tainted). The launcher can't tell it from the app's own
+      `file://` page, which also sends no Referer. Closing it needs
+      per-frame attribution WebKitGTK doesn't expose
+- [x] `FileSystemObserver` recursion works through the `openat(O_NOFOLLOW)` +
+      `/proc/self/fd` chain (above); the delivery script is origin-guarded
+      to `app://localhost` (seen in `watch_flush_cb`)
+- [x] IPC sockets: a root-owned listening socket (made via docker, mode 0777)
+      -> main mode exits "socket peer uid mismatch"; `--open` connects but
+      writes NOTHING (server read 0 bytes), then runs its 10 s app-start retry
+      and exits 1; a 120-char `sun_path` -> "invalid socket path". 16 MiB wire
+      cap: a 10 MB RET arrives, a 20 MB one closes the launcher ("wire line
+      exceeded 16777216 bytes") — same cap as macOS, so a backend result over
+      16 MiB now ends the app (Windows has no cap). EINTR loop: inspected only
+- [x] private temp dir: clipboard image, `thumbnail`, and (X11)
+      `captureScreen` PNGs are 0600 in a 0700
+      `$XDG_RUNTIME_DIR/tinyjs-<pid>-XXXXXX`; the dir is gone after a normal
+      quit and after SIGTERM
+- [x] X11 / CLI: hotkey `k` refused, `F9` alone and `ctrl+alt+k` accepted
+      (F13 has no keycode on this keymap, so it's "unknown key");
+      `keystroke('shift+F9')` ok; `playSound('<dir>/-v.oga')` plays,
+      `playSound('--help')` false; `say('--help')` and `spotlight('--version')`
+      don't treat them as options. Unmapped-modifier keystroke: inspected only
+      (would need a keymap edit)
+- [x] FIXED `.desktop` Exec escaping (`do_login` autostart AND bridge.js's
+      URL-scheme/file-type handler): `\"`, `\$`, `` \` `` were written
+      single-escaped, which GLib refuses ("value that cannot be interpreted"),
+      so with a `"` `$` `` ` `` or `\` in the app's path the entry never
+      launched. Now escaped for both layers; seen: a built app in
+      `` we"ird $HOME `x` %u\dir/ `` writes an entry GLib parses back to the
+      exact path, and `Gio.DesktopAppInfo.launch_uris` runs it with
+      `--open myapp://hi`. (A literal `%` still trips GLib's own executable
+      check, which is GLib's problem and needs a very odd path)
+- [x] navigation / downloads / flags: a slow `onNavigate` (2 s) on main-frame
+      http -> page stays put (denied); a prompt one -> navigates (control).
+      Download names: `../../escape.txt` -> `escape.txt`, `..\..\win.txt` ->
+      `win.txt`, BiDi / control chars -> `_` (WebKit) and stripped (ours),
+      leading dots stripped, `coll.txt` with 999 taken -> `coll-<hex>.txt`.
+      `TINYJS_DEBUG=open` opens an inspector, `0` / `false` don't.
+      `TINYJS_TEST_AUTODLG=ok`: dev auto-answers `confirm()` in 206 ms; a
+      built app leaves it up (9 s and counting), and its launcher doesn't even
+      see `TINYJS_DEBUG` / `TINYJS_TEST_AUTODLG`. Page `execCommand('paste')`
+      -> false; `navigator.clipboard.readText()` with no gesture ->
+      NotAllowedError
+- [x] PipeWire filters / balance / tap / sampler, through a fake backend
+      driving raw wire lines (so the launcher's own checks are tested, not
+      the bridge's): unknown labels, NaN, ±Infinity, a `"} evil {` label ->
+      no chain built; a valid chain builds, the app's WebKit stream is
+      `target.object`-routed to `tinyjs-eq-<pid>`; `AUDIOFILTERSET` retunes
+      in place (f0 1000 -> 2500 Hz in the node's Props), and NaN / 1e999 /
+      index 99 are ignored; balance 1 -> `[0, 1]`, NaN -> `[1, 1]`; clear
+      destroys both nodes and leaves no stream targeting them; tap app scope
+      creates `tinyjs-tap-<pid>`, delivers data, and stop destroys it; a
+      SIGKILLed launcher's orphan tap sink is swept by the next tap start;
+      sampler PLAY / SET / MASTER with NaN, Inf, 0, -5, 1e-320, 1e308 ->
+      launcher alive; a 70M-sample WAV -> "decoded audio exceeds limit" in
+      0.5 s; worst UI-thread GET round trip across all of it 18 ms; no
+      `tinyjs-*` nodes left after quit. `TINYJS_APP_ID='tinyjs.fake"} evil {
+      x=1'` -> streams named `tinyjs.fakeevilx1`, still routed
+- [x] x86_64 build (ubuntu:22.04 amd64 container, Rosetta): the fixed setup.sh
+      verifies and installs the genuine `tjs-linux-x86_64.gz`, compiles the
+      launcher, and both binaries pass the CI floor (GLIBC 2.35, GLIBCXX
+      3.4.30, CXXABI 1.3.13, all three optional libs, X86-64)
+- [ ] x86_64 live runs (everything above ran on arm64 only)
+- [ ] `.github/workflows/release.yml`: dry-run on a `release-test/**` branch to
+      confirm scoped `permissions`, `persist-credentials: false`, and updated
+      cache keys build and pass all smoke tests on Windows (x64+ARM64), Linux
+      (x64+ARM64), and macOS (needs a push; not run). setup.sh changed again,
+      so its `hashFiles('setup.sh')` cache key rolls over too
+
 ## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
 
 Built on macOS, Windows and Linux (TODO-file-handles.md).

@@ -244,7 +244,7 @@ export function onNavigate(info, app) {
 | `fail` | the load failed; `error` says why | ignored |
 | `crash` | the page's web process died | ignored |
 
-- **Answer fast.** An `http(s)` ask with no answer after about 400 ms is allowed, so a slow or missing handler can't stop the site from loading. An ask for another scheme with no answer is blocked.
+- **Answer fast.** Once you export `onNavigate`, an ask with no answer after about 400 ms is blocked — a slow handler fails closed, for `http(s)` and every other scheme. Without an `onNavigate`, `http(s)` loads go ahead.
 - `file://` pages and iframe navigations to `http(s)` aren't asked.
 - `isMainFrame` is `true` for `http(s)` asks. For other schemes it's `true` or `false` on macOS and `null` on Linux and Windows, which can't tell.
 - The page gets the same events (except `policy`) as `tiny.api.on('navigate', fn)`.
