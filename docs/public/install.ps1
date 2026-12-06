@@ -17,7 +17,10 @@ $InstallDir = if ($env:TINYJS_HOME) { $env:TINYJS_HOME } else { Join-Path $env:L
 $InstallFull = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $RootFull = [IO.Path]::GetPathRoot($InstallFull).TrimEnd('\')
 $ProfileFull = if ($env:USERPROFILE) { [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') } else { '' }
-if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallFull -eq $RootFull -or ($ProfileFull -and $InstallFull -ieq $ProfileFull) -or (Test-Path (Join-Path $InstallFull '.git'))) {
+# A relative or drive-relative value (`C:`, `tinyjs`, `..\x`) would resolve
+# against whatever folder the installer runs in, which the swap below then
+# moves aside - so only a full path (drive + slash, or UNC) is accepted.
+if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)' -or $InstallFull -eq $RootFull -or ($ProfileFull -and $InstallFull -ieq $ProfileFull) -or (Test-Path (Join-Path $InstallFull '.git'))) {
     throw "refusing unsafe TINYJS_HOME: $InstallDir"
 }
 $Version = if ($env:TINYJS_VERSION) { $env:TINYJS_VERSION } else { 'latest' }

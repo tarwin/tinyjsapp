@@ -116,7 +116,8 @@ Windows (ARM64 laptop, x64 launcher via MinGW g++; Windows PowerShell 5.1), 2026
 - [x] `docs/public/install.ps1` (PS 5.1): real v0.80.0 arm64 install into a
       scratch `TINYJS_HOME` (PATH block removed for the test) with checksum
       verified; `TINYJS_VERSION=../../x` rejected before anything is created;
-      guard refuses `C:\`, `C:`, `$env:USERPROFILE` (with/without `\`), and a git
+      guard refuses `C:\`, `C:` (CORRECTION, see the PS 7 entry: only because
+      that run's cwd held `.git`), `$env:USERPROFILE` (with/without `\`), and a git
       repo (guard lines run on their own); `TINYJS_INSTALL_ZIP` no longer read
 - [x] `cli.js`: TS backend in a folder named `a&b` -> "unsafe argument for Windows
       command invocation" (normal folder builds). NOTE: any project under a folder
@@ -131,14 +132,56 @@ Windows (ARM64 laptop, x64 launcher via MinGW g++; Windows PowerShell 5.1), 2026
 - [x] `UncHandler` range fix (code): an ignored `Range` (`bytes=-500`, start past
       EOF) sent the whole file under a short `Content-Length`
 
+Windows, elevated session, same day (launcher rebuilt from HEAD, x64 g++):
+- [x] `pipe_server_is_us` vs another SID: squatter as SYSTEM (scheduled task,
+      .NET server, Everyone ReadWrite, unlimited instances; it logs every
+      connection, every byte, and the impersonation level it can get). Built
+      app `com.example.sqtest2`: "held by another user", app ran to its page's
+      own quit. `launcher --open <pipe> <exe> C:\Windows\win.ini` exit 2, no
+      app started. Launcher pointed at a squatted SESSION pipe with
+      `TINYJS_PIPE_TOKEN` set: "refusing session pipe not owned by current
+      user", 0 bytes (no `HELLO`). Every squatter connection got 0 bytes.
+      Impersonation: launcher connections -> Anonymous only (thread token
+      unopenable, 1347), so `SECURITY_ANONYMOUS` holds; the bridge's own libuv
+      probe (no SQOS flags) -> 1368 cannot-impersonate, only because it hangs up
+      unsent - keep it writing nothing on Windows. Also NON-elevated (Limited
+      task as tarwin, Medium integrity): `--open` exit 2, app "held by", 0
+      bytes. Control without the squatter: hand-off reaches `onOpenFiles`, pipe
+      DACL `D:P(D;;FA;;;NU)(A;;FA;;;SY)(A;;FA;;;<user>)`. Scheduled tasks on a
+      laptop: pass `-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries` or
+      the squatter is killed mid-test and later runs just queue
+- [x] `UncHandler` live on a real SMB share (`New-SmbShare`, `file://TSSE050/...`
+      from a `file://` page): 200 full + `ACAO: null`, `nosniff`, `CSP: sandbox`;
+      `0-9`, `990-`, `995-2000`, `5-2` -> 206 with the right `Content-Range`
+      and bytes; `-500` and past-EOF -> 200 whole file, `Content-Length` 1000;
+      empty file 200/0 with and without Range; 5 GiB sparse file `bytes=4294967296-`
+      -> `MARK4G-ok!`, `Content-Range .../5368709120` (no 32-bit truncation);
+      missing file, `:ads` and `%3Aads` -> not served; a WAV through
+      `createMediaElementSource` reads peak 0.37 (untainted). A share HTML doc in
+      an iframe loads opaque with its script never run (local-path control of
+      the same file runs and posts). From an `app://localhost` page, XHR and
+      fetch of the same UNC URL fail (gate holds)
+
+- [x] PowerShell 7.7.0 (arm64, Store/MSIX install) runs of `setup.ps1` and
+      `install.ps1`. setup.ps1 from a `git archive HEAD` copy: arm64 tjs
+      (checksums.txt) + pinned WebView2.h + launcher compiled; bad
+      `TINYJS_TJS_RELEASE` rejected before any download; a release with no arm64
+      prebuilt falls back to the pinned x64 txiki; a wrong WebView2.h pin or a
+      wrong txiki pin aborts and leaves nothing behind. install.ps1 (PATH block
+      removed; user PATH compared before/after): latest via the PS 7
+      `/releases/latest` HEAD branch -> v0.80.0 arm64 with `TINYJS_INSTALL_ZIP`
+      pointing at junk (ignored); pinned v0.80.0; reinstall over it leaves no
+      `.old`/`.new`; `TINYJS_VERSION=../../x` rejected before the home exists;
+      no temp files left. FOUND + FIXED: a relative or drive-relative
+      `TINYJS_HOME` (`C:`, `tinyjs-here`, `..\x`, `D:tinyjs`) resolved against the
+      cwd and passed the guard from any plain folder (same on 5.1), and the dir
+      swap would then work on that folder. The guard now requires `X:\` / `X:/`
+      or UNC; checked on 7 and 5.1 from a plain cwd (relative forms refused,
+      absolute and `\\host\share\...` allowed), and full installs still pass on both
+
 Windows - still NOT verified:
-- [ ] PowerShell 7 run of `setup.ps1` / `install.ps1` (fetching a portable pwsh
-      was blocked in the agent session)
 - [ ] ARM64 launcher via llvm-mingw `aarch64-w64-mingw32-clang++` (not installed
       here; CI builds it)
-- [ ] `pipe_server_is_us` against a squatter owned by another SID (needs an
-      elevated shell for the SYSTEM scheduled task, see #29.2)
-- [ ] `UncHandler` live on a real `\\server\share` (only reviewed + range fix)
 - [ ] `DropMsgHandler` from a non-own origin with a real dropped file (WebView2
       refuses synthetic File objects, so a page can't fake one; code reviewed)
 - [ ] `test/resources/check.py`: `tinyjs publish` crashes `C:\Windows\System32\tar.exe`
