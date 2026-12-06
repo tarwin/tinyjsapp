@@ -3,6 +3,7 @@
 # committed). Run before compiling the launcher. runtime/tiny-files.js goes
 # in front of tiny.js, inside one scope (tiny.files is built from it), and
 # on its own as TINY_FILES_JS: the Worker module /__tiny/files.js.
+set -eu
 cd "$(dirname "$0")/.."
 python3 - <<'PY'
 js = open('runtime/tiny.js').read()

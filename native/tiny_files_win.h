@@ -215,6 +215,7 @@ inline std::string ecode(int e) {
     case ELOOP: return "ELOOP";
     case ENOSPC: return "ENOSPC";
     case EBUSY: return "ELOCKED";
+    case EMFILE: return "EMFILE";
     case EXDEV: return "EXDEV";
     default: return "E" + std::to_string(e);
   }

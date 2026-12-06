@@ -61,13 +61,26 @@ fi
 # not the REST API: unauthenticated API calls are capped at 60 an hour per
 # IP, and shared CI runners hit that constantly (#51).
 if [ "$VERSION" = "latest" ]; then
-  VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  VERSION=$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' \
     "https://github.com/$REPO/releases/latest") || VERSION=""
   VERSION="${VERSION##*/}"
-  case "$VERSION" in
-    v[0-9]*) ;;
-    *) echo "could not determine latest release" >&2; exit 1 ;;
-  esac
+fi
+# Validate VERSION in both branches so TINYJS_VERSION cannot traverse paths
+# into another GitHub repository or release URL.
+if ! printf '%s\n' "$VERSION" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+  echo "invalid release version: $VERSION" >&2
+  exit 1
+fi
+
+# Guard INSTALL_DIR against dangerous targets before modifying it.
+case "$INSTALL_DIR" in
+  ""|"/"|"."|".."|"$HOME"|"$HOME/")
+    echo "refusing unsafe TINYJS_HOME: $INSTALL_DIR" >&2
+    exit 1 ;;
+esac
+if [ -d "$INSTALL_DIR/.git" ]; then
+  echo "refusing to overwrite git checkout at $INSTALL_DIR" >&2
+  exit 1
 fi
 
 ASSET="tinyjs-$PLAT-$ARCH.tar.gz"
@@ -76,19 +89,30 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 echo "==> downloading tinyjs $VERSION ($ARCH)"
-curl -fsSL -o "$TMP/$ASSET" "$URL"
+curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/$ASSET" "$URL"
 
 echo "==> verifying checksum"
-curl -fsSL -o "$TMP/checksums.txt" \
+curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/checksums.txt" \
   "https://github.com/$REPO/releases/download/$VERSION/checksums.txt"
-if command -v shasum >/dev/null 2>&1; then SHACMD="shasum -a 256"; else SHACMD="sha256sum"; fi
-(cd "$TMP" && grep " $ASSET\$" checksums.txt | $SHACMD -c - > /dev/null) ||
-  { echo "checksum verification FAILED" >&2; exit 1; }
+WANT="$(awk -v f="$ASSET" '$2 == f && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1); exit }' "$TMP/checksums.txt")"
+if command -v shasum >/dev/null 2>&1; then
+  GOT="$(shasum -a 256 "$TMP/$ASSET" | awk '{ print tolower($1) }')"
+else
+  GOT="$(sha256sum "$TMP/$ASSET" | awk '{ print tolower($1) }')"
+fi
+if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
+  echo "checksum verification FAILED" >&2
+  exit 1
+fi
 
 echo "==> installing to $INSTALL_DIR"
+PARENT_DIR="$(dirname "$INSTALL_DIR")"
+mkdir -p "$PARENT_DIR"
+STAGE="$(mktemp -d "$PARENT_DIR/.tinyjs-install.XXXXXX")"
+trap 'rm -rf "$TMP" "$STAGE"' EXIT
+tar --no-same-owner -xzf "$TMP/$ASSET" -C "$STAGE" --strip-components 1
 rm -rf "$INSTALL_DIR"
-mkdir -p "$INSTALL_DIR"
-tar -xzf "$TMP/$ASSET" -C "$INSTALL_DIR" --strip-components 1
+mv "$STAGE" "$INSTALL_DIR"
 
 # Clear quarantine on the binaries (curl doesn't set it, but belt & braces).
 [ "$PLAT" = macos ] && xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
@@ -124,13 +148,14 @@ case ":$PATH:" in
     ;;
   *)
     # BIN_DIR is not on PATH: offer to fix the shell profile, or shout.
-    EXPORT_LINE="export PATH=\"$BIN_DIR:\$PATH\""
+    SQ_BIN_DIR="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")'"
+    EXPORT_LINE="export PATH=$SQ_BIN_DIR:\"\$PATH\""
     PROFILE=""
     case "$(basename "${SHELL:-}")" in
       zsh)  PROFILE="$HOME/.zshrc" ;;
       bash) PROFILE="$HOME/.bashrc" ;;
       fish) PROFILE="$HOME/.config/fish/config.fish"
-            EXPORT_LINE="fish_add_path $BIN_DIR" ;;
+            EXPORT_LINE="fish_add_path $SQ_BIN_DIR" ;;
     esac
 
     # TINYJS_MODIFY_PATH=1 forces yes (scripted installs); TINYJS_NO_MODIFY_PATH=1

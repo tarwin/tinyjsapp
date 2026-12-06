@@ -1,4 +1,4 @@
-# Bootstrap tinyjs from a source checkout on Windows: download the txiki.js
+﻿# Bootstrap tinyjs from a source checkout on Windows: download the txiki.js
 # runtime and the WebView2 SDK header, compile the native launcher, and add
 # this folder to the user PATH so `tinyjs` works from any terminal
 # (-SkipPath to opt out).
@@ -14,6 +14,7 @@
 param([switch]$SkipPath)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Set-Location $PSScriptRoot
 
 $TJS_VERSION = if ($env:TJS_VERSION) { $env:TJS_VERSION } else { 'v26.11.0' }
@@ -31,15 +32,31 @@ $ARCH = if ($machineArch -eq 'ARM64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64'
 # source (the twin of tjs-linux-<arch>.gz). No prebuilt yet (an older
 # release) → fall through to the x64 download below, which runs emulated.
 if ($ARCH -eq 'arm64' -and -not (Test-Path 'bin\tjs.exe')) {
-    $rel = if ($env:TINYJS_TJS_RELEASE) { "download/$env:TINYJS_TJS_RELEASE" } else { 'latest/download' }
-    $zip = Join-Path $env:TEMP "tjs-arm64-$PID.zip"
+    if ($env:TINYJS_TJS_RELEASE) {
+        if ($env:TINYJS_TJS_RELEASE -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "invalid TINYJS_TJS_RELEASE: $env:TINYJS_TJS_RELEASE"
+        }
+        $rel = "download/$env:TINYJS_TJS_RELEASE"
+    } else {
+        $rel = 'latest/download'
+    }
+    $asset = 'tjs-windows-arm64.zip'
+    $base = "https://github.com/$REPO/releases/$rel"
+    $zip = Join-Path $env:TEMP ("tjs-arm64-" + [IO.Path]::GetRandomFileName() + ".zip")
     Write-Host "==> downloading tjs (windows-arm64) from $REPO releases"
     try {
-        Invoke-WebRequest -Uri "https://github.com/$REPO/releases/$rel/tjs-windows-arm64.zip" -OutFile $zip -UseBasicParsing
+        Invoke-WebRequest -Uri "$base/$asset" -OutFile $zip -UseBasicParsing
+        $rawSums = (Invoke-WebRequest -Uri "$base/checksums.txt" -UseBasicParsing).Content
+        $sums = if ($rawSums -is [byte[]]) { [Text.Encoding]::UTF8.GetString($rawSums) } else { [string]$rawSums }
+        $pat = '^(?<hash>[0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($asset) + '\r?$'
+        $m = $sums -split "`n" | ForEach-Object { if ($_ -match $pat) { $matches['hash'].ToLower() } } | Select-Object -First 1
+        if (-not $m) { throw "checksums.txt has no entry for $asset" }
+        $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+        if ($got -ne $m) { throw "checksum mismatch for $asset (expected $m, got $got)" }
         New-Item -ItemType Directory -Force bin | Out-Null
         Expand-Archive -Force $zip bin
     } catch {
-        Write-Host '    (no prebuilt arm64 tjs in that release - using the x64 one, which runs emulated)'
+        Write-Host '    (no verified prebuilt arm64 tjs in that release - using the x64 one, which runs emulated)'
     } finally {
         Remove-Item -Force $zip -ErrorAction SilentlyContinue
     }
@@ -49,9 +66,10 @@ if ($ARCH -eq 'arm64' -and -not (Test-Path 'bin\tjs.exe')) {
 if (-not (Test-Path 'bin\tjs.exe')) {
     Write-Host "==> downloading txiki.js $TJS_VERSION (windows-x86_64)"
     New-Item -ItemType Directory -Force bin | Out-Null
-    $zip = Join-Path $env:TEMP "txiki-$PID.zip"
-    Invoke-WebRequest -Uri "https://github.com/saghul/txiki.js/releases/download/$TJS_VERSION/txiki-windows-x86_64.zip" -OutFile $zip
-    $dst = Join-Path $env:TEMP "txiki-$PID"
+    $tok = [IO.Path]::GetRandomFileName()
+    $zip = Join-Path $env:TEMP "txiki-$tok.zip"
+    Invoke-WebRequest -Uri "https://github.com/saghul/txiki.js/releases/download/$TJS_VERSION/txiki-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
+    $dst = Join-Path $env:TEMP "txiki-$tok"
     Expand-Archive -Force $zip $dst
     # Checked against the pinned hash (runtime/txiki.sha256, #26).
     $exe = Join-Path $dst 'txiki-windows-x86_64\tjs.exe'
@@ -74,9 +92,10 @@ if (-not (Test-Path 'bin\tjs.exe')) {
 # --- webview library ships its own loader so no DLL or import lib is needed) --
 if (-not (Test-Path 'native\include\WebView2.h')) {
     Write-Host "==> downloading WebView2 SDK header ($WEBVIEW2_VERSION)"
-    $pkg = Join-Path $env:TEMP "webview2-$PID.zip"
-    Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$WEBVIEW2_VERSION" -OutFile $pkg
-    $dst = Join-Path $env:TEMP "webview2-$PID"
+    $tok = [IO.Path]::GetRandomFileName()
+    $pkg = Join-Path $env:TEMP "webview2-$tok.zip"
+    Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$WEBVIEW2_VERSION" -OutFile $pkg -UseBasicParsing
+    $dst = Join-Path $env:TEMP "webview2-$tok"
     Expand-Archive -Force $pkg $dst
     Copy-Item (Join-Path $dst 'build\native\include\WebView2.h') 'native\include\WebView2.h'
     Remove-Item -Recurse -Force $pkg, $dst

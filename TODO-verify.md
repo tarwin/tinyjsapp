@@ -8,6 +8,162 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## Security hardening pass (`feat/security-review-neon`, 2026-12-06)
+
+Full security review and defensive fixes across `runtime/` (`bridge.js`,
+`tiny.js`, `tiny-files.js`, `update.js`), `native/tiny_files*.h`, all three
+native launchers + vendored WebView headers, `native/tiny_ai.swift`,
+`native/*.jxa`, `cli.js`, `tinyjs`, `setup.sh`, `setup.ps1`,
+`docs/public/install*`, and `.github/workflows/{release,site}.yml`.
+
+macOS arm64, 2026-12-06 (seen):
+- [x] `./setup.sh` compiles `native/launcher-macos` + `native/tiny_ai.swift`
+      (FoundationModels enabled) with zero errors
+- [x] headless unit suites PASS: `test/api-gate`, `test/audio-filter-rows`,
+      `test/capabilities`, `test/config-schema/coverage.py`, `test/event-gate`,
+      `test/linux-mime`, `test/shell-open-gate`, `test/signed-updates/runtime-check.js`,
+      `test/update-win-arch`
+- [x] live macOS + loopback suites PASS: `test/update-fetch --quick`,
+      `test/update-redirects`, `test/update-versions`, `test/update-install-check`,
+      `test/signed-updates/check.py` (real signed publish -> verified bundle swap
+      -> relaunched 2.0.0), `test/resources/check.py`, `test/extras/check.py`,
+      `test/executables/check.py`
+- [x] `native/tiny_files.h` compiled and exercised under ASan+UBSan: single-file
+      `move` while siloed writable open returns `ELOCKED`, `read` with `at + len`
+      overflow clamps cleanly, concurrent double-`close` allows only one winner,
+      `truncate` respects exclusive lock, `url_open` returns real leaf name,
+      concurrent `move` + `stat` race-free with immutable `Grant` snapshots,
+      `mkdir` depth cap (>128 segments), 256 per-window open handle cap (`EMFILE`)
+- [x] macOS `.app` bundle-mode probe: launching `Contents/MacOS/<app>` with
+      `argc >= 3`, hostile `TINYJS_SOCKET`, `TINYJS_DEBUG=1`, and `TINYJS_INJECT`
+      still enters bundle mode and never connects to an attacker socket
+- [x] `cli.js` validation checks: rejects bad `name` (option-like / traversal),
+      bad `title`, traversal `backend`, symlinks inside `src/`, excludes `.env`
+      and `.npmrc` from root-backend builds, bakes `isDev: false` into built
+      `entry.js`, stamps `appId` into `cmdPublish` manifests
+- [x] `docs/public/install` negative probes: rejects path-traversal
+      `TINYJS_VERSION` and unsafe `TINYJS_HOME` (`/` and `$HOME`) before any
+      network request
+- [x] macOS Developer ID signed update pinning (caught and fixed `-R` vs `-R=`
+      in `runtime/update.js`): built real Developer ID signed `.app` bundles and
+      verified `codesign --verify --strict --deep -R='anchor apple generic and
+      certificate leaf[subject.OU] = "<team>" and identifier "<id>"'` passes for
+      matching Team + bundle ID, and rejects different bundle ID (same team),
+      wrong Team ID, and ad-hoc bundles
+- [x] macOS live UI and behavior checks: `test/page-origin/app` (29 PASS, 0 FAIL),
+      `test/files/app` main phase (109 PASS, 0 FAIL), `popups: "window"` does not
+      expose `window.tiny`/`window.__invoke` or receive `EVAL@*`, `NAVHOOK 1`
+      fails closed (denies) on slow `onNavigate` timeout, remote `"url"` wrappers
+      default `TINYJS_DOWNLOADS=ask`, and `app://` `/__tiny/file//etc/hosts` is
+      refused when `readAccess` is unset
+
+Windows (x64 and ARM64) - NOT YET VERIFIED:
+- [ ] `setup.ps1` runs cleanly on Windows PowerShell 5.1 and PowerShell 7:
+      TLS 1.2 enforced, `-UseBasicParsing` works, random temp paths cleaned up,
+      ARM64 `tjs-windows-arm64.zip` verified against `checksums.txt`, and
+      `native/launcher-win.exe` compiles cleanly with both MinGW-w64 `g++` (x64)
+      and llvm-mingw `aarch64-w64-mingw32-clang++` (ARM64)
+- [ ] pin the exact SHA256 of `WebView2.h` (`1.0.2903.40`) in `setup.ps1` once
+      verified on a Windows machine
+- [ ] DLL search order & WebView2 loader: place a canary `WebView2Loader.dll`
+      in `%TEMP%` and app working dir, launch a built app, verify `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`
+      and builtin loader (`m_lib{}`) prevent loading any untrusted DLL
+- [ ] main window RPC (`SecMsgHandler("main")` + `sec_shim_js("main", false)` + `route_ret`):
+      verify normal `tiny.api.call` / `tiny.*` calls still work in main AND
+      secondary windows (including `test/smoke.html` and `test/resources/check.py`)
+- [ ] adversarial origin spoofing probe on Windows: confirm posting a non-array
+      `window.chrome.webview.postMessage(...)` or navigating rapidly cannot forge
+      origin or desynchronize `tinyjs_msg_sources`; confirm `on_invoke` does not
+      log raw RPC payloads under `TINYJS_LAUNCHER_DEBUG`
+- [ ] `origin_from_uri` on Windows: confirm `data:`, `javascript:`, `about:`,
+      `blob:`, and UNC `file://server/share` all resolve to `"null"`, userinfo
+      `user@host` is stripped, and host/port are lowercased
+- [ ] `CLIPBOARD_READ` permission in `win32_edge.hh`: confirm third-party sites
+      and iframes are no longer auto-granted silent clipboard read without prompt
+- [ ] `DropMsgHandler`: confirm file drop messages from non-own origins are ignored
+- [ ] `FilesChan` + `native/tiny_files_win.h`: run `test/files/` full suite
+      (including Worker shared-buffer stage 2); verify `op == "appdir"` is
+      refused on the shared buffer, `FilesChan::stopped` exits cleanly on
+      reload/window close under a tight Worker loop, `COM¹`/`LPT²` UTF-8
+      superscript device names are rejected, single-file `move` while writable
+      is open returns `ELOCKED`, `truncate` respects exclusive lock, and 256
+      open handle cap returns `EMFILE`
+- [ ] `/__tiny/file/` and `UncHandler`: confirm `/__tiny/file/` rejects UNC
+      (`\\server\share`), device paths (`\\?\`, `\\.\`), and ADS (`file.txt:stream`),
+      confines reads to `TINYJS_READ_ACCESS` or `g_app_root` + sibling `shared/`,
+      and adds `X-Content-Type-Options: nosniff`; confirm `UncHandler::Invoke`
+      is gated to `pageOrigin == "file://"`, sends `ACAO: null` + `CSP: sandbox`
+      + `nosniff`, and streams bounded ranges via `OffsetStream` without heap
+      over-read or 32-bit truncation
+- [ ] named pipes: confirm single-instance `--open` and session pipe connect
+      with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` and `pipe_server_is_us`
+      rejects a pipe owned by another SID before sending `HELLO <token>`
+- [ ] navigation, popups, downloads, shell, secrets, flags on Windows:
+      `NAVHOOK 1` fails closed on `NAVQ` timeout, remote `"url"` wrappers default
+      to `downloads: "ask"`, >999 download collisions append random suffix instead
+      of overwriting, `do_shell` blocks `ms-msdt:`/`search-ms:`/`ms-officecmd:`/`javascript:`/`data:`,
+      `TINYJS_DEBUG=0`/`false` keeps DevTools off, `TINYJS_TEST_AUTODLG` is
+      ignored in built apps (`TINYJS_APP_EXE` set)
+- [ ] `docs/public/install.ps1`: verify real install + checksum verification,
+      rejection of path-traversal `TINYJS_VERSION` and unsafe `TINYJS_HOME`
+      (`C:\`, `$env:USERPROFILE`, git repo), and that `TINYJS_INSTALL_ZIP` is
+      no longer honored
+- [ ] `cli.js` Windows checks: `nodeToolArgv` rejects cmd.exe metacharacters
+      (`&|<>^%!"`), `test/signed-updates/check.py`, `test/update-fetch/check.js`
+
+Linux (Ubuntu 22.04 glibc floor + Ubuntu 24.04, x86_64 and ARM64) - NOT YET VERIFIED:
+- [ ] `setup.sh` compiles `native/launcher-linux` cleanly on Ubuntu 22.04
+      (GCC 11/12, glibc 2.35 floor, WebKitGTK 2.50, PipeWire 0.3.48) and Ubuntu
+      24.04 with `-DTINYJS_APPINDICATOR -DTINYJS_X11 -DTINYJS_PIPEWIRE` and
+      passes CI ABI floor assertions in `.github/workflows/release.yml`
+- [ ] `setup.sh` prebuilt `tjs-linux-<arch>.gz` download verifies SHA256
+      against `checksums.txt` (and falls back to source build if missing/mismatched)
+- [ ] PipeWire audio filters (`tiny.audio.filters`) & `tiny.audioTap`: verify
+      shell-free `pw_list_nodes()` + `pw_run_sync()` route streams, apply
+      balance, retune params, destroy tap sinks, and sweep stale sinks without
+      blocking the GTK UI thread; verify `AUDIOFILTERS` rejects unknown filter
+      labels and non-finite numbers; verify `g_app_id` sanitization
+- [ ] PipeWire `tiny.audio.sampler`: verify playback still works cleanly and
+      `NaN`/`Infinity`/`<= 0` rates or oversized audio files do not crash the RT
+      audio thread
+- [ ] `app://` and loopback media server: run `test/page-origin` and `test/files`
+      full suites; verify `/__tiny/file/` is confined to `TINYJS_READ_ACCESS` or
+      `g_app_root` + sibling `shared/` (with `nosniff`), `app_stream` streams
+      bounded `Range` requests via `TfPreadStream` without main-thread OOM,
+      loopback media server rejects `/__tiny/file/` and `application/octet-stream`,
+      uses the real granted leaf name for `utok` MIME checks, and caps concurrent
+      streams at 64
+- [ ] `tiny-media://proxy`: verify `u=` parsing via `g_uri_parse_params`,
+      `Referer` check when `Origin` is absent, `nosniff`, and `"restarted"`
+      redirect cancellation for non-`http(s)` targets
+- [ ] `FileSystemObserver` (`inotify`): verify recursive watch works via
+      `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `/proc/self/fd/<fd>`
+      without following symlinks, and `window.__tinyFilesWatch` is origin-guarded
+      to `app://localhost`
+- [ ] IPC sockets (`main` and `--open`): verify `SO_PEERCRED` check passes for
+      same-UID backend and rejects cross-UID / oversized `sun_path` sockets, and
+      `reader_thread` survives `EINTR` and enforces the 16 MiB wire buffer cap
+- [ ] private `0700` temp dir: verify clipboard image, `captureScreen`, and
+      `thumbnail` save `0600` PNGs inside `$XDG_RUNTIME_DIR/tinyjs-<pid>-*` (or
+      `/tmp/tinyjs-<pid>-*`) and clean up on launcher exit
+- [ ] X11 / CLI arg hardening: verify `do_keystroke` handles unmapped modifier
+      keycodes safely, `x11_hotkey_register` requires a modifier for non-F-keys,
+      `do_sound`/`do_say`/`do_spotlight` pass `--` before user strings, and
+      `do_login` writes properly escaped `.desktop` `Name=` and `Exec=`
+- [ ] navigation, popups, downloads, flags: `NAVHOOK 1` fails closed on `NAVQ`
+      timeout, remote `"url"` wrappers default to `downloads: "ask"`, download
+      names strip path separators/control/BiDi chars and append random suffix
+      after 999 collisions, `TINYJS_DEBUG=0`/`false` keeps inspector off,
+      `TINYJS_TEST_AUTODLG` is ignored in built apps, clipboard access is not
+      globally enabled (`javascript_can_access_clipboard(FALSE)`)
+- [ ] `docs/public/install`: verify real Linux install, `--no-same-owner` tar
+      extraction into sibling staging dir + swap, exact `awk` checksum check,
+      and quoted PATH profile snippet for bash/zsh/fish
+- [ ] `.github/workflows/release.yml`: dry-run on a `release-test/**` branch to
+      confirm scoped `permissions`, `persist-credentials: false`, and updated
+      cache keys build and pass all smoke tests on Windows (x64+ARM64), Linux
+      (x64+ARM64), and macOS
+
 ## #128 — `tiny.files`: the File System API on real files (`feat/file-handles`, 2026-12-04)
 
 Built on macOS, Windows and Linux (TODO-file-handles.md).

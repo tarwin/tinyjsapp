@@ -437,7 +437,7 @@ export async function installUpdate({ url, version, manifest, publicKey, appId =
         const req = currentId
           ? `anchor apple generic and certificate leaf[subject.OU] = "${currentTeam}" and identifier "${currentId}"`
           : `anchor apple generic and certificate leaf[subject.OU] = "${currentTeam}"`;
-        if (!(await runOk(['/usr/bin/codesign', '--verify', '--strict', '--deep', '-R', req, '--', newApp]))) {
+        if (!(await runOk(['/usr/bin/codesign', '--verify', '--strict', '--deep', '-R=' + req, '--', newApp]))) {
           throw new Error('update signature does not match this app\'s Apple Team / bundle identity — refusing to install');
         }
       }

@@ -35,7 +35,7 @@ private final class TinyResultBox: @unchecked Sendable {
   func take() -> (String?, String?) { lock.lock(); defer { lock.unlock() }; return (out, err) }
 }
 
-private final class TinyCallBudget: @unchecked Sendable {
+final class TinyCallBudget: @unchecked Sendable {
   private let lock = NSLock()
   private var count = 0
   private let limit: Int

@@ -60,13 +60,30 @@ if [ "$OS" = "Linux" ]; then
     if [ "${TJS_BUILD:-0}" != "1" ]; then
       TJS_REL="${TINYJS_TJS_RELEASE:-latest}"
       if [ "$TJS_REL" = "latest" ]; then
-        TJS_URL="https://github.com/$REPO/releases/latest/download/tjs-linux-$TJS_ARCH.gz"
+        TJS_BASE="https://github.com/$REPO/releases/latest/download"
       else
-        TJS_URL="https://github.com/$REPO/releases/download/$TJS_REL/tjs-linux-$TJS_ARCH.gz"
+        case "$TJS_REL" in
+          *[!/A-Za-z0-9._-]*|*/*|*..*)
+            echo "invalid TINYJS_TJS_RELEASE: $TJS_REL" >&2; exit 1 ;;
+        esac
+        TJS_BASE="https://github.com/$REPO/releases/download/$TJS_REL"
       fi
+      TJS_ASSET="tjs-linux-$TJS_ARCH.gz"
+      TJS_URL="$TJS_BASE/$TJS_ASSET"
       echo "==> downloading tjs (linux-$TJS_ARCH) from $REPO releases"
-      if curl -fsSL -o "$TMPD/tjs.gz" "$TJS_URL" 2>/dev/null; then
-        gunzip -c "$TMPD/tjs.gz" > bin/tjs && GOT=1
+      if curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPD/$TJS_ASSET" "$TJS_URL" 2>/dev/null &&
+         curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPD/checksums.txt" "$TJS_BASE/checksums.txt" 2>/dev/null; then
+        WANT="$(awk -v f="$TJS_ASSET" '$2 == f && $1 ~ /^[0-9a-fA-F]{64}$/ { print tolower($1); exit }' "$TMPD/checksums.txt")"
+        if command -v sha256sum >/dev/null 2>&1; then
+          GOT="$(sha256sum "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
+        else
+          GOT="$(shasum -a 256 "$TMPD/$TJS_ASSET" | awk '{ print tolower($1) }')"
+        fi
+        if [ -n "$WANT" ] && [ "$GOT" = "$WANT" ]; then
+          gunzip -c "$TMPD/$TJS_ASSET" > bin/tjs && GOT=1
+        else
+          echo "    (checksum mismatch or missing entry for $TJS_ASSET — building from source)" >&2
+        fi
       else
         echo "    (no prebuilt tjs in the latest release — building from source)"
       fi
@@ -147,7 +164,7 @@ fi
 if [ ! -x bin/tjs ]; then
   echo "==> downloading txiki.js $TJS_VERSION ($TJS_ARCH)"
   mkdir -p bin
-  curl -fsSL -o "$TMPD/txiki.zip" \
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPD/txiki.zip" \
     "https://github.com/saghul/txiki.js/releases/download/$TJS_VERSION/txiki-macos-$TJS_ARCH.zip"
   unzip -q -o "$TMPD/txiki.zip" -d "$TMPD/txiki"
   # Checked against the pin cli.js uses too (runtime/txiki.sha256, #26).
@@ -230,8 +247,11 @@ for ARCH in $ARCHS; do
       -o "$OUT" $FW -weak_framework ScreenCaptureKit -ldl
   fi
 done
-# shellcheck disable=SC2046
-lipo -create $(for ARCH in $ARCHS; do echo "$BUILD_TMP/launcher-$ARCH"; done) -output native/launcher-macos
+set --
+for ARCH in $ARCHS; do
+  set -- "$@" "$BUILD_TMP/launcher-$ARCH"
+done
+lipo -create "$@" -output native/launcher-macos
 
 codesign --force --sign - native/launcher-macos 2>/dev/null || true
 

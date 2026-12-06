@@ -11146,7 +11146,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   g_sock_dir = buf.data();
   std::string sock_path = g_sock_dir + "/app.sock";
 
-  if (sock_path.size() >= sizeof(struct sockaddr_un::sun_path)) {
+  if (sock_path.size() >= sizeof(sockaddr_un::sun_path)) {
     std::fprintf(stderr, "launcher: socket path too long: %s\n", sock_path.c_str());
     return false;
   }
@@ -11365,7 +11365,7 @@ int main(int argc, char *argv[]) {
 #endif
 
   if (!bundle_mode) {
-    if (sock_path.size() >= sizeof(struct sockaddr_un::sun_path)) {
+    if (sock_path.size() >= sizeof(sockaddr_un::sun_path)) {
       std::fprintf(stderr, "launcher: socket path too long: %s\n", sock_path.c_str());
       return 1;
     }

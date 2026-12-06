@@ -9,7 +9,7 @@ on:
     branches: ['release-test/**']
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TJS_VERSION: v26.11.0
@@ -42,6 +42,8 @@ jobs:
       ZIP: tinyjs-windows-${{ matrix.arch }}.zip
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Install MinGW-w64
         if: matrix.arch == 'x86_64'
@@ -61,13 +63,13 @@ jobs:
           "CXX=$env:RUNNER_TEMP\$name\bin\aarch64-w64-mingw32-clang++.exe" >> $env:GITHUB_ENV
 
       - name: Cache txiki.js build (arm64)
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && !startsWith(github.ref, 'refs/tags/')
         id: tjs-cache
         uses: actions/cache@v5
         with:
           path: bin/tjs.exe
           # Bump the suffix on any toolchain change (see the Linux cache note).
-          key: tjs-${{ env.TJS_VERSION }}-windows-arm64-v4
+          key: tjs-${{ env.TJS_VERSION }}-windows-arm64-v5-${{ hashFiles('native/patches/**') }}
 
       - name: Set up vcpkg (arm64 tjs build)
         if: matrix.arch == 'arm64' && steps.tjs-cache.outputs.cache-hit != 'true'
@@ -269,6 +271,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Install build deps
         run: |
@@ -298,6 +302,7 @@ jobs:
             libffi-dev xvfb
 
       - name: Cache txiki.js build
+        if: "!startsWith(github.ref, 'refs/tags/')"
         id: tjs-cache
         uses: actions/cache@v5
         with:
@@ -307,7 +312,7 @@ jobs:
           # on 24.04 and ships the exact binary this move exists to replace —
           # green build, same broken download. Bump on every toolchain change.
           # v3: setup.sh builds with HTTP/3 off, which the key can't notice either.
-          key: tjs-${{ env.TJS_VERSION }}-linux-${{ matrix.arch }}-v3
+          key: tjs-${{ env.TJS_VERSION }}-linux-${{ matrix.arch }}-v4-${{ hashFiles('setup.sh') }}
 
       - name: Build (setup.sh — build tjs from source if uncached, compile launcher)
         # CC/CXX reach cmake's first configure for the tjs build (see the
@@ -415,8 +420,12 @@ jobs:
     # they were only ever equal here by accident.
     runs-on: macos-26
     needs: [windows, linux]
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       # Built WITH on-device AI (tiny.app.ai), which is why this can't be one
       # clang call any more. clang takes `-arch a -arch b` and emits a fat
@@ -478,7 +487,7 @@ jobs:
           set -e
           mkdir -p out
           for ARCH in arm64 x86_64; do
-            curl -fsSL -o /tmp/tjs-$ARCH.zip \
+            curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/tjs-$ARCH.zip \
               "https://github.com/saghul/txiki.js/releases/download/${TJS_VERSION}/txiki-macos-$ARCH.zip"
             unzip -q -o /tmp/tjs-$ARCH.zip -d /tmp/tjs-$ARCH
             # Pinned hash (runtime/txiki.sha256, #26): every user's install

@@ -44,13 +44,21 @@ async function exists(p) {
   }
 }
 
-async function copyTree(src, dest) {
+const SECRET_FILE_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.publish-prev|.*\.(?:key|pem))$/i;
+
+async function copyTree(src, dest, { skipSecrets = false } = {}) {
+  const srcSt = await tjs.lstat(src);
+  if (srcSt.isSymbolicLink) fail('symlinks are not supported: ' + src);
   await tjs.makeDir(dest, { recursive: true }).catch(() => {});
   const iter = await tjs.readDir(src);
   for await (const e of iter) {
+    if (e.name === '.DS_Store') continue;
+    if (skipSecrets && (e.name === '.git' || SECRET_FILE_RE.test(e.name))) continue;
     const s = src + '/' + e.name;
     const d = dest + '/' + e.name;
-    if (e.isDirectory) await copyTree(s, d);
+    const st = await tjs.lstat(s);
+    if (st.isSymbolicLink) fail('symlinks are not supported: ' + s);
+    if (st.isDirectory) await copyTree(s, d, { skipSecrets });
     else await tjs.writeFile(d, await tjs.readFile(s));
   }
 }
@@ -538,11 +546,12 @@ async function stageHelpBook(cfg, resDir) {
   let st = null;
   try { st = await tjs.lstat(src); } catch {}
   if (!st?.isDirectory) fail(`tinyjs.json "helpBook": ${src} is not a folder`);
+  await assertNoSymlinksUnder(src);
   const folder = rel.replace(/^.*\//, '');
   const dest = resDir + '/' + folder;
-  await run(['cp', '-R', src, dest]);
+  await run(['cp', '-R', '--', src, dest]);
   const info = dest + '/Contents/Info.plist';
-  const key = async (k) => (await capture(['plutil', '-extract', k, 'raw', '-o', '-', info])).trim();
+  const key = async (k) => (await capture(['plutil', '-extract', k, 'raw', '-o', '-', '--', info])).trim();
   let name = await key('CFBundleIdentifier');
   if (!name) {
     name = folder.replace(/\.help$/i, '');
@@ -552,6 +561,10 @@ async function stageHelpBook(cfg, resDir) {
   // fresh one into the copy for each language, where the book says it lives.
   const indexPath = await key('HPDBookIndexPath');
   if (indexPath) {
+    if (indexPath.startsWith('/') || indexPath.includes('\\') || indexPath.includes('\0') ||
+        indexPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+      fail(`help book HPDBookIndexPath must be a safe relative path (got ${JSON.stringify(indexPath)})`);
+    }
     let iter = null;
     try { iter = await tjs.readDir(dest + '/Contents/Resources'); } catch {}
     for await (const e of iter ?? []) {
@@ -581,7 +594,17 @@ async function rmTree(p) {
   } catch {}
 }
 
-// The first file found under dir (depth-first), or null if it holds none —
+async function assertNoSymlinksUnder(dir) {
+  const st0 = await tjs.lstat(dir);
+  if (st0.isSymbolicLink) fail('symlinks are not supported: ' + dir);
+  if (!st0.isDirectory) return;
+  for await (const e of await tjs.readDir(dir)) {
+    const p = dir + '/' + e.name;
+    const st = await tjs.lstat(p);
+    if (st.isSymbolicLink) fail('symlinks are not supported: ' + p);
+    if (st.isDirectory) await assertNoSymlinksUnder(p);
+  }
+}
 // for naming what kept a directory from being removed.
 async function firstFileIn(dir) {
   try {
@@ -603,7 +626,17 @@ async function copyFile(src, dest) {
 // way to reach npm/npx there — they are .cmd shims CreateProcess won't exec).
 const shellArgv = (cmdline) => IS_WIN ? ['cmd', '/c', cmdline] : ['sh', '-c', cmdline];
 // npm/npx-style argv: pass through on POSIX, hop through cmd /c on Windows.
-const nodeToolArgv = (argv) => IS_WIN ? ['cmd', '/c', ...argv] : argv;
+// Reject cmd.exe metacharacters in arguments on Windows so argv elements
+// cannot break out into shell commands.
+const nodeToolArgv = (argv) => {
+  if (!IS_WIN) return argv;
+  for (const a of argv) {
+    if (/[&|<>^%!\r\n"]/.test(String(a))) {
+      fail('unsafe argument for Windows command invocation: ' + JSON.stringify(a));
+    }
+  }
+  return ['cmd', '/c', ...argv];
+};
 
 const SKILL_DIRS = ['.claude/skills/tinyjs', '.agents/skills/tinyjs'];
 
@@ -943,13 +976,28 @@ function withTimeout(promise, ms) {
 // The tag comes off github.com's /releases/latest redirect (→ /releases/tag/
 // vX.Y.Z), not the REST API: unauthenticated API calls are capped at 60 an
 // hour per IP, which shared CI runners hit constantly (#51).
-// TINYJS_UPDATE_URL is a test hook (point it at a listener that drops
-// connections); only a tag that parses as a version is ever used.
-const LATEST_URL = tjs.env.TINYJS_UPDATE_URL || `https://github.com/${REPO}/releases/latest`;
+// TINYJS_UPDATE_URL is a local test hook (restricted to loopback URLs so a
+// stray environment variable cannot hijack updates over the network).
+const DEFAULT_LATEST_URL = `https://github.com/${REPO}/releases/latest`;
+const LATEST_URL = (() => {
+  const override = tjs.env.TINYJS_UPDATE_URL;
+  if (!override) return DEFAULT_LATEST_URL;
+  try {
+    const u = new URL(override);
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')) {
+      return u.href;
+    }
+  } catch {}
+  return DEFAULT_LATEST_URL;
+})();
+const LATEST_IS_LOCAL = LATEST_URL !== DEFAULT_LATEST_URL;
 
 function tagFromUrl(url) {
-  const tag = String(url || '').replace(/\/+$/, '').split('/').pop();
-  return parseVer(tag) ? tag : null;
+  try {
+    const u = new URL(String(url || ''));
+    const tag = u.pathname.replace(/\/+$/, '').split('/').pop() || '';
+    return /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag) && parseVer(tag) ? tag : null;
+  } catch { return null; }
 }
 
 // Rejects after ms instead of resolving null, so the reason can be reported.
@@ -972,7 +1020,10 @@ async function latestViaFetch(ms) {
     }), ms);
     if (res.status >= 300 && res.status < 400) {
       const next = new URL(res.headers.get('location') || '', url);
-      if (next.protocol !== 'https:' && next.protocol !== 'http:') {
+      const okProto = next.protocol === 'https:' ||
+        (LATEST_IS_LOCAL && next.protocol === 'http:' &&
+         (next.hostname === '127.0.0.1' || next.hostname === 'localhost' || next.hostname === '[::1]'));
+      if (!okProto) {
         throw new Error(`refusing redirect to ${next.protocol}`);
       }
       url = next.href;
@@ -991,11 +1042,13 @@ async function latestViaFetch(ms) {
 // didn't ("closed before established", #67). A failed check means `tinyjs
 // update` can't fix whatever is wrong, so this last attempt stays even with a
 // fixed fetch. curl ships with macOS, Linux distros and Windows 10 1803+.
-// --proto keeps every hop http(s); the URL sits after -- so it can't parse as
-// a flag.
+// --proto keeps every hop https (or http only for loopback tests); the URL
+// sits after -- so it can't parse as a flag.
 async function latestViaCurl() {
+  const protos = LATEST_IS_LOCAL ? '=http,https' : '=https';
   const p = tjs.spawn(['curl', '-sS', '-I', '-L', '--max-redirs', '5',
-    '--proto', '=http,https', '--proto-redir', '=http,https',
+    '--proto', protos, '--proto-redir', protos,
+    ...(LATEST_IS_LOCAL ? [] : ['--tlsv1.2']),
     '--connect-timeout', '10', '--max-time', '15', '-A', 'tinyjs-cli',
     '-o', IS_WIN ? 'NUL' : '/dev/null',
     '-w', '%{http_code} %{url_effective}', '--', LATEST_URL],
@@ -1265,6 +1318,17 @@ async function checkMinVersion(cfg) {
   }
 }
 
+function assertProjectRelPath(field, value) {
+  if (value == null) return;
+  if (typeof value !== 'string' || !value || /[\x00-\x1f\x7f]/.test(value)) {
+    fail(`tinyjs.json "${field}" must be a non-empty relative path`);
+  }
+  const norm = value.replace(/\\/g, '/');
+  if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || norm.split('/').includes('..')) {
+    fail(`tinyjs.json "${field}" must stay inside the project directory (got ${JSON.stringify(value)})`);
+  }
+}
+
 async function loadConfig() {
   if (!(await exists('tinyjs.json'))) {
     fail('no tinyjs.json here — run this from a tinyjs project (or `tinyjs new <dir>` to create one)');
@@ -1275,7 +1339,32 @@ async function loadConfig() {
   const osKey = IS_WIN ? 'windows' : IS_LINUX ? 'linux' : 'macos';
   const cfg = applyEnvOverrides(mergeConfig(raw, raw[osKey]));
   for (const k of OS_KEYS) delete cfg[k]; // the blocks themselves aren't config
-  if (!cfg.name) fail('tinyjs.json needs a "name"');
+  if (!cfg.name || typeof cfg.name !== 'string') fail('tinyjs.json needs a "name"');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.name) || cfg.name.includes('..')) {
+    fail('tinyjs.json "name" must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ (got ' + JSON.stringify(cfg.name) + ')');
+  }
+  if (cfg.title != null) {
+    if (typeof cfg.title !== 'string' || !cfg.title.trim() ||
+        /[\x00-\x1f\x7f/\\:]/.test(cfg.title) || /^[.-]/.test(cfg.title) ||
+        cfg.title === '.' || cfg.title === '..') {
+      fail('tinyjs.json "title" contains disallowed path or control characters (got ' + JSON.stringify(cfg.title) + ')');
+    }
+  }
+  if (cfg.version != null) {
+    if (typeof cfg.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(cfg.version)) {
+      fail('tinyjs.json "version" must match /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/ (got ' + JSON.stringify(cfg.version) + ')');
+    }
+  }
+  if (cfg.id != null) {
+    if (typeof cfg.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(cfg.id) || cfg.id.includes('..')) {
+      fail('tinyjs.json "id" must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/ (got ' + JSON.stringify(cfg.id) + ')');
+    }
+  }
+  assertProjectRelPath('backend', cfg.backend);
+  assertProjectRelPath('inject', cfg.inject);
+  assertProjectRelPath('icon', cfg.icon);
+  assertProjectRelPath('frontend.dir', cfg.frontend?.dir);
+  assertProjectRelPath('frontend.dist', cfg.frontend?.dist);
   if (cfg.activation && !['regular', 'accessory'].includes(cfg.activation)) {
     fail('tinyjs.json "activation" must be "regular" or "accessory"');
   }
@@ -1408,19 +1497,23 @@ async function generateBuild(cfg, dev = false) {
     // node_modules anyway; bundle (a .ts entry) to use npm packages.
     await tjs.makeDir(B + '/src');
     const fe0 = cfg.frontend ?? {};
-    const skip = new Set(['frontend', '.build', 'node_modules', 'dist', '.git']);
+    const skip = new Set(['frontend', '.build', 'node_modules', 'dist', '.git', '.publish-prev']);
     if (entryDir === '.') {
       for (const d of [fe0.dir, fe0.dist]) if (d) skip.add(String(d).replace(/^\.\//, '').split('/')[0]);
       // These ship on their own paths; a copy here would put unsigned code
       // in Resources/app (and duplicate the data).
-      for (const d of [RESOURCES_DIR, EXECUTABLES_DIR, 'assets']) skip.add(d);
+      for (const d of [RESOURCES_DIR, EXECUTABLES_DIR, 'assets', 'extras']) skip.add(d);
     }
     const iter = await tjs.readDir(entryDir);
     for await (const e of iter) {
-      if (skip.has(e.name)) continue;
+      if (skip.has(e.name) || e.name === '.DS_Store') continue;
+      if (entryDir === '.' && e.name.startsWith('.')) continue;
+      if (SECRET_FILE_RE.test(e.name)) continue;
       const s = entryDir + '/' + e.name;
       const d = B + '/src/' + e.name;
-      if (e.isDirectory) await copyTree(s, d);
+      const st = await tjs.lstat(s);
+      if (st.isSymbolicLink) fail('symlinks are not supported: ' + s);
+      if (st.isDirectory) await copyTree(s, d, { skipSecrets: true });
       else await tjs.writeFile(d, await tjs.readFile(s));
     }
   }
@@ -1430,7 +1523,7 @@ async function generateBuild(cfg, dev = false) {
   // page would reach ../../shared in dev but nothing in a build.
   const sharedDir = sharedDirFor(backendEntry);
   if (sharedDir && await exists(sharedDir)) {
-    await copyTree(sharedDir, B + '/shared');
+    await copyTree(sharedDir, B + '/shared', { skipSecrets: true });
   } else if (entryDir === 'src' && await exists('src/shared')) {
     console.log('tinyjs: src/shared/ is only shared with a backend in src/backend/ — ' +
                 'move src/main.js (and the files it imports) there');
@@ -1471,7 +1564,7 @@ async function generateBuild(cfg, dev = false) {
     fail(frontendSrc + '/index.html not found');
   }
   if (!dev && (await exists(noMain ? frontendSrc : frontendSrc + '/index.html'))) {
-    await copyTree(frontendSrc, B + '/frontend');
+    await copyTree(frontendSrc, B + '/frontend', { skipSecrets: true });
   }
 
   // Frontend location at runtime: dev uses the project sources in place;
@@ -1515,12 +1608,13 @@ try {
   ].filter(Boolean).join('\n');
 
   let entry = `import { createApp } from './bridge.js';
-import * as appMod from './src/${entryName}';
+import * as appMod from ${JSON.stringify('./src/' + entryName)};
 
 ${frontendResolver}
 ${resourceResolver}
 
 const app = await createApp({
+  isDev: ${JSON.stringify(dev)},
   htmlPath: ${devUrl ? 'FRONTEND' : "FRONTEND + '/index.html'"},
   title: ${JSON.stringify(cfg.title)},
   size: ${JSON.stringify(cfg.size)},
@@ -1826,7 +1920,7 @@ async function overlayAlpine(dir, name, ts) {
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${name}</title>
+    <title>${escXml(name)}</title>
   </head>
   <body>
     <section id="center" x-data="hello">
@@ -1879,6 +1973,11 @@ async function newFromTemplate(dir, name) {
     const fw = VITE_FRAMEWORKS[await chooseTty('Framework:', VITE_FRAMEWORKS)];
     const lang = await chooseTty('Language:', ['TypeScript', 'JavaScript']);
     template = fw + (lang === 0 ? '-ts' : '');
+  } else {
+    const allowedTemplates = new Set(VITE_FRAMEWORKS.flatMap((f) => [f, f + '-ts']));
+    if (!allowedTemplates.has(template)) {
+      fail(`unknown --template ${JSON.stringify(template)} (expected one of: ${choices})`);
+    }
   }
 
   // Probe everything at once: a handful of `--version`s in parallel.
@@ -1947,17 +2046,18 @@ async function cmdNew() {
 
   await copyTree(TOOL_DIR + 'template', dir);
   const cfgPath = dir + '/tinyjs.json';
-  let cfg = dec.decode(await tjs.readFile(cfgPath)).replaceAll('__NAME__', name);
+  const cfgObj = JSON.parse(dec.decode(await tjs.readFile(cfgPath)));
+  for (const k of Object.keys(cfgObj)) {
+    if (typeof cfgObj[k] === 'string') cfgObj[k] = cfgObj[k].replaceAll('__NAME__', name);
+  }
   // Record the tinyjs this app was made with, so running it on an older one
   // says so instead of half-working. A source checkout has no version to
   // stamp, so scaffolds from a checkout simply omit the key.
   const stamp = await toolVersion();
   if (parseVer(stamp)) {
-    const o = JSON.parse(cfg);
-    o.minTinyjsVersion = String(stamp).replace(/^v/, '');
-    cfg = JSON.stringify(o, null, 2) + '\n';
+    cfgObj.minTinyjsVersion = String(stamp).replace(/^v/, '');
   }
-  await tjs.writeFile(cfgPath, enc.encode(cfg));
+  await tjs.writeFile(cfgPath, enc.encode(JSON.stringify(cfgObj, null, 2) + '\n'));
 
   await writeAgentSkill(dir);
 
@@ -2069,7 +2169,12 @@ function pickIcon(html, base) {
     if (!score) continue;
     if (rel.includes('mask-icon')) score -= 40;
     score += Math.min(+(tag.match(/sizes=["'](\d+)x\d+/i)?.[1] ?? 0), 2048);
-    try { cands.push({ score, url: new URL(decodeEntities(href), base).href }); } catch { }
+    try {
+      const resolved = new URL(decodeEntities(href), base);
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        cands.push({ score, url: resolved.href });
+      }
+    } catch { }
   }
   cands.sort((a, b) => b.score - a.score);
   return cands[0]?.url ?? null;
@@ -2104,8 +2209,23 @@ async function fetchCapped(url, ua, { timeout, cap }) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
   try {
-    const res = await fetch(url, { headers: { 'user-agent': ua }, signal: ctl.signal });
-    if (!res.ok) return null;
+    let cur = new URL(url);
+    if (cur.protocol !== 'http:' && cur.protocol !== 'https:') return null;
+    let res = null;
+    for (let hop = 0; hop < 5; hop++) {
+      res = await fetch(cur.href, { headers: { 'user-agent': ua }, redirect: 'manual', signal: ctl.signal });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        try { await res.body?.cancel(); } catch {}
+        if (!loc) return null;
+        const next = new URL(loc, cur);
+        if (next.protocol !== 'http:' && next.protocol !== 'https:') return null;
+        cur = next;
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) return null;
     const reader = res.body.getReader();
     const chunks = [];
     let total = 0;
@@ -2711,6 +2831,10 @@ async function maybeWriteCliShim(cfg, appBundle) {
   if (i < 0) return;
   const next = args[i + 1];
   const name = next && !next.startsWith('--') ? next : cfg.name;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || name.includes('..')) {
+    fail('--cli name must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ (got ' + JSON.stringify(name) + ')');
+  }
+  const safeTitle = String(cfg.title ?? cfg.name).replace(/[\r\n]/g, ' ');
   const isWin = tjs.env.OS === 'Windows_NT';
   await tjs.makeDir('dist/bin', { recursive: true });
   const shimPath = 'dist/bin/' + name + (isWin ? '.cmd' : '');
@@ -2721,12 +2845,12 @@ async function maybeWriteCliShim(cfg, appBundle) {
     // exec, so signals and the exit code belong to the app rather than to a
     // shell sitting in front of it. "$@" quoted keeps paths with spaces whole.
     : `#!/bin/sh\n`
-      + `# ${cfg.title} — run from a terminal. Files named here reach the app\n`
+      + `# ${safeTitle} — run from a terminal. Files named here reach the app\n`
       + `# through onOpenFiles, whether it was already running or not.\n`
       + `DIR="$(cd "$(dirname "$0")" && pwd)"\n`
       + `exec "${target}" "$@"\n`;
   await tjs.writeFile(shimPath, enc.encode(body));
-  if (!isWin) await tryRun(['chmod', '+x', shimPath]);
+  if (!isWin) await tryRun(['chmod', '+x', '--', shimPath]);
   console.log(`==> cli shim: ${shimPath}`);
   // Windows has no /usr/local/bin and no ln -sf; printing the Unix line there
   // told users to run a command that cannot work.
@@ -2749,6 +2873,9 @@ const escXml = (s) => String(s ?? '')
 
 async function cmdBuild() {
   const cfg = await loadConfig();
+  if (cfg.debug) {
+    console.log('tinyjs: WARN: "debug" is enabled in tinyjs.json — DevTools will be active in the built app');
+  }
   // Same staleness guard `dev` has, and it matters more here: a build SHIPS
   // the launcher (dist/launcher.exe) and, on Windows, shells out to it to
   // stamp the app icon — so a stale binary doesn't just run old code, it goes
@@ -3054,8 +3181,9 @@ async function cmdBuild() {
       : Array.isArray(wc)
         ? ([...new Set(wc.map((n) => names[String(n).toLowerCase()]).filter(Boolean))].join(',') || 'none')
         : '';
+    const cleanChrome = (v) => String(v ?? '').replace(/[\t\r\n]/g, '');
     extraKeys += `
-  <key>TinyjsChrome</key>        <string>${[bit(ch.frame), controls, bit(ch.transparent), escXml(vib), bit(ch.squareCorners), bit(ch.acceptsFirstMouse), wcp ? `${wcp.x | 0},${wcp.y | 0}` : ''].join('&#9;')}</string>`;
+  <key>TinyjsChrome</key>        <string>${[bit(ch.frame), cleanChrome(controls), bit(ch.transparent), escXml(cleanChrome(vib)), bit(ch.squareCorners), bit(ch.acceptsFirstMouse), wcp ? `${wcp.x | 0},${wcp.y | 0}` : ''].join('&#9;')}</string>`;
   }
   const schemes = cfg.urlScheme ? [].concat(cfg.urlScheme) : [];
   if (schemes.length) {
@@ -3198,6 +3326,9 @@ async function cmdBuild() {
     const flags = [...(identity === '-' ? [] : ['--options', 'runtime', '--timestamp']),
                    '--identifier', cfg.id + '.' + f.replace(/[^A-Za-z0-9.-]/g, '-')];
     if (helperEnts[f]) {
+      if (identity !== '-' && helperEnts[f].includes('com.apple.security.get-task-allow')) {
+        fail(`executableEntitlements for ${f}: com.apple.security.get-task-allow is not allowed with a Developer ID signing identity`);
+      }
       const ent = '.build/entitlements-' + f + '.plist';
       await tjs.writeFile(ent, enc.encode(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -3230,7 +3361,8 @@ async function cmdBuild() {
     await run(['codesign', '--force', ...sigFlags, '--sign', identity, bin],
               identity === '-' ? { stdout: 'ignore', stderr: 'ignore' } : { stdout: 'ignore' });
   }
-  if (!(await tryRun(['codesign', '--verify', '--strict', '--deep', APP]))) {
+  if (!(await tryRun(['codesign', '--verify', '--strict', '--deep', '--', APP]))) {
+    if (identity !== '-') fail('bundle signature verification failed: ' + APP);
     console.log('warning: bundle signature did not verify: ' + APP);
   }
 
@@ -3624,7 +3756,7 @@ async function cmdPublish() {
     // Extras too (an install.sh): copy them over again, modes and all.
     await shipExtras(cfg, stage + '/' + cfg.name, null);
     await tjs.makeDir(PUB, { recursive: true });
-    await run(['tar', '-czf', PUB + '/' + zipName, '-C', stage, cfg.name]);
+    await run(['tar', '-czf', PUB + '/' + zipName, '-C', stage, '--', cfg.name]);
   } else if (IS_WIN) {
     // Stage dist/ under a named folder so the zip's one top-level entry is
     // the app folder (what update.js swaps in); bsdtar (Windows 10+) writes
@@ -3674,6 +3806,7 @@ async function cmdPublish() {
       ? dec.decode(await tjs.readFile(args[ni + 1])).trim()
       : args[ni + 1];
   }
+  if (cfg.id) manifest.appId = cfg.id;
   if (expires) manifest.expires = expires;
   const output = signingKey ? await signManifest(manifest, signingKey, publicKey, { signedOnly }) : manifest;
   await tjs.writeFile(PUB + '/manifest.json', enc.encode(JSON.stringify(output, null, 2) + '\n'));
