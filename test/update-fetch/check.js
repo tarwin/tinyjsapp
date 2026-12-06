@@ -84,7 +84,10 @@ async function readAll(s) {
 
 async function cli(url, env = {}) {
   const t0 = Date.now();
-  const p = tjs.spawn([tjs.exePath, 'run', inst + '/cli.js', 'update', '--check'], {
+  // Windows: txiki resolves cli.js's relative imports against the wrong
+  // directory when the script path mixes / and \ — hand it backslashes.
+  const script = tjs.env.OS === 'Windows_NT' ? (inst + '/cli.js').replace(/\//g, '\\') : inst + '/cli.js';
+  const p = tjs.spawn([tjs.exePath, 'run', script, 'update', '--check'], {
     env: { ...tjs.env, TINYJS_UPDATE_URL: url, ...env },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });

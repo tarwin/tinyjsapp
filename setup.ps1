@@ -19,6 +19,9 @@ Set-Location $PSScriptRoot
 
 $TJS_VERSION = if ($env:TJS_VERSION) { $env:TJS_VERSION } else { 'v26.11.0' }
 $WEBVIEW2_VERSION = '1.0.2903.40'
+# SHA256 of build/native/include/WebView2.h in that NuGet package (checked
+# 2026-12-06). Change it together with the version.
+$WEBVIEW2_H_SHA256 = '8d298691104964129bd6bd8fc3119608607d794135752dc02217f72f7bddedb1'
 $REPO = 'tarwin/tinyjsapp'
 
 # The machine's architecture, read from the registry rather than this
@@ -97,7 +100,13 @@ if (-not (Test-Path 'native\include\WebView2.h')) {
     Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$WEBVIEW2_VERSION" -OutFile $pkg -UseBasicParsing
     $dst = Join-Path $env:TEMP "webview2-$tok"
     Expand-Archive -Force $pkg $dst
-    Copy-Item (Join-Path $dst 'build\native\include\WebView2.h') 'native\include\WebView2.h'
+    $hdr = Join-Path $dst 'build\native\include\WebView2.h'
+    $got = (Get-FileHash -Algorithm SHA256 $hdr).Hash.ToLower()
+    if ($got -ne $WEBVIEW2_H_SHA256) {
+        Remove-Item -Recurse -Force $pkg, $dst
+        throw "WebView2.h checksum mismatch (expected $WEBVIEW2_H_SHA256, got $got)"
+    }
+    Copy-Item $hdr 'native\include\WebView2.h'
     Remove-Item -Recurse -Force $pkg, $dst
 }
 

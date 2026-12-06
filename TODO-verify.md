@@ -57,59 +57,98 @@ macOS arm64, 2026-12-06 (seen):
       default `TINYJS_DOWNLOADS=ask`, and `app://` `/__tiny/file//etc/hosts` is
       refused when `readAccess` is unset
 
-Windows (x64 and ARM64) - NOT YET VERIFIED:
-- [ ] `setup.ps1` runs cleanly on Windows PowerShell 5.1 and PowerShell 7:
-      TLS 1.2 enforced, `-UseBasicParsing` works, random temp paths cleaned up,
-      ARM64 `tjs-windows-arm64.zip` verified against `checksums.txt`, and
-      `native/launcher-win.exe` compiles cleanly with both MinGW-w64 `g++` (x64)
-      and llvm-mingw `aarch64-w64-mingw32-clang++` (ARM64)
-- [ ] pin the exact SHA256 of `WebView2.h` (`1.0.2903.40`) in `setup.ps1` once
-      verified on a Windows machine
-- [ ] DLL search order & WebView2 loader: place a canary `WebView2Loader.dll`
-      in `%TEMP%` and app working dir, launch a built app, verify `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`
-      and builtin loader (`m_lib{}`) prevent loading any untrusted DLL
-- [ ] main window RPC (`SecMsgHandler("main")` + `sec_shim_js("main", false)` + `route_ret`):
-      verify normal `tiny.api.call` / `tiny.*` calls still work in main AND
-      secondary windows (including `test/smoke.html` and `test/resources/check.py`)
-- [ ] adversarial origin spoofing probe on Windows: confirm posting a non-array
-      `window.chrome.webview.postMessage(...)` or navigating rapidly cannot forge
-      origin or desynchronize `tinyjs_msg_sources`; confirm `on_invoke` does not
-      log raw RPC payloads under `TINYJS_LAUNCHER_DEBUG`
-- [ ] `origin_from_uri` on Windows: confirm `data:`, `javascript:`, `about:`,
-      `blob:`, and UNC `file://server/share` all resolve to `"null"`, userinfo
-      `user@host` is stripped, and host/port are lowercased
-- [ ] `CLIPBOARD_READ` permission in `win32_edge.hh`: confirm third-party sites
-      and iframes are no longer auto-granted silent clipboard read without prompt
-- [ ] `DropMsgHandler`: confirm file drop messages from non-own origins are ignored
-- [ ] `FilesChan` + `native/tiny_files_win.h`: run `test/files/` full suite
-      (including Worker shared-buffer stage 2); verify `op == "appdir"` is
-      refused on the shared buffer, `FilesChan::stopped` exits cleanly on
-      reload/window close under a tight Worker loop, `COM¹`/`LPT²` UTF-8
-      superscript device names are rejected, single-file `move` while writable
-      is open returns `ELOCKED`, `truncate` respects exclusive lock, and 256
-      open handle cap returns `EMFILE`
-- [ ] `/__tiny/file/` and `UncHandler`: confirm `/__tiny/file/` rejects UNC
-      (`\\server\share`), device paths (`\\?\`, `\\.\`), and ADS (`file.txt:stream`),
-      confines reads to `TINYJS_READ_ACCESS` or `g_app_root` + sibling `shared/`,
-      and adds `X-Content-Type-Options: nosniff`; confirm `UncHandler::Invoke`
-      is gated to `pageOrigin == "file://"`, sends `ACAO: null` + `CSP: sandbox`
-      + `nosniff`, and streams bounded ranges via `OffsetStream` without heap
-      over-read or 32-bit truncation
-- [ ] named pipes: confirm single-instance `--open` and session pipe connect
-      with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` and `pipe_server_is_us`
-      rejects a pipe owned by another SID before sending `HELLO <token>`
-- [ ] navigation, popups, downloads, shell, secrets, flags on Windows:
-      `NAVHOOK 1` fails closed on `NAVQ` timeout, remote `"url"` wrappers default
-      to `downloads: "ask"`, >999 download collisions append random suffix instead
-      of overwriting, `do_shell` blocks `ms-msdt:`/`search-ms:`/`ms-officecmd:`/`javascript:`/`data:`,
-      `TINYJS_DEBUG=0`/`false` keeps DevTools off, `TINYJS_TEST_AUTODLG` is
-      ignored in built apps (`TINYJS_APP_EXE` set)
-- [ ] `docs/public/install.ps1`: verify real install + checksum verification,
-      rejection of path-traversal `TINYJS_VERSION` and unsafe `TINYJS_HOME`
-      (`C:\`, `$env:USERPROFILE`, git repo), and that `TINYJS_INSTALL_ZIP` is
-      no longer honored
-- [ ] `cli.js` Windows checks: `nodeToolArgv` rejects cmd.exe metacharacters
-      (`&|<>^%!"`), `test/signed-updates/check.py`, `test/update-fetch/check.js`
+Windows (ARM64 laptop, x64 launcher via MinGW g++; Windows PowerShell 5.1), 2026-12-06 (seen):
+- [x] `native/launcher-win.cc` DID NOT COMPILE on this branch (`origin_from_uri`
+      used in `DropMsgHandler` before its forward declaration) - fixed, builds
+      clean with MinGW-w64 g++ 16.1 (x64)
+- [x] `setup.ps1` on Windows PowerShell 5.1 from a clean copy: ARM64
+      `tjs-windows-arm64.zip` passed `checksums.txt` (and is AA64), WebView2 header
+      fetched, no `tjs-arm64-*`/`webview2-*`/`txiki-*` left in `%TEMP%`, bad
+      `TINYJS_TJS_RELEASE` (`../../evil`) rejected before any download
+- [x] `WebView2.h` 1.0.2903.40 pinned in `setup.ps1` (sha256 `8d2986…ddedb1`, the
+      repo copy and a fresh NuGet download agree); a wrong pin aborts and leaves
+      no header behind
+- [x] DLL planting: canary `WebView2Loader.dll` (x64, writes a marker on load;
+      self-tested from an x64 loader) in the app dir, its frontend dir, `%TEMP%`,
+      the repo root, and next to `native/launcher-win.exe` - never loaded, app
+      ran normally (builtin loader)
+- [x] page RPC in main + secondary windows: `test/page-origin/app` 0 FAIL
+      (incl. `win.open` sub page), `test/files/app` main 108 PASS / 0 FAIL
+- [x] origin spoofing (scratch probe app, `pageOrigin: "app"`): object/number/
+      no-colon/non-digit/16-digit-seq posts and a payload trying to append its own
+      `"origin"` never reach the backend; a window hopping 9x between two
+      loopback origins while firing calls during unload: 133 calls, 0 with
+      stamped != the page's own origin; `TINYJS_LAUNCHER_DEBUG=1` output never
+      contains the payload secret. (`on_invoke` / `tinyjs_msg_sources` are now
+      dead code - main goes through `SecMsgHandler` too.)
+- [x] `origin_from_uri`: function compiled out of launcher-win.cc into a test, 23
+      cases (data/javascript/about/blob, `blob:https://`, UNC `file://server/`,
+      userinfo, `a.com@evil.com`, case, default ports, IPv6, bad schemes) all right
+- [x] `CLIPBOARD_READ`: third-party window prompts, cross-origin iframe is
+      rejected. FOUND + FIXED: leaving the app's OWN pages to the prompt meant a
+      window opened while that prompt was up got its first document with no
+      `chrome.webview` (no tiny client, `__invoke` undefined) - bisected to this
+      header. `win32_edge.hh` now grants only `file:///` and `app://localhost`;
+      own page reads silently again, hop-0 page wired
+- [x] `tiny_files_win.h` / `FilesChan` (scratch probe): `COM¹`, `LPT²`, `COM³.txt`,
+      `com¹.log`, CON/NUL/COM1/LPT9 rejected while COMX/COM⁴/COM10/LPT¹x are
+      allowed; single-file `move` with a writable open -> ELOCKED (works after
+      abort); 256 opens then EMFILE (reaches the page as `UnknownError`: tiny-files.js
+      has no name for it); truncate-by-path under an exclusive sync handle ->
+      ELOCKED, size untouched; `appdir`/`watch`/`chan`/`bell` on the shared buffer
+      -> EINVAL and the channel still answers; reload under a Worker spinning on
+      sync reads came back in 54 ms and tiny.files works after. Worker phases:
+      sq1/sq2 PASS, pg1 -> pg2 PASS (10200 rows survive the kill; needs a shared
+      `TINYJS_FILES_DIR`)
+- [x] `/__tiny/file/` (scratch probe): app-root file 200 with `nosniff` +
+      `CSP: sandbox`; `C:/Windows/win.ini`, `../..` traversal -> 403 outside
+      readAccess; `//localhost/C$`, `%5C%5C` UNC, `//?/`, `//./`, encoded `\\?\` -> 403;
+      ADS via fileURL -> 403, via an app path (plain and `%3A`) -> 400
+- [x] `NAVHOOK 1` fails closed: `onNavigate` answering after 1.5 s -> navigation
+      never started, page stayed; a prompt answer loads. Docs said slow = allow:
+      `tiny.d.ts`, `site-wrappers.md` and the bridge comment updated
+- [x] `do_shell`: FOUND + FIXED (code; not fired live - a miss would launch the
+      handler on the desktop): `search:` is registered on Windows with the same
+      Explorer handler as `search-ms:` (HKCR\search) and was not blocked; leading
+      blanks/controls also skipped the prefix check. Both now blocked
+- [x] single-instance `--open` on a built app with the new pipe flags: second
+      launch forwarded its file (`onOpenFiles`) and exited in 273 ms
+- [x] `docs/public/install.ps1` (PS 5.1): real v0.80.0 arm64 install into a
+      scratch `TINYJS_HOME` (PATH block removed for the test) with checksum
+      verified; `TINYJS_VERSION=../../x` rejected before anything is created;
+      guard refuses `C:\`, `C:`, `$env:USERPROFILE` (with/without `\`), and a git
+      repo (guard lines run on their own); `TINYJS_INSTALL_ZIP` no longer read
+- [x] `cli.js`: TS backend in a folder named `a&b` -> "unsafe argument for Windows
+      command invocation" (normal folder builds). NOTE: any project under a folder
+      with `& % ! ^ " < > |` in its path can no longer use esbuild/npm on Windows
+- [x] headless suites PASS: api-gate, audio-filter-rows, capabilities (needs
+      `TINY_JS=<abs>` here), event-gate, shell-open-gate, update-redirects,
+      update-versions, update-install-check, update-fetch (all 6 incl. tarpit;
+      harness fixed for mixed-slash paths), signed-updates runtime-check (73) and
+      check.py (packaged-app step is macOS-only). These txiki quirks predate this
+      branch: run them as `bin\tjs.exe run test\x\check.js` (forward slashes
+      can't resolve `../../runtime`)
+- [x] `UncHandler` range fix (code): an ignored `Range` (`bytes=-500`, start past
+      EOF) sent the whole file under a short `Content-Length`
+
+Windows - still NOT verified:
+- [ ] PowerShell 7 run of `setup.ps1` / `install.ps1` (fetching a portable pwsh
+      was blocked in the agent session)
+- [ ] ARM64 launcher via llvm-mingw `aarch64-w64-mingw32-clang++` (not installed
+      here; CI builds it)
+- [ ] `pipe_server_is_us` against a squatter owned by another SID (needs an
+      elevated shell for the SYSTEM scheduled task, see #29.2)
+- [ ] `UncHandler` live on a real `\\server\share` (only reviewed + range fix)
+- [ ] `DropMsgHandler` from a non-own origin with a real dropped file (WebView2
+      refuses synthetic File objects, so a page can't fake one; code reviewed)
+- [ ] `test/resources/check.py`: `tinyjs publish` crashes `C:\Windows\System32\tar.exe`
+      (0xC0000005) - same on main, not this branch; not reproduced by hand
+- [ ] downloads >999 collisions, `TINYJS_DEBUG=0`, `TINYJS_TEST_AUTODLG` in built
+      apps, remote `"url"` downloads default `ask` - code reviewed only
+- [ ] WebView2 quirk, only seen with a clipboard prompt: while a permission
+      prompt is pending, a window opened meanwhile gets an unwired first
+      document. Own pages no longer prompt for clipboard; check whether other
+      prompts (a wrapped site's camera/clipboard ask) do the same
 
 Linux arm64 (Ubuntu 24.04 VM, GNOME Wayland + XWayland; Ubuntu 22.04 in a
 container, Debian 12 for the awk check), 2026-12-06 (seen). Three bugs found here, all

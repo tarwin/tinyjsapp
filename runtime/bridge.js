@@ -4756,7 +4756,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           // Navigation policy ask: NAVQ <qid> <winid>\t<url>\t<frame>.
           // The launcher holds the webview's decision handler, so answer
           // promptly. Main-frame http(s): an app with no onNavigate (or one
-          // that returns nothing) allows; the launcher allows after 400ms.
+          // that returns nothing) allows; with onNavigate (NAVHOOK 1) the
+          // launcher DENIES after 400ms (fails closed).
           // Any other scheme (mailto:, ms-settings:, someapp://…, in any
           // frame — #30): only 'external' hands it to the OS; no handler or
           // no verdict denies, and the launcher denies after 400ms. frame is

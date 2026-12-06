@@ -4264,9 +4264,14 @@ static void do_shell(webview_t, void *arg) {
   std::string target = p.size() > 1 ? wire_unescape(p[1]) : "";
   std::string json = "{\"ok\":true}";
   if (op == "open") {
-    std::string low = target;
+    // Leading blanks/controls don't get past the scheme check; "search:" is
+    // Windows' alias for search-ms: (same Explorer handler, HKCR\search).
+    size_t lead = 0;
+    while (lead < target.size() && (unsigned char)target[lead] <= 0x20) lead++;
+    std::string low = target.substr(lead);
     for (auto &c : low) c = (char)tolower((unsigned char)c);
     bool blocked = low.rfind("ms-msdt:", 0) == 0 || low.rfind("search-ms:", 0) == 0 ||
+                   low.rfind("search:", 0) == 0 ||
                    low.rfind("ms-officecmd:", 0) == 0 || low.rfind("javascript:", 0) == 0 ||
                    low.rfind("vbscript:", 0) == 0 || low.rfind("data:", 0) == 0;
     if (blocked) {
@@ -5024,6 +5029,8 @@ static const char *DROP_FORWARD_JS =
     "});"
     "})();";
 
+static std::string origin_from_uri(const std::string &uri); // origin stamping, below
+
 struct DropMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
   ULONG refs = 1;
   ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
@@ -5102,8 +5109,6 @@ struct DropMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
     return S_OK;
   }
 };
-
-static std::string origin_from_uri(const std::string &uri); // origin stamping, below
 
 // pageOrigin "app" (#123): each webview's latest MAIN-FRAME navigation url,
 // recorded by NavStartHandler. A document request for it has no Origin header
@@ -6193,6 +6198,8 @@ struct UncHandler : public ICoreWebView2WebResourceRequestedEventHandler {
         end = atoll(range.c_str() + dash + 1);
       if (start < 0 || start >= size) { start = 0; partial = false; }
       if (end >= size || end < start) end = size - 1;
+      // an ignored Range sends the whole file: Content-Length must say so
+      if (!partial) end = size - 1;
     }
     std::wstring headers = L"Access-Control-Allow-Origin: null\n"
                            L"X-Content-Type-Options: nosniff\n"

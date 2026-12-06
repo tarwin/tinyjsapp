@@ -373,9 +373,26 @@ public:
   }
   HRESULT STDMETHODCALLTYPE
   Invoke(ICoreWebView2 * /*sender*/,
-         ICoreWebView2PermissionRequestedEventArgs * /*args*/) {
-    // tinyjs: never auto-grant CLIPBOARD_READ across all origins/iframes;
-    // leave default WebView2 permission prompting in place.
+         ICoreWebView2PermissionRequestedEventArgs *args) {
+    // tinyjs: auto-grant CLIPBOARD_READ only to the app's own pages
+    // (file:// and app://localhost). Any other origin or iframe gets
+    // WebView2's default prompt. (Leaving the app's own read to the prompt
+    // too was worse: while that prompt is up, a window opening meanwhile
+    // gets its first document without chrome.webview, so no tiny client.)
+    COREWEBVIEW2_PERMISSION_KIND kind;
+    if (FAILED(args->get_PermissionKind(&kind)) ||
+        kind != COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ)
+      return S_OK;
+    LPWSTR uri = nullptr;
+    if (FAILED(args->get_Uri(&uri)) || !uri)
+      return S_OK;
+    std::wstring u(uri);
+    CoTaskMemFree(uri);
+    for (auto &c : u)
+      c = (wchar_t)towlower(c);
+    if (u.rfind(L"file:///", 0) == 0 || u.rfind(L"app://localhost/", 0) == 0 ||
+        u == L"app://localhost")
+      args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
     return S_OK;
   }
 
