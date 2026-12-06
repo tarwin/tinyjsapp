@@ -3,6 +3,9 @@
 ObjC.import('Cocoa');
 
 function run(argv) {
+  if (!argv || argv.length < 1 || !argv[0]) {
+    throw new Error('usage: make-icon.jxa <out.png>');
+  }
   const out = argv[0];
   const S = 1024;
   const img = $.NSImage.alloc.initWithSize($.NSMakeSize(S, S));
@@ -32,6 +35,8 @@ function run(argv) {
   const tiff = img.TIFFRepresentation;
   const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-  png.writeToFileAtomically(out, true);
+  if (!png.writeToFileAtomically(out, true)) {
+    throw new Error('failed to write ' + out);
+  }
   return 'wrote ' + out;
 }

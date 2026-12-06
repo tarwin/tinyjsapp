@@ -373,12 +373,9 @@ public:
   }
   HRESULT STDMETHODCALLTYPE
   Invoke(ICoreWebView2 * /*sender*/,
-         ICoreWebView2PermissionRequestedEventArgs *args) {
-    COREWEBVIEW2_PERMISSION_KIND kind;
-    args->get_PermissionKind(&kind);
-    if (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ) {
-      args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
-    }
+         ICoreWebView2PermissionRequestedEventArgs * /*args*/) {
+    // tinyjs: never auto-grant CLIPBOARD_READ across all origins/iframes;
+    // leave default WebView2 permission prompting in place.
     return S_OK;
   }
 

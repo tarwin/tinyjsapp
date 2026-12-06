@@ -355,7 +355,13 @@ private:
 #endif // WEBVIEW_MSWEBVIEW2_BUILTIN_IMPL
 
 #if WEBVIEW_MSWEBVIEW2_EXPLICIT_LINK == 1
+  // tinyjs: when builtin impl is compiled in, do NOT probe bare "WebView2Loader.dll"
+  // via LoadLibraryW (that searches %TEMP% / CWD and enables DLL planting).
+#if WEBVIEW_MSWEBVIEW2_BUILTIN_IMPL == 1
+  native_library m_lib{};
+#else
   native_library m_lib{L"WebView2Loader.dll"};
+#endif
 #endif
 };
 

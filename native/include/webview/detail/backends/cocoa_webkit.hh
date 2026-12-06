@@ -464,22 +464,8 @@ private:
         preferences, yes_value,
         NSString_stringWithUTF8String("fullScreenEnabled"));
 
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_available)
-    if (__builtin_available(macOS 10.13, *)) {
-      NSObject_setValue_forKey(
-          preferences, yes_value,
-          NSString_stringWithUTF8String("javaScriptCanAccessClipboard"));
-      NSObject_setValue_forKey(
-          preferences, yes_value,
-          NSString_stringWithUTF8String("DOMPasteAllowed"));
-    }
-#else
-#error __builtin_available not supported by compiler
-#endif
-#else
-#error __has_builtin not supported by compiler
-#endif
+    // tinyjs: do not globally enable javaScriptCanAccessClipboard / DOMPasteAllowed
+    // on all origins (wrapped third-party sites and iframes must not read clipboard silently).
 
     auto ui_delegate = create_webkit_ui_delegate();
     m_webview =

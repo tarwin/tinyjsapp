@@ -377,8 +377,9 @@ static void launcher_dispatch(webview_t w, void (*fn)(webview_t, void *), void *
   dispatch_async(dispatch_get_main_queue(), ^{ fn(w, arg); });
 }
 
-static int g_sock = -1;
+static std::atomic<int> g_sock{-1};
 static int g_listen_fd = -1;   // bundle mode: launcher listens, backend attaches
+static pid_t g_backend_pid = -1; // bundle mode: expected backend PID for LOCAL_PEERPID
 static std::string g_sock_dir; // bundle mode: private socket dir, cleaned at exit
 static std::mutex g_write_mutex;
 static std::string g_html_path; // empty when target is an http(s) URL
@@ -387,6 +388,7 @@ static std::string g_app_version = "0.0.0";
 // ABOUTHOOK: About reports `MENU about` instead of the standard panel.
 // Written by the socket reader thread, read on the main thread at click time.
 static std::atomic<bool> g_about_to_app{false};
+static std::atomic<bool> g_nav_hook{false};
 static bool g_bundle_mode = false; // launcher IS the .app executable (attach mode)
 #ifdef __APPLE__
 // Secondary windows (the main window lives in the webview library).
@@ -397,6 +399,7 @@ struct TinyWindow {
   NSObject *wdelegate = nil; // TinyWinDelegate
   NSVisualEffectView *effect = nil;
   bool transparent = false; // CHROME transparent (main: g_chrome_transparent)
+  bool is_popup = false;    // window.open() popup — never gets EVAL@* broadcasts
   // win.open({ show: false, parent }): addChildWindow orders the child IN,
   // so the relation waits here until the window's first show (#102).
   std::string pending_parent;
@@ -453,10 +456,15 @@ static void open_inspector_for_key_window(); // defined with the win lookups
 static std::vector<std::string> g_pending_out;
 
 static void sock_write_raw(const std::string &msg) {
+  int fd = g_sock.load();
+  if (fd < 0)
+    return;
   const char *p = msg.data();
   size_t left = msg.size();
   while (left > 0) {
-    ssize_t n = write(g_sock, p, left);
+    ssize_t n = write(fd, p, left);
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
       return;
     p += n;
@@ -492,20 +500,29 @@ static void sock_set_connected(int fd) {
 
 static std::string json_escape(const std::string &s) {
   std::string out = "\"";
-  for (char c : s) {
+  for (size_t i = 0; i < s.size(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    // Escape UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9) for safe JS embedding.
+    if (c == 0xE2 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x80 &&
+        ((unsigned char)s[i + 2] == 0xA8 || (unsigned char)s[i + 2] == 0xA9)) {
+      out += (unsigned char)s[i + 2] == 0xA8 ? "\\u2028" : "\\u2029";
+      i += 2;
+      continue;
+    }
     switch (c) {
     case '"': out += "\\\""; break;
     case '\\': out += "\\\\"; break;
+    case '<': out += "\\u003c"; break;
     case '\n': out += "\\n"; break;
     case '\r': out += "\\r"; break;
     case '\t': out += "\\t"; break;
     default:
-      if ((unsigned char)c < 0x20) {
+      if (c < 0x20) {
         char buf[8];
         std::snprintf(buf, sizeof(buf), "\\u%04x", c);
         out += buf;
       } else {
-        out += c;
+        out += (char)c;
       }
     }
   }
@@ -659,17 +676,13 @@ static NSURL *tiny_read_access_url(NSURL *pageURL) {
   NSString *want = [[NSString stringWithUTF8String:g_read_access.c_str()]
       stringByStandardizingPath];
   NSString *have = [[pageDir path] stringByStandardizingPath];
+  // Only widen to readAccess when readAccess strictly contains pageDir.
+  // Never climb to a common ancestor like "/" when /Applications and ~/Music
+  // diverge: out-of-tree readAccess paths are served through tiny-media://file/.
   if ([have isEqualToString:want] ||
       [have hasPrefix:[want hasSuffix:@"/"] ? want : [want stringByAppendingString:@"/"]])
     return [NSURL fileURLWithPath:want isDirectory:YES];
-  NSArray *a = [want pathComponents], *b = [have pathComponents];
-  NSMutableArray *common = [NSMutableArray array];
-  for (NSUInteger i = 0; i < a.count && i < b.count; i++) {
-    if (![a[i] isEqualToString:b[i]]) break;
-    [common addObject:a[i]];
-  }
-  NSString *anc = common.count ? [NSString pathWithComponents:common] : @"/";
-  return [NSURL fileURLWithPath:anc isDirectory:YES];
+  return pageDir;
 }
 
 // The app://localhost/ URL of a page file under g_app_root, or nil (app mode
@@ -804,7 +817,40 @@ struct DlgReq {
 
 #ifdef __APPLE__
 static NSString *ns(const std::string &s) {
-  return [NSString stringWithUTF8String:s.c_str()];
+  // Never return nil on invalid UTF-8 (passing nil to NSDictionary/NSURL throws
+  // an uncaught NSInvalidArgumentException and crashes the launcher).
+  NSString *r = [[[NSString alloc] initWithBytes:s.data()
+                                          length:s.size()
+                                        encoding:NSUTF8StringEncoding] autorelease];
+  if (!r)
+    r = [[[NSString alloc] initWithBytes:s.data()
+                                  length:s.size()
+                                encoding:NSISOLatin1StringEncoding] autorelease];
+  return r ?: @"";
+}
+static std::string safe_qid_token(const std::string &q) {
+  std::string out;
+  for (unsigned char c : q) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_')
+      out += (char)c;
+  }
+  return out.empty() ? "0" : out.substr(0, 64);
+}
+static bool valid_win_id(const std::string &s) {
+  if (s.empty() || s.size() > 64 || s == "main" || s == "*")
+    return false;
+  for (unsigned char c : s) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '.' || c == '_' || c == '-'))
+      return false;
+  }
+  return true;
+}
+static bool is_http_or_https(NSURL *url) {
+  if (!url || !url.scheme.length) return false;
+  NSString *s = url.scheme.lowercaseString;
+  return [s isEqualToString:@"http"] || [s isEqualToString:@"https"];
 }
 
 // Comma-separated extensions (bridge sends them pre-normalized: lowercase, no
@@ -2494,8 +2540,11 @@ static void do_hotkey(webview_t, void *arg) {
     if (c.alt) mods |= optionKey;
     if (c.shift) mods |= shiftKey;
     int code = c.ok ? keycode_for(c.key) : -1;
-    if (code < 0) {
-      why = c.ok ? "unknown key" : "needs exactly one key plus modifiers";
+    bool is_fn = c.key.size() >= 2 && (c.key[0] == 'f' || c.key[0] == 'F') &&
+                 c.key.find_first_not_of("0123456789", 1) == std::string::npos;
+    if (code < 0 || (mods == 0 && !is_fn)) {
+      why = !c.ok ? "needs exactly one key plus modifiers"
+                  : (code < 0 ? "unknown key" : "global hotkeys require a modifier (or a function key)");
       std::fprintf(stderr, "tinyjs: hotkey \"%s\" not registered: %s\n", req->combo.c_str(),
                    why.c_str());
     } else {
@@ -3342,9 +3391,17 @@ static void do_shell(webview_t, void *arg) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (req->op == "open") {
       if (is_url) {
-        ok = [[NSWorkspace sharedWorkspace] openURL:url];
-        if (!ok)
-          err = "no application registered for URL";
+        NSString *sch = url.scheme.lowercaseString;
+        // Defense-in-depth denylist for dangerous URI schemes.
+        static NSSet *blocked = [[NSSet setWithObjects:
+            @"smb", @"afp", @"nfs", @"applescript", @"javascript", @"data", @"vbscript", nil] retain];
+        if ([blocked containsObject:sch]) {
+          err = "blocked URL scheme";
+        } else {
+          ok = [[NSWorkspace sharedWorkspace] openURL:url];
+          if (!ok)
+            err = "no application registered for URL";
+        }
       } else if ([fm fileExistsAtPath:path]) {
         ok = [[NSWorkspace sharedWorkspace]
             openURL:[NSURL fileURLWithPath:path]];
@@ -3754,14 +3811,14 @@ static void do_capture(webview_t, void *arg) {
                         return;
                       }
                       NSBitmapImageRep *rep =
-                          [[NSBitmapImageRep alloc] initWithCGImage:img];
+                          [[[NSBitmapImageRep alloc] initWithCGImage:img] autorelease];
                       NSData *png = [rep
                           representationUsingType:NSBitmapImageFileTypePNG
                                        properties:@{}];
                       std::string p =
                           std::string([NSTemporaryDirectory() UTF8String]) +
                           "tinyjs-shot-" + std::to_string(getpid()) + "-" +
-                          qid + ".png";
+                          safe_qid_token(qid) + ".png";
                       if (!png || ![png writeToFile:ns(p) atomically:YES]) {
                         capture_fail(qid, "png write failed");
                         return;
@@ -3937,8 +3994,8 @@ static void do_thumb(webview_t, void *arg) {
                                    "}");
                                return;
                              }
-                             NSBitmapImageRep *bm = [[NSBitmapImageRep alloc]
-                                 initWithCGImage:rep.CGImage];
+                             NSBitmapImageRep *bm = [[[NSBitmapImageRep alloc]
+                                 initWithCGImage:rep.CGImage] autorelease];
                              NSData *png = [bm
                                  representationUsingType:
                                      NSBitmapImageFileTypePNG
@@ -3947,7 +4004,7 @@ static void do_thumb(webview_t, void *arg) {
                                  std::string(
                                      [NSTemporaryDirectory() UTF8String]) +
                                  "tinyjs-thumb-" + std::to_string(getpid()) +
-                                 "-" + qid + ".png";
+                                 "-" + safe_qid_token(qid) + ".png";
                              if (!png ||
                                  ![png writeToFile:ns(p) atomically:YES]) {
                                sock_write_line("GOT " + qid +
@@ -3970,11 +4027,11 @@ static void do_thumb(webview_t, void *arg) {
 static void do_secret(webview_t, void *arg) {
   SecretReq *req = static_cast<SecretReq *>(arg);
   @autoreleasepool {
-    NSMutableDictionary *q = [@{
+    NSMutableDictionary *q = [[@{
       (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
       (__bridge id)kSecAttrService : ns(req->service),
       (__bridge id)kSecAttrAccount : ns(req->account),
-    } mutableCopy];
+    } mutableCopy] autorelease];
     std::string out;
     if (req->op == "get") {
       q[(__bridge id)kSecReturnData] = @YES;
@@ -3982,12 +4039,9 @@ static void do_secret(webview_t, void *arg) {
       CFTypeRef data = NULL;
       OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &data);
       if (st == errSecSuccess && data) {
-        // No ARC here, so __bridge_transfer would be a no-op and leak the
-        // +1 ref SecItemCopyMatching hands back. Autorelease it instead —
-        // we're inside this function's @autoreleasepool.
         NSData *d = [(NSData *)data autorelease];
-        NSString *s = [[NSString alloc] initWithData:d
-                                            encoding:NSUTF8StringEncoding];
+        NSString *s = [[[NSString alloc] initWithData:d
+                                             encoding:NSUTF8StringEncoding] autorelease];
         out = "{\"ok\":true,\"value\":" +
               (s ? json_escape([s UTF8String]) : std::string("null")) + "}";
       } else if (st == errSecItemNotFound) {
@@ -3997,10 +4051,18 @@ static void do_secret(webview_t, void *arg) {
               std::to_string((long)st) + "\"}";
       }
     } else if (req->op == "set") {
-      SecItemDelete((__bridge CFDictionaryRef)q); // replace semantics
-      q[(__bridge id)kSecValueData] =
-          [ns(req->value) dataUsingEncoding:NSUTF8StringEncoding];
-      OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+      NSData *val = [ns(req->value) dataUsingEncoding:NSUTF8StringEncoding];
+      NSDictionary *upd = @{
+        (__bridge id)kSecValueData : val ?: [NSData data],
+        (__bridge id)kSecAttrAccessible : (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+      };
+      // Atomic update-or-add so a failed write never deletes the existing secret.
+      OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)upd);
+      if (st == errSecItemNotFound) {
+        q[(__bridge id)kSecValueData] = val ?: [NSData data];
+        q[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+        st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+      }
       out = st == errSecSuccess
                 ? "{\"ok\":true}"
                 : "{\"ok\":false,\"error\":\"keychain error " +
@@ -4055,7 +4117,7 @@ static void do_osa(webview_t, void *arg) {
     // NSAppleScript is main-thread-only; long-running scripts briefly block
     // the UI (typical Apple Events round-trips are milliseconds).
     NSAppleScript *scr =
-        [[NSAppleScript alloc] initWithSource:ns(req->source)];
+        [[[NSAppleScript alloc] initWithSource:ns(req->source)] autorelease];
     NSDictionary *err = nil;
     NSAppleEventDescriptor *d = [scr executeAndReturnError:&err];
     if (!d) {
@@ -5067,23 +5129,27 @@ static void install_notif_delegate() {
 // builds; a real signing identity upgrades to native banners. Never used
 // once the user has turned the app's notifications off (see do_notify).
 static void deliver_osascript(const NotifReq &req) {
-  auto q = [](const std::string &v) {
-    std::string out = "\"";
-    for (char ch : v) {
-      if (ch == '\\' || ch == '"')
-        out += '\\';
-      out += ch;
-    }
-    return out + "\"";
-  };
-  std::string script = "display notification " + q(req.body) +
-                       " with title " + q(req.title);
-  if (!req.subtitle.empty())
-    script += " subtitle " + q(req.subtitle);
-  const char *sargv[] = {"/usr/bin/osascript", "-e", script.c_str(), nullptr};
-  pid_t pid;
-  posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr,
-              const_cast<char *const *>(sargv), environ);
+  // Pass untrusted text through argv (never interpolated into AppleScript source)
+  // and reap the child asynchronously so we never accumulate zombie processes.
+  static const char *kScript =
+      "on run argv\n"
+      "if (count of argv) >= 3 and (item 3 of argv) is not \"\" then\n"
+      "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\n"
+      "else\n"
+      "display notification (item 1 of argv) with title (item 2 of argv)\n"
+      "end if\n"
+      "end run";
+  const char *sargv[] = {"/usr/bin/osascript", "-e", kScript, "--",
+                         req.body.c_str(), req.title.c_str(),
+                         req.subtitle.c_str(), nullptr};
+  pid_t pid = -1;
+  if (posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr,
+                  const_cast<char *const *>(sargv), environ) == 0 && pid > 0) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      int st = 0;
+      while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    });
+  }
 }
 
 static void deliver_notification(const NotifReq &req);
@@ -5693,8 +5759,10 @@ static void install_first_mouse_hook() {
     _live = [[NSMutableSet alloc] init];
     _dataToScheme = [[NSMapTable strongToStrongObjectsMapTable] retain];
     NSURLSessionConfiguration *sc =
-        [NSURLSessionConfiguration defaultSessionConfiguration];
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
     sc.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    sc.HTTPShouldSetCookies = NO;
     // Deliver on the main queue so start/stop and the data callbacks are all
     // serialized there — the _live guard then needs no locks and we never
     // touch a task WebKit has already stopped (which would raise).
@@ -5769,14 +5837,15 @@ static NSString *tiny_media_file_mime(NSString *path) {
   // (its folder, or the parent when a shared/ sits beside it), which a
   // file:// page reads without "readAccess"; tiny-media://file only ever
   // serves paths on another volume, so it needs readAccess.
-  std::string pageRoot;
+  std::string pageRoot, sharedRoot;
   if (!cors && !g_app_root.empty()) {
     pageRoot = g_app_root;
     std::string parent = pageRoot.substr(0, pageRoot.rfind('/'));
     struct stat sst;
+    char sreal[PATH_MAX];
     if (!parent.empty() && stat((parent + "/shared").c_str(), &sst) == 0 &&
-        S_ISDIR(sst.st_mode))
-      pageRoot = parent;
+        S_ISDIR(sst.st_mode) && realpath((parent + "/shared").c_str(), sreal))
+      sharedRoot = sreal;
   }
   if (g_read_access.empty() && pageRoot.empty()) {
     fail(403, @"tiny.fileURL: a file outside the page's folder needs \"readAccess\" in tinyjs.json");
@@ -5784,8 +5853,7 @@ static NSString *tiny_media_file_mime(NSString *path) {
   }
   char real[PATH_MAX], root[PATH_MAX];
   struct stat st;
-  if (!path.length || !realpath(path.fileSystemRepresentation, real) ||
-      stat(real, &st) != 0 || !S_ISREG(st.st_mode)) {
+  if (!path.length || !realpath(path.fileSystemRepresentation, real)) {
     fail(404, @"tiny.fileURL: no such file");
     return;
   }
@@ -5794,16 +5862,26 @@ static NSString *tiny_media_file_mime(NSString *path) {
   };
   std::string f = real;
   std::string r = !g_read_access.empty() && realpath(g_read_access.c_str(), root) ? root : "";
-  bool under = inside(f, r) || inside(f, pageRoot);
+  bool under = inside(f, r) || inside(f, pageRoot) || inside(f, sharedRoot);
   if (!under) {
     fprintf(stderr, "tinyjs: tiny-media file refused: %s is outside readAccess (%s)\n",
             real, g_read_access.c_str());
     fail(403, @"tiny.fileURL: file is outside the app's readAccess root");
     return;
   }
+  // Open with O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK at validation time and hand the
+  // held fd to pump so the file cannot be swapped for a symlink/FIFO in between.
+  int fd = open(f.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fd >= 0) close(fd);
+    fail(404, @"tiny.fileURL: no such file");
+    return;
+  }
+  tf::FdP held = std::make_shared<tf::Fd>(fd);
   NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:@{
     @"Content-Type": tiny_media_file_mime(path),
     @"Cache-Control": @"no-cache",
+    @"X-Content-Type-Options": @"nosniff",
     // Never a document: a page that could navigate here would otherwise
     // run a file from disk (a download, say) as the app's own origin.
     @"Content-Security-Policy": @"sandbox",
@@ -5813,7 +5891,7 @@ static NSString *tiny_media_file_mime(NSString *path) {
     h[@"Access-Control-Allow-Headers"] = @"*";
     h[@"Access-Control-Expose-Headers"] = @"*";
   }
-  [self stream:f fd:nullptr size:st.st_size headers:h task:task];
+  [self stream:"" fd:held size:st.st_size headers:h task:task];
 }
 // Send one regular file (already resolved and allowed) as the response,
 // honouring a single byte range. h: the headers to send besides the
@@ -5966,8 +6044,10 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
 - (void)serveApp:(id<WKURLSchemeTask>)task wv:(WKWebView *)wv {
   NSURL *u = task.request.URL;
   NSString *org = [task.request valueForHTTPHeaderField:@"Origin"];
+  NSString *ref = [task.request valueForHTTPHeaderField:@"Referer"];
   std::string who = org ? std::string(org.UTF8String)
-                        : url_origin_str(task.request.mainDocumentURL);
+                        : (ref ? url_origin_str([NSURL URLWithString:ref])
+                               : url_origin_str(task.request.mainDocumentURL));
   if (![u.host.lowercaseString isEqualToString:@"localhost"] ||
       who != TINY_APP_ORIGIN) {
     fprintf(stderr, "tinyjs: app:// refused %s for %s (not the app's own pages)\n",
@@ -5978,6 +6058,11 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
   NSString *path = u.path.length ? u.path : @"/"; // percent-decoded
   if ([u.absoluteString hasSuffix:@"/"] && ![path hasSuffix:@"/"])
     path = [path stringByAppendingString:@"/"]; // NSURL drops a trailing '/'
+  if ([path rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location !=
+      NSNotFound) {
+    tiny_app_status(task, 400, @"bad path");
+    return;
+  }
   if ([path hasPrefix:@"/__tiny/files/"]) {
     [self serveFiles:task wv:wv path:path];
     return;
@@ -5988,18 +6073,13 @@ static std::string tiny_app_resolve(const std::string &root, const std::string &
   }
   if ([path hasPrefix:@"/__tiny/file/"]) {
     NSString *acc = [task.request valueForHTTPHeaderField:@"Accept"];
-    if (acc && [acc rangeOfString:@"text/html"].location != NSNotFound) {
+    if (acc && [acc rangeOfString:@"text/html" options:NSCaseInsensitiveSearch].location != NSNotFound) {
       tiny_app_status(task, 403, @"tiny.fileURL: not loadable as a page");
       return;
     }
     NSString *p = [path substringFromIndex:@"/__tiny/file".length];
     // Windows-shaped spelling can't happen here; keep the path absolute.
     [self serveFile:task path:p cors:NO];
-    return;
-  }
-  if ([path rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location !=
-      NSNotFound) {
-    tiny_app_status(task, 400, @"bad path");
     return;
   }
   std::string rel = path.UTF8String;
@@ -6054,34 +6134,44 @@ static void tiny_files_safe(NSMutableDictionary *h) {
   @try { [task didReceiveResponse:r]; [task didReceiveData:body]; [task didFinish]; }
   @catch (NSException *e) {}
 }
-// The request body: HTTPBody, or drained from HTTPBodyStream (off main).
-static void tiny_req_body(NSURLRequest *req, std::string &out) {
+// The request body: HTTPBody, or drained from HTTPBodyStream (off main), capped at 64 MiB.
+static bool tiny_req_body(NSURLRequest *req, std::string &out) {
+  static constexpr size_t kMaxBody = 64 * 1024 * 1024;
   if (req.HTTPBody) {
+    if (req.HTTPBody.length > kMaxBody) return false;
     out.assign((const char *)req.HTTPBody.bytes, req.HTTPBody.length);
-    return;
+    return true;
   }
   NSInputStream *s = req.HTTPBodyStream;
-  if (!s) return;
+  if (!s) return true;
   [s open];
   std::vector<char> buf(256 * 1024);
+  bool ok = true;
   for (;;) {
     NSInteger n = [s read:(uint8_t *)buf.data() maxLength:buf.size()];
     if (n <= 0) break;
+    if (out.size() + (size_t)n > kMaxBody) { ok = false; break; }
     out.append(buf.data(), (size_t)n);
   }
   [s close];
+  return ok;
 }
 static std::string tiny_winid_for_webview(WKWebView *wv);
+static std::string tiny_winid_for_webview_strict(WKWebView *wv);
 static std::string tiny_files_watch_op(const tf::Req &r);
 static void tiny_files_eval(const std::string &win, const std::string &js); // after do_eval_win
 - (void)serveFiles:(id<WKURLSchemeTask>)task wv:(WKWebView *)wv path:(NSString *)path {
   NSURLRequest *req = task.request;
   NSString *acc = [req valueForHTTPHeaderField:@"Accept"];
-  if (acc && [acc rangeOfString:@"text/html"].location != NSNotFound) {
+  if (acc && [acc rangeOfString:@"text/html" options:NSCaseInsensitiveSearch].location != NSNotFound) {
     tiny_app_status(task, 403, @"tiny.files: not loadable as a page");
     return;
   }
-  std::string win = tiny_winid_for_webview(wv);
+  std::string win = tiny_winid_for_webview_strict(wv);
+  if (win.empty()) {
+    tiny_app_status(task, 403, @"tiny.files: unknown window");
+    return;
+  }
   NSString *rest = [path substringFromIndex:@"/__tiny/files/".length];
   if ([rest hasPrefix:@"u/"]) {
     NSArray *parts = [rest componentsSeparatedByString:@"/"];
@@ -6122,9 +6212,10 @@ static void tiny_files_eval(const std::string &win, const std::string &js); // a
     if (qi.value) r->q[qi.name.UTF8String] = qi.value.UTF8String;
   [_live addObject:task];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    if (r->method != "GET") tiny_req_body(req, r->body);
     tf::Resp out;
-    if (r->op == "watch" || r->op == "unwatch") out.json = tiny_files_watch_op(*r);
+    if (r->method != "GET" && !tiny_req_body(req, r->body)) {
+      out.json = tf::jerr(EFBIG);
+    } else if (r->op == "watch" || r->op == "unwatch") out.json = tiny_files_watch_op(*r);
     else tf::handle(*r, out);
     dispatch_async(dispatch_get_main_queue(), ^{
       if (!out.fd) { [self filesReply:task json:out.json]; return; }
@@ -6252,7 +6343,8 @@ static void tiny_watch_cb(ConstFSEventStreamRef, void *info, size_t n, void *pat
   }
   flushRename();
   if (recs.empty()) return;
-  std::string js = "window.__tinyFilesWatch&&window.__tinyFilesWatch(" + tf::jstr(w->id) + ",[" + recs + "])";
+  std::string js = "if(location.origin==='app://localhost'&&window.__tinyFilesWatch)window.__tinyFilesWatch(" +
+                   tf::jstr(w->id) + ",[" + recs + "])";
   tiny_files_eval(w->win, js);
 }
 static void tiny_watch_stop(TinyWatch *w) {
@@ -6351,9 +6443,11 @@ static std::string tiny_files_watch_op(const tf::Req &r) {
   {
     NSString *acc = [task.request valueForHTTPHeaderField:@"Accept"];
     NSString *org = [task.request valueForHTTPHeaderField:@"Origin"];
+    NSString *ref = [task.request valueForHTTPHeaderField:@"Referer"];
     std::string who = org ? std::string(org.UTF8String)
-                          : url_origin_str(task.request.mainDocumentURL);
-    BOOL doc = acc && [acc rangeOfString:@"text/html"].location != NSNotFound;
+                          : (ref ? url_origin_str([NSURL URLWithString:ref])
+                                 : url_origin_str(task.request.mainDocumentURL));
+    BOOL doc = acc && [acc rangeOfString:@"text/html" options:NSCaseInsensitiveSearch].location != NSNotFound;
     if (doc || !media_trusted(isFile ? "file" : "proxy", who)) {
       fprintf(stderr, "tinyjs: tiny-media %s refused for %s%s\n",
               isFile ? "file" : "proxy", who.c_str(),
@@ -6401,6 +6495,18 @@ static std::string tiny_files_watch_op(const tf::Req &r) {
       break;
     }
   }
+}
+- (void)URLSession:(NSURLSession *)s
+              task:(NSURLSessionTask *)dt
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))done {
+  NSURL *u = request.URL;
+  if (!is_http_or_https(u)) {
+    done(nil);
+    return;
+  }
+  done(request);
 }
 - (void)URLSession:(NSURLSession *)s
           dataTask:(NSURLSessionDataTask *)dt
@@ -6539,7 +6645,7 @@ struct AudioTapReq { std::string qid; std::string scope; bool excludeSelf; int i
 static AudioObjectID g_tap_id = 0;
 static AudioObjectID g_tap_agg = 0;
 static AudioDeviceIOProcID g_tap_proc = nullptr;
-static bool g_tap_active = false;
+static std::atomic<bool> g_tap_active{false};
 static bool g_tap_dev_listener = false;
 static std::string g_tap_scope = "app";
 static bool g_tap_exclude_self = false;
@@ -6830,9 +6936,9 @@ struct EqBand {
 static AudioObjectID g_eq_tap = 0;
 static AudioObjectID g_eq_agg = 0;
 static AudioDeviceIOProcID g_eq_proc = nullptr;
-static bool g_eq_active = false;
+static std::atomic<bool> g_eq_active{false};
 static bool g_eq_listeners = false;
-static bool g_eq_muted = false;           // false = probation (see the note above)
+static std::atomic<bool> g_eq_muted{false};           // false = probation (see the note above)
 static std::atomic<bool> g_eq_heard{false};   // the IOProc has seen a real sample
 static std::atomic<bool> g_eq_arming{false};  // one rebuild in flight, not many
 static std::vector<EqFilter> g_eq;        // the chain as asked for (empty = off)
@@ -7920,7 +8026,7 @@ static NSString *tiny_shim_js(const std::string &winid) {
   std::string js =
       "(() => {"
       "if (window.__tinyShim) return; window.__tinyShim = true;"
-      "window.__TINY_WIN = '" + winid + "';"
+      "window.__TINY_WIN = " + json_escape(winid) + ";"
       "let seq = 0; const pending = {};"
       "window.__invoke = (payload) => new Promise((res, rej) => {"
       "  const s = ++seq; pending[s] = { res, rej };"
@@ -7957,33 +8063,22 @@ static NSString *tiny_shim_js(const std::string &winid) {
   // The calling frame's origin rides as the LAST array element — WebKit's
   // own attestation (frameInfo.securityOrigin), not anything the page said,
   // so the bridge's per-origin capability gate can trust it.
+  if (!msg.frameInfo)
+    return;
   std::string origin = "null";
   WKSecurityOrigin *so = msg.frameInfo.securityOrigin;
   if (so && so.protocol.length) {
-    origin = std::string([so.protocol UTF8String]) + "://";
+    NSString *proto = so.protocol.lowercaseString;
+    origin = std::string([proto UTF8String]) + "://";
     if (so.host.length)
-      origin += [so.host UTF8String];
+      origin += [so.host.lowercaseString UTF8String];
     NSInteger port = so.port;
     if (port &&
-        !((port == 80 && [so.protocol isEqualToString:@"http"]) ||
-          (port == 443 && [so.protocol isEqualToString:@"https"])))
+        !((port == 80 && [proto isEqualToString:@"http"]) ||
+          (port == 443 && [proto isEqualToString:@"https"])))
       origin += ":" + std::to_string((long)port);
   }
-  // The "tiny" handler answers EVERY frame — WebKit gives a page-world
-  // handler to subframes too, though the shim and tiny.js are main-frame
-  // only — so a cross-origin iframe (a CodePen embed, an ad) can post here.
-  // Mark it and let the bridge decide: a subframe call runs only when an
-  // "api".origins key names its origin; with no "api" at all, nothing a
-  // subframe sends runs. Linux gives subframes no bridge at all (#18) and
-  // WebView2 only delivers top-level documents' messages, so this is
-  // macOS's half of the same rule. The marker sits BEFORE the origin (the
-  // bridge reads the origin as the last element) and only we write it: the
-  // payload is one JSON string, so a page can't add array elements here.
-  // The seq gets an 's' prefix so its RET never reaches __tinyResolve —
-  // reply_to_call only accepts digits. Without it, the subframe's reply
-  // (or denial) resolved or rejected the MAIN frame's pending call with the
-  // same number.
-  bool subframe = msg.frameInfo && !msg.frameInfo.isMainFrame;
+  bool subframe = !msg.frameInfo.isMainFrame;
   sock_write_line("CALL " + std::string([self.winId UTF8String]) + ":" +
                   (subframe ? "s" : "") + seq + " [" + json_escape(payload) +
                   (subframe ? ",\"tiny:subframe\"" : "") + "," +
@@ -8372,7 +8467,8 @@ static void do_eval_win(webview_t w, void *arg) {
       if (main)
         [main evaluateJavaScript:ns(req->js) completionHandler:nil];
       for (auto &kv : g_windows)
-        [kv.second.wv evaluateJavaScript:ns(req->js) completionHandler:nil];
+        if (!kv.second.is_popup)
+          [kv.second.wv evaluateJavaScript:ns(req->js) completionHandler:nil];
     } else {
       WKWebView *wv = webview_for_id(w, req->win);
       if (wv)
@@ -8429,17 +8525,26 @@ static std::string tiny_winid_for_webview(WKWebView *wv) {
       return kv.first;
   return "main";
 }
+static std::string tiny_winid_for_webview_strict(WKWebView *wv) {
+  for (auto &kv : g_windows)
+    if (kv.second.wv == wv)
+      return kv.first;
+  if (g_w && wv == webview_for_id(g_w, "main"))
+    return "main";
+  return "";
+}
 
 // -- navigation events + policy --
 
 static void tiny_nav_event(WKWebView *wv, const char *kind, NSURL *url,
                            NSError *err) {
   std::string u = url && url.absoluteString ? [url.absoluteString UTF8String] : "";
+  NSString *sch = url && url.scheme ? url.scheme.lowercaseString : @"";
   // Internal schemes stay off the wire (the tiny-media proxy, about:blank
   // during popup setup); file/http(s) are the app's actual documents.
-  if (!u.empty() && u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0 &&
-      u.rfind("file://", 0) != 0 && u != "about:blank" &&
-      !(g_app_origin && u.rfind("app://", 0) == 0))
+  if (!u.empty() && ![sch isEqualToString:@"http"] && ![sch isEqualToString:@"https"] &&
+      ![sch isEqualToString:@"file"] && u != "about:blank" &&
+      !(g_app_origin && [sch isEqualToString:@"app"]))
     return;
   std::string j = "{\"window\":" + json_escape(tiny_winid_for_webview(wv)) +
                   ",\"kind\":\"" + kind + "\",\"url\":" + json_escape(u);
@@ -8554,7 +8659,7 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
   // (it used to open the browser directly, so the hook never heard of it).
   if (!action.targetFrame) {
     decide(WKNavigationActionPolicyCancel);
-    bool web = url && (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0);
+    bool web = is_http_or_https(url);
     std::string mode = g_popup_mode == "deny" ? "deny" : "external";
     std::string u2 = u;
     NSURL *ext = url;
@@ -8568,7 +8673,7 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
     return;
   }
   if (tiny_other_scheme(u)) {
-    if (g_sock < 0) {
+    if (g_sock.load() < 0) {
       decide(WKNavigationActionPolicyCancel);
       return;
     }
@@ -8583,21 +8688,18 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
       [ext release];
     } copy];
     g_nav_pending[qid] = (void *)resolver;
-    sock_write_line("NAVQ " + qid + " " + tiny_winid_for_webview(wv) + "\t" + u +
-                    (action.targetFrame.mainFrame ? "\tmain" : "\tsub"));
+    sock_write_line("NAVQ " + qid + " " + wire_escape(tiny_winid_for_webview(wv)) + "\t" +
+                    wire_escape(u) + (action.targetFrame.mainFrame ? "\tmain" : "\tsub"));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
                      tiny_nav_resolve(qid, 1);
                    });
     return;
   }
-  // Policy asks cover main-frame http(s) only — file:// pages are the app's
-  // own frontend, subframes are the page's business. Unanswered (backend not
-  // yet attached, no onNavigate handler answering in time) = allow, so a
-  // wrapper can never deadlock its own first load.
-  if (!action.targetFrame.mainFrame ||
-      (u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0) ||
-      g_sock < 0) {
+  // Policy asks cover main-frame http(s) (case-insensitive). Fail closed on
+  // timeout whenever an onNavigate hook is registered.
+  if (!action.targetFrame.mainFrame || !is_http_or_https(url) ||
+      g_sock.load() < 0) {
     decide(WKNavigationActionPolicyAllow);
     return;
   }
@@ -8613,10 +8715,12 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
     [ext release];
   } copy];
   g_nav_pending[qid] = (void *)resolver;
-  sock_write_line("NAVQ " + qid + " " + tiny_winid_for_webview(wv) + "\t" + u + "\tmain");
+  sock_write_line("NAVQ " + qid + " " + wire_escape(tiny_winid_for_webview(wv)) + "\t" +
+                  wire_escape(u) + "\tmain");
+  int timeoutVerdict = g_nav_hook.load() ? 1 : 0;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
                  dispatch_get_main_queue(), ^{
-                   tiny_nav_resolve(qid, 0);
+                   tiny_nav_resolve(qid, timeoutVerdict);
                  });
 }
 
@@ -8635,8 +8739,11 @@ static void tiny_popup_event(const std::string &pid, const std::string &u,
 }
 - (void)webView:(WKWebView *)wv didCommitNavigation:(WKNavigation *)nav {
   // a new document: the old one's tiny.files grants die with it
-  tf::revoke_win(tiny_winid_for_webview(wv));
-  tiny_files_unwatch_win(tiny_winid_for_webview(wv));
+  std::string wid = tiny_winid_for_webview_strict(wv);
+  if (!wid.empty()) {
+    tf::revoke_win(wid);
+    tiny_files_unwatch_win(wid);
+  }
   tiny_nav_event(wv, "commit", wv.URL, nil);
 }
 - (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)nav {
@@ -8709,8 +8816,25 @@ static bool tiny_nav_error_is_noise(NSError *error) {
     std::string url = response.URL && response.URL.absoluteString
                           ? [response.URL.absoluteString UTF8String]
                           : "";
-    std::string mode = g_downloads_mode.empty() ? "auto" : g_downloads_mode;
-    NSString *name = suggested.length ? suggested : @"download";
+    std::string mode = g_downloads_mode.empty()
+                           ? (g_html_path.empty() ? "ask" : "auto")
+                           : g_downloads_mode;
+    // Sanitize suggested filename: basename only, strip separators/control/BiDi
+    // chars and leading dots so downloads cannot traverse out of ~/Downloads or
+    // plant hidden dotfiles or spoof extensions via U+202E.
+    NSString *rawName = suggested.length ? [suggested lastPathComponent] : @"download";
+    NSMutableString *clean = [NSMutableString string];
+    for (NSUInteger i = 0; i < rawName.length && clean.length < 200; i++) {
+      unichar ch = [rawName characterAtIndex:i];
+      if (ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == ':' ||
+          (ch >= 0x202A && ch <= 0x202E) || (ch >= 0x2066 && ch <= 0x2069))
+        [clean appendString:@"_"];
+      else
+        [clean appendFormat:@"%C", ch];
+    }
+    while ([clean hasPrefix:@"."]) [clean deleteCharactersInRange:NSMakeRange(0, 1)];
+    NSString *name = (clean.length && ![clean isEqualToString:@"."] && ![clean isEqualToString:@".."])
+                         ? clean : @"download";
     if (mode == "deny") {
       tiny_download_event(++g_download_seq, url, [name UTF8String], "",
                           "denied", "");
@@ -8745,15 +8869,25 @@ static bool tiny_nav_error_is_noise(NSError *error) {
       NSString *ext = name.pathExtension;
       NSFileManager *fm = [NSFileManager defaultManager];
       NSString *cand = name;
-      for (int n = 2;
-           [fm fileExistsAtPath:[dir stringByAppendingPathComponent:cand]] &&
-           n < 1000;
-           n++)
+      int n = 2;
+      for (; [fm fileExistsAtPath:[dir stringByAppendingPathComponent:cand]] && n < 1000; n++)
         cand = ext.length
                    ? [NSString stringWithFormat:@"%@ (%d).%@", base, n, ext]
                    : [NSString stringWithFormat:@"%@ (%d)", base, n];
+      if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:cand]]) {
+        NSString *rnd = ns(tf::rand_hex(4));
+        cand = ext.length
+                   ? [NSString stringWithFormat:@"%@-%@.%@", base, rnd, ext]
+                   : [NSString stringWithFormat:@"%@-%@", base, rnd];
+      }
       name = cand;
-      full = [dir stringByAppendingPathComponent:cand];
+      full = [[dir stringByAppendingPathComponent:cand] stringByStandardizingPath];
+      NSString *dirStd = [[dir stringByStandardizingPath] stringByAppendingString:@"/"];
+      if (![full hasPrefix:dirStd]) {
+        tiny_download_event(++g_download_seq, url, [name UTF8String], "", "denied", "bad destination");
+        done(nil);
+        return;
+      }
     }
     long id_ = ++g_download_seq;
     TinyDownloadInfo &info = g_downloads[(void *)download];
@@ -8962,6 +9096,9 @@ static void tiny_test_autodlg_poll(NSString *mode, int tries) {
                  });
 }
 static void tiny_test_autodlg_arm() {
+  // Never arm the test auto-dialog hook inside packaged .app bundles.
+  if (g_bundle_mode)
+    return;
   const char *mode = getenv("TINYJS_TEST_AUTODLG");
   if (!mode || !*mode)
     return;
@@ -9076,14 +9213,14 @@ static void tiny_popup_resolve(const std::string &qid,
 static void tiny_popup_ask(const std::string &pid, const std::string &opener,
                            const std::string &u, const std::string &mode,
                            void (^resolver)(const std::string &)) {
-  if (g_sock < 0) { // backend not attached: the configured mode stands
+  if (g_sock.load() < 0) { // backend not attached: the configured mode stands
     resolver(mode);
     return;
   }
   std::string qid = "p" + std::to_string(++g_popup_qseq);
   g_popup_pending[qid] = (void *)[resolver copy];
-  sock_write_line("POPUPQ " + qid + " " + (pid.empty() ? "-" : pid) + "\t" +
-                  opener + "\t" + u + "\t" + mode);
+  sock_write_line("POPUPQ " + qid + " " + wire_escape(pid.empty() ? "-" : pid) + "\t" +
+                  wire_escape(opener) + "\t" + wire_escape(u) + "\t" + mode);
   std::string m = mode; // a copy: the block outlives the caller's string
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
                  dispatch_get_main_queue(), ^{
@@ -9106,7 +9243,7 @@ static WKWebView *tiny_create_webview(id, SEL, WKWebView *parent,
   @autoreleasepool {
     NSURL *url = action.request.URL;
     std::string u = url && url.absoluteString ? [url.absoluteString UTF8String] : "";
-    bool web = u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0;
+    bool web = is_http_or_https(url);
     std::string mode = g_popup_mode.empty() ? "external" : g_popup_mode;
     std::string opener = tiny_winid_for_webview(parent);
 
@@ -9117,8 +9254,8 @@ static WKWebView *tiny_create_webview(id, SEL, WKWebView *parent,
       WKUserContentController *ucc =
           [[[WKUserContentController alloc] init] autorelease];
       cfg.userContentController = ucc;
-      TinyWindow &tw = g_windows[wid]; // slot first (attach parks handler)
-      attach_tiny_bridge(ucc, wid);
+      TinyWindow &tw = g_windows[wid];
+      tw.is_popup = true; // Third-party popups never get tiny bridge or EVAL@* broadcasts.
 
       int w = feat.width ? feat.width.intValue : 0;
       int h = feat.height ? feat.height.intValue : 0;
@@ -9132,10 +9269,9 @@ static WKWebView *tiny_create_webview(id, SEL, WKWebView *parent,
                       backing:NSBackingStoreBuffered
                         defer:NO];
       win.releasedWhenClosed = NO;
-      if (feat.x && feat.y) {
-        // window.open's left/top, in the same top-left coordinates SETPOS
-        // uses.
-        CGFloat screenTop = NSMaxY([[NSScreen screens][0] frame]);
+      NSArray<NSScreen *> *screens = [NSScreen screens];
+      if (feat.x && feat.y && screens.count > 0) {
+        CGFloat screenTop = NSMaxY([screens[0] frame]);
         [win setFrameTopLeftPoint:NSMakePoint(feat.x.doubleValue,
                                               screenTop - feat.y.doubleValue)];
       } else {
@@ -9936,6 +10072,10 @@ static void enable_webgpu_prefs(id preferences) {
 // an http(s) page can't navigate, frame or fetch file:// (test/file-access),
 // and page win.open is confined to the frontend dir (#29.3, #30.7).
 static void enable_file_access(WKWebViewConfiguration *cfg) {
+  // Only enable file:// access prefs when actually serving local file:// pages
+  // (never for pageOrigin: "app" or wrapped remote URLs).
+  if (g_app_origin || g_html_path.empty())
+    return;
   @try {
     [cfg.preferences setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
   } @catch (NSException *) {
@@ -9977,16 +10117,43 @@ static void apply_webview_prefs(WKWebViewConfiguration *cfg) {
 // -----------------------------------------------------------------------------
 
 static void sock_read_loop() {
-  // Bundle mode: wait for the spawned backend to attach before reading.
+  // Bundle mode: wait for our spawned backend to attach, verifying peer UID
+  // and PID so no other local process can race the socket and control the app.
   if (g_listen_fd >= 0) {
-    int fd = accept(g_listen_fd, nullptr, nullptr);
-    if (fd < 0) {
-      launcher_dispatch(g_w, do_terminate, nullptr);
-      return;
+    int fd = -1;
+    for (;;) {
+      int cfd = accept(g_listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        if (errno == EINTR) continue;
+        launcher_dispatch(g_w, do_terminate, nullptr);
+        return;
+      }
+      fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#ifdef __APPLE__
+      int one = 1;
+      setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+      uid_t euid = (uid_t)-1;
+      gid_t egid = (gid_t)-1;
+      pid_t peer_pid = -1;
+      socklen_t plen = sizeof(peer_pid);
+      bool ok_uid = getpeereid(cfd, &euid, &egid) == 0 && euid == geteuid();
+      bool ok_pid = (g_backend_pid <= 0) ||
+                    (getsockopt(cfd, SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &plen) == 0 &&
+                     peer_pid == g_backend_pid);
+      if (!ok_uid || !ok_pid) {
+        close(cfd);
+        continue;
+      }
+#endif
+      fd = cfd;
+      break;
     }
+    close(g_listen_fd);
+    g_listen_fd = -1;
     sock_set_connected(fd);
   }
   std::string buf;
+  static constexpr size_t kMaxWireBuf = 16 * 1024 * 1024;
   char chunk[4096];
   std::vector<MenuSpec> pending_menus;
   std::string pending_menu_win;  // MENUBEGIN@<win>; empty = the app menu
@@ -10019,9 +10186,15 @@ static void sock_read_loop() {
       build_stack.assign(1, {});
   };
   for (;;) {
-    ssize_t n = read(g_sock, chunk, sizeof(chunk));
+    ssize_t n = read(g_sock.load(), chunk, sizeof(chunk));
+    if (n < 0 && errno == EINTR)
+      continue;
     if (n <= 0)
       break;
+    if (buf.size() + (size_t)n > kMaxWireBuf) {
+      std::fprintf(stderr, "launcher: wire buffer cap exceeded\n");
+      break;
+    }
     buf.append(chunk, (size_t)n);
     size_t nl;
     while ((nl = buf.find('\n')) != std::string::npos) {
@@ -10078,6 +10251,7 @@ static void sock_read_loop() {
         std::vector<std::string> p = split_tabs(line.substr(8));
         WinOpenReq *wr = new WinOpenReq;
         wr->id = p.size() > 0 ? p[0] : "";
+        if (!valid_win_id(wr->id)) { delete wr; continue; }
         wr->page = p.size() > 1 ? p[1] : "";
         wr->title = p.size() > 2 ? p[2] : "";
         if (p.size() > 3)
@@ -10146,6 +10320,8 @@ static void sock_read_loop() {
                          new NavrReq{line.substr(5, sp - 5), line.substr(sp + 1)});
       } else if (line == "QUITHOOK 1" || line == "QUITHOOK 0") {
         g_quit_hook = line.back() == '1';
+      } else if (line == "NAVHOOK 1" || line == "NAVHOOK 0") {
+        g_nav_hook = line.back() == '1';
       } else if (line.rfind("QUITR ", 0) == 0) {
         // QUITR <qid> 1|0 — answer to a QUITQ.
         size_t sp = line.find(' ', 6);
@@ -10970,15 +11146,25 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   g_sock_dir = buf.data();
   std::string sock_path = g_sock_dir + "/app.sock";
 
+  if (sock_path.size() >= sizeof(struct sockaddr_un::sun_path)) {
+    std::fprintf(stderr, "launcher: socket path too long: %s\n", sock_path.c_str());
+    return false;
+  }
   g_listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (g_listen_fd < 0)
+    return false;
+  fcntl(g_listen_fd, F_SETFD, FD_CLOEXEC);
   struct sockaddr_un addr;
   std::memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
   if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-      listen(g_listen_fd, 1) != 0) {
+      chmod(sock_path.c_str(), 0600) != 0 ||
+      listen(g_listen_fd, 4) != 0) {
     std::fprintf(stderr, "launcher: cannot listen on %s: %s\n",
                  sock_path.c_str(), std::strerror(errno));
+    close(g_listen_fd);
+    g_listen_fd = -1;
     return false;
   }
 
@@ -10990,13 +11176,10 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   std::string entry =
       std::string([bp UTF8String]) + "/Contents/Resources/app/entry.js";
   const char *sargv[] = {tjs.c_str(), "run", entry.c_str(), nullptr};
-  pid_t pid;
-  // posix_spawn returns the error as its result (not via errno). On an Intel
-  // Mac the arm64-only tjs has no runnable slice -> EBADARCH: apologise and
-  // quit cleanly rather than leaving the app to hang on a backend that will
-  // never attach.
+  pid_t pid = -1;
   int rc = posix_spawn(&pid, tjs.c_str(), nullptr, nullptr,
                        const_cast<char *const *>(sargv), environ);
+  unsetenv("TINYJS_SOCKET");
   if (rc != 0) {
     if (rc == EBADARCH) {
       show_arch_unsupported_alert();
@@ -11006,6 +11189,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
                  std::strerror(rc));
     return false;
   }
+  g_backend_pid = pid;
   return true;
 }
 #endif
@@ -11132,8 +11316,11 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef __APPLE__
-  if (argc < 3)
-    bundle_mode = bundle_mode_setup(target, title, size_s, g_app_version);
+  // ALWAYS check bundle mode unconditionally regardless of argc: otherwise
+  // launching a signed .app with 2+ CLI args skipped bundle_mode_setup(),
+  // skipped TINYJS_* env stripping, and connected to an attacker's argv[2]
+  // socket with the signed .app's TCC and Keychain permissions.
+  bundle_mode = bundle_mode_setup(target, title, size_s, g_app_version);
 #endif
 
   if (!bundle_mode) {
@@ -11178,7 +11365,18 @@ int main(int argc, char *argv[]) {
 #endif
 
   if (!bundle_mode) {
+    if (sock_path.size() >= sizeof(struct sockaddr_un::sun_path)) {
+      std::fprintf(stderr, "launcher: socket path too long: %s\n", sock_path.c_str());
+      return 1;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+      return 1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef __APPLE__
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     struct sockaddr_un addr;
     std::memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -11186,6 +11384,7 @@ int main(int argc, char *argv[]) {
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
       std::fprintf(stderr, "launcher: cannot connect to %s: %s\n",
                    sock_path.c_str(), std::strerror(errno));
+      close(fd);
       return 1;
     }
     g_sock = fd;

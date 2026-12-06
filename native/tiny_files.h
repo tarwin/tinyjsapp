@@ -168,6 +168,32 @@ inline bool locked_excl(const std::string &key) {
   auto it = S().locks.find(key);
   return it != S().locks.end() && (it->second.excl || it->second.mode == "siloed-x");
 }
+inline bool has_open_for_token(const std::string &token) {
+  for (const auto &kv : S().opens)
+    if (kv.second->token == token) return true;
+  return false;
+}
+inline size_t count_opens_for_win(const std::string &win) {
+  size_t n = 0;
+  for (const auto &kv : S().opens)
+    if (kv.second->win == win) n++;
+  return n;
+}
+inline std::string pct_encode_seg(const std::string &s) {
+  static const char *hx = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : s) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hx[c >> 4];
+      out += hx[c & 15];
+    }
+  }
+  return out;
+}
 // close an open (with S().mx held): drop its lock, discard an uncommitted swap
 inline void open_release(const OpenP &o) {
   lock_drop(o->lockKey);
@@ -256,7 +282,12 @@ inline std::string upgrade(const std::string &win, const std::string &token, boo
   auto it = S().grants.find(token);
   if (it == S().grants.end() || it->second->win != win) return "{\"err\":\"EREVOKED\"}";
   GrantP g = it->second;
-  if (commit) g->write = true;
+  if (commit && !g->write) {
+    auto ng = std::make_shared<Grant>(*g);
+    ng->write = true;
+    it->second = ng;
+    g = ng;
+  }
   std::string name = g->dir ? g->path.substr(g->path.rfind('/') + 1) : g->leaf;
   return "{\"name\":" + jstr(name) + ",\"path\":" + jstr(g->path) + ",\"kind\":" +
          (g->dir ? "\"directory\"" : "\"file\"") + ",\"write\":" + (g->write ? "true" : "false") + "}";
@@ -327,13 +358,18 @@ inline int lstat_at(const FdP &dir, const std::string &leaf, struct stat *st) {
   if (S_ISLNK(st->st_mode)) return ELOOP;
   return 0;
 }
-// open a regular file at (dir, leaf), never through a symlink
+// open a regular file at (dir, leaf), never through a symlink (O_NONBLOCK avoids FIFO deadlocks)
 inline int open_at(const FdP &dir, const std::string &leaf, int flags, FdP &out) {
   if (leaf.empty()) return EISDIR;
-  int fd = openat(dir->fd, leaf.c_str(), flags | O_NOFOLLOW | O_CLOEXEC, 0644);
+  int fd = openat(dir->fd, leaf.c_str(), flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
   if (fd < 0) return errno == ELOOP ? ELOOP : errno;
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close(fd);
+    return e;
+  }
+  if (!S_ISREG(st.st_mode)) {
     int e = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
     close(fd);
     return e;
@@ -395,7 +431,8 @@ inline std::string inode_key_at(const FdP &dir, const std::string &leaf) {
 }
 
 // Recursive delete under a directory fd, never following a symlink (unlinks it)
-inline int remove_tree(int dfd, const std::string &name) {
+inline int remove_tree(int dfd, const std::string &name, int depth = 0) {
+  if (depth >= 128) return ELOOP;
   int fd = openat(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return unlinkat(dfd, name.c_str(), 0) == 0 ? 0 : errno;
   DIR *d = fdopendir(fd);
@@ -407,7 +444,7 @@ inline int remove_tree(int dfd, const std::string &name) {
   for (auto &k : kids) {
     struct stat st;
     if (fstatat(dirfd(d), k.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-    int r = S_ISDIR(st.st_mode) ? remove_tree(dirfd(d), k)
+    int r = S_ISDIR(st.st_mode) ? remove_tree(dirfd(d), k, depth + 1)
                                 : (unlinkat(dirfd(d), k.c_str(), 0) == 0 ? 0 : errno);
     if (r && !e) e = r;
   }
@@ -499,11 +536,46 @@ inline void handle(const Req &r, Resp &out) {
     if (fstat(o->fd->fd, &st) != 0) { out.json = jerr(errno); return; }
     long long at = std::max(0LL, qn(r, "at")), len = qn(r, "len", -1);
     if (at > st.st_size) at = st.st_size;
-    if (len < 0 || at + len > st.st_size) len = st.st_size - at;
+    if (len < 0 || len > st.st_size - at) len = st.st_size - at;
     out.fd = o->fd; out.at = at; out.len = len; out.size = st.st_size; out.mtime = mtime_ms(st);
     return;
   }
   if (op == "write" || op == "ftruncate" || op == "fsize" || op == "flush" || op == "close") {
+    if (op == "close") {
+      // Atomically claim the open handle so a concurrent double-close can never
+      // run lock_drop() twice and release another handle's inode lock.
+      OpenP o;
+      {
+        std::lock_guard<std::mutex> lk(S().mx);
+        auto it = S().opens.find(qs(r, "f"));
+        if (it == S().opens.end() || it->second->token != r.token || it->second->win != r.win) {
+          out.json = jerr(EBADF);
+          return;
+        }
+        o = it->second;
+        S().opens.erase(it);
+      }
+      int e = 0;
+      bool commit = qs(r, "commit") == "1";
+      if (o->swap && commit) fsync_fd(o->fd->fd);
+      {
+        std::lock_guard<std::mutex> lk(S().mx);
+        if (o->swap && commit) {
+          auto gi = S().grants.find(r.token);
+          if (gi == S().grants.end() || gi->second->win != r.win ||
+              (!gi->second->dir && gi->second->leaf != o->target)) {
+            e = EACCES;
+          } else if (renameat(o->dir->fd, o->swapName.c_str(), o->dir->fd, o->target.c_str()) != 0) {
+            e = errno;
+          } else {
+            o->swap = false;
+          }
+        }
+        open_release(o);
+      }
+      out.json = e ? jerr(e) : "{}";
+      return;
+    }
     OpenP o = open_for(r);
     if (!o) { out.json = jerr(EBADF); return; }
     int e = 0;
@@ -519,19 +591,8 @@ inline void handle(const Req &r, Resp &out) {
       struct stat st;
       out.json = fstat(o->fd->fd, &st) == 0 ? "{\"size\":" + std::to_string((long long)st.st_size) + "}"
                                             : jerr(errno);
-    } else if (op == "flush") {
+    } else {
       e = o->write ? fsync_fd(o->fd->fd) : 0;
-      out.json = e ? jerr(e) : "{}";
-    } else { // close; commit=1 publishes a writable's swap file
-      bool commit = qs(r, "commit") == "1";
-      std::lock_guard<std::mutex> lk(S().mx);
-      if (o->swap && commit) {
-        fsync_fd(o->fd->fd);
-        if (renameat(o->dir->fd, o->swapName.c_str(), o->dir->fd, o->target.c_str()) != 0) e = errno;
-        else o->swap = false;
-      }
-      open_release(o);
-      S().opens.erase(o->id);
       out.json = e ? jerr(e) : "{}";
     }
     return;
@@ -557,7 +618,7 @@ inline void handle(const Req &r, Resp &out) {
       if (!w) e = EROFS;
       else if (wantDir) e = mkdirat(dir->fd, leaf.c_str(), 0755) == 0 ? 0 : errno;
       else {
-        int fd = openat(dir->fd, leaf.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+        int fd = openat(dir->fd, leaf.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
         e = fd < 0 ? errno : (close(fd), 0);
       }
       if (e == EEXIST) e = lstat_at(dir, leaf, &st);  // raced: check its kind below
@@ -580,7 +641,7 @@ inline void handle(const Req &r, Resp &out) {
     if (leaf.empty() || !g->dir) { out.json = jerr(EACCES); return; } // never the grant's own root
     e = lstat_at(dir, leaf, &st);
     if (!e) {
-      int fd = S_ISREG(st.st_mode) ? openat(dir->fd, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+      int fd = S_ISREG(st.st_mode) ? openat(dir->fd, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1;
       if (fd >= 0) {
         std::string key = inode_key(fd);
         close(fd);
@@ -601,7 +662,7 @@ inline void handle(const Req &r, Resp &out) {
     if (!w) { out.json = jerr(EROFS); return; }
     if (mkdirp) {
       std::vector<std::string> segs;
-      if (!split_rel(p, segs) || !g->dir) { out.json = jerr(g->dir ? EINVAL : ENOTDIR); return; }
+      if (!split_rel(p, segs) || !g->dir || segs.size() > 128) { out.json = jerr(g->dir ? EINVAL : ENOTDIR); return; }
       FdP cur = g->base;
       for (auto &s : segs) {
         if (mkdirat(cur->fd, s.c_str(), 0755) != 0 && errno != EEXIST) { e = errno; break; }
@@ -631,22 +692,41 @@ inline void handle(const Req &r, Resp &out) {
     }
     e = lstat_at(dir, leaf, &st);
     if (!e) {
-      // neither the file moving nor one it would replace may be locked
+      // neither the file moving nor one it would replace may be locked; for a
+      // single-file grant, block move while ANY handle (including siloed
+      // writables) is open so a swap commit cannot materialize a second file
+      // inside the ungranted parent directory.
       std::string k1 = S_ISREG(st.st_mode) ? inode_key_at(dir, leaf) : "";
       std::string k2 = inode_key_at(tdir, tleaf);
       std::lock_guard<std::mutex> lk(S().mx);
-      if ((!k1.empty() && locked_excl(k1)) || (!k2.empty() && locked_excl(k2))) e = EBUSY;
+      if ((!g->dir && has_open_for_token(r.token)) ||
+          (!k1.empty() && locked_excl(k1)) || (!k2.empty() && locked_excl(k2)))
+        e = EBUSY;
     }
     if (!e) {
       if (!g->dir) e = rename_noreplace(dir->fd, leaf.c_str(), tdir->fd, tleaf.c_str());
       else if (renameat(dir->fd, leaf.c_str(), tdir->fd, tleaf.c_str()) != 0) e = errno;
     }
-    if (!e && !g->dir) { std::lock_guard<std::mutex> lk(S().mx); g->leaf = tleaf; g->path = g->path.substr(0, g->path.rfind('/') + 1) + tleaf; }
+    if (!e && !g->dir) {
+      std::lock_guard<std::mutex> lk(S().mx);
+      auto gi = S().grants.find(r.token);
+      if (gi != S().grants.end() && gi->second->win == r.win) {
+        auto ng = std::make_shared<Grant>(*gi->second);
+        ng->leaf = tleaf;
+        ng->path = ng->path.substr(0, ng->path.rfind('/') + 1) + tleaf;
+        gi->second = ng;
+      }
+    }
     out.json = e ? jerr(e) : "{}";
   } else if (op == "truncate") {
     if (!w) { out.json = jerr(EROFS); return; }
     FdP f;
     e = open_at(dir, leaf, O_WRONLY, f);
+    if (!e) {
+      std::string k = inode_key(f->fd);
+      std::lock_guard<std::mutex> lk(S().mx);
+      if (!k.empty() && locked_excl(k)) e = EBUSY;
+    }
     if (!e && ftruncate(f->fd, std::max(0LL, qn(r, "n"))) != 0) e = errno;
     out.json = e ? jerr(e) : "{}";
   } else if (op == "fsync") {
@@ -662,7 +742,7 @@ inline void handle(const Req &r, Resp &out) {
     fstat(f->fd, &st);
     long long at = std::max(0LL, qn(r, "at")), len = qn(r, "len", -1);
     if (at > st.st_size) at = st.st_size;
-    if (len < 0 || at + len > st.st_size) len = st.st_size - at;
+    if (len < 0 || len > st.st_size - at) len = st.st_size - at;
     out.fd = f; out.at = at; out.len = len; out.size = st.st_size; out.mtime = mtime_ms(st);
   } else if (op == "open") {
     // mode: readwrite (exclusive) | read-only | readwrite-unsafe (shared) —
@@ -711,6 +791,17 @@ inline void handle(const Req &r, Resp &out) {
     }
     {
       std::lock_guard<std::mutex> lk(S().mx);
+      auto gi = S().grants.find(r.token);
+      if (gi == S().grants.end() || gi->second->win != r.win) {
+        if (o->swap) unlinkat(dir->fd, o->swapName.c_str(), 0);
+        out.json = "{\"err\":\"EREVOKED\"}";
+        return;
+      }
+      if (count_opens_for_win(r.win) >= 256) {
+        if (o->swap) unlinkat(dir->fd, o->swapName.c_str(), 0);
+        out.json = jerr(EMFILE);
+        return;
+      }
       if (!lock_take(o->lockKey, o->lockMode, o->excl)) {
         if (o->swap) unlinkat(dir->fd, o->swapName.c_str(), 0);
         out.json = jerr(EBUSY);
@@ -728,10 +819,14 @@ inline void handle(const Req &r, Resp &out) {
     if (!e && !S_ISREG(st.st_mode)) e = EISDIR;
     if (e) { out.json = jerr(e); return; }
     std::lock_guard<std::mutex> lk(S().mx);
+    auto gi = S().grants.find(r.token);
+    if (gi == S().grants.end() || gi->second->win != r.win) {
+      out.json = "{\"err\":\"EREVOKED\"}";
+      return;
+    }
     std::string u = rand_hex(16);
     S().urls[u] = {r.token, r.win, p};
-    std::string name = leaf;
-    out.json = "{\"url\":" + jstr("/__tiny/files/u/" + u + "/" + name) + "}";
+    out.json = "{\"url\":" + jstr("/__tiny/files/u/" + u + "/" + pct_encode_seg(leaf)) + "}";
   } else {
     out.json = jerr(EINVAL);
   }
@@ -765,8 +860,10 @@ inline std::string url_win(const std::string &utok) {
 }
 
 // GET /__tiny/files/u/<utok>/<name>: resolve a url token to an open file
-// (or an errno). The caller streams it with Range.
-inline int url_open(const std::string &win, const std::string &utok, FdP &f, struct stat *st) {
+// (or an errno). The caller streams it with Range. out_name receives the
+// granted file's real leaf name (so callers never trust the URL suffix).
+inline int url_open(const std::string &win, const std::string &utok, FdP &f, struct stat *st,
+                    std::string *out_name = nullptr) {
   UrlTok u;
   GrantP g;
   {
@@ -783,6 +880,7 @@ inline int url_open(const std::string &win, const std::string &utok, FdP &f, str
   int e = resolve(*g, u.rel, dir, leaf);
   if (!e) e = open_at(dir, leaf, O_RDONLY, f);
   if (!e && fstat(f->fd, st) != 0) e = errno;
+  if (!e && out_name) *out_name = leaf;
   return e;
 }
 
