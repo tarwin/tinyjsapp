@@ -11535,6 +11535,12 @@ int main(int argc, char *argv[]) {
       g_app_origin = true;
     }
   }
+  // Known before the main webview is built: enable_file_access (run from the
+  // webview_create hook) only turns on file:// access when g_html_path is
+  // set, and without it a file:// page's module scripts never load (blank).
+  if (!g_windowless && !target.empty() && target.rfind("http://", 0) != 0 &&
+      target.rfind("https://", 0) != 0)
+    g_html_path = target;
   // Must precede webview_create: it swizzles WKWebView init so the main
   // webview's config gets the tiny-media scheme handler before it's built.
   install_media_scheme_hook();

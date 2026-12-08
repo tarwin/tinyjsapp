@@ -4,6 +4,15 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## 0.81.1 — 2026-12-07
+
+- **Fix (macOS): built apps with `"pageOrigin": "file"` (the default)
+  opened to a blank window.** 0.81.0 turned on file:// access only once the
+  page path was known, but the main webview was built before it was set, so
+  WebKit refused the page's `crossorigin` module scripts. `tinyjs dev` loads
+  over http and was unaffected. Rebuild and re-release apps built with
+  0.81.0.
+
 ## 0.81.0 — 2026-12-06
 
 Security hardening across the runtime, the three launchers, the CLI, the
