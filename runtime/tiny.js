@@ -1301,6 +1301,10 @@
     if (e.button !== 0) return;
     if (!e.target.closest('[data-tiny-drag]')) return;
     if (e.target.closest('button, a, input, textarea, select, [contenteditable], [data-tiny-nodrag]')) return;
+    // A titlebar click selects nothing: without this the webview's own
+    // double/triple click still runs, and from a user-select:none bar it
+    // selects the page's text next to it.
+    if (e.detail >= 2) e.preventDefault();
     if (e.detail === 2) call('win.zoom');
     else call('win.startDrag');
   });

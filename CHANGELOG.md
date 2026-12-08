@@ -4,6 +4,15 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Fix: double-clicking a `data-tiny-drag` region selected the page's
+  text.** The double-click zoomed the window as it should, but the
+  webview's own double/triple-click selection still ran, and from a
+  `user-select: none` titlebar it selected the text beside it. Drag
+  regions now cancel it; buttons, inputs and `data-tiny-nodrag` children
+  inside them are unchanged.
+
 ## 0.81.1 — 2026-12-07
 
 - **Fix (macOS): built apps with `"pageOrigin": "file"` (the default)
