@@ -1546,12 +1546,40 @@ export function mediaTrustLines(spec, ownOrigins) {
 }
 
 // Per-app data root: ~/Library/Application Support/<id> (macOS),
-// %APPDATA%\<id> (Windows), or $XDG_DATA_HOME/<id> (Linux).
+// %APPDATA%\<id> (Windows), or $XDG_DATA_HOME/<id> (Linux). A built app
+// running portable uses its own folder instead (set by createApp).
+let portableDir = null;
 function appDataDir(appId) {
+  if (portableDir) return portableDir;
   const id = appId || 'tinyjs-app';
   if (IS_WIN) return (tjs.env.APPDATA || tjs.homeDir + '/AppData/Roaming') + '/' + id;
   if (IS_LINUX) return (tjs.env.XDG_DATA_HOME || tjs.homeDir + '/.local/share') + '/' + id;
   return tjs.homeDir + '/Library/Application Support/' + id;
+}
+
+// "portable" (Windows): the data folder inside the built app's own folder, or
+// null to stay in %APPDATA%. The folder existing is what switches it on, so one
+// build serves both. macOS decides the same in its launcher (portable_setup),
+// which needs the answer before its webview exists. Linux isn't done: its
+// updater swaps the whole app folder, data and all.
+export async function portableDataDir(bundle, portable) {
+  if (!bundle || !portable) return null;
+  const dir = bundle.replace(/\\/g, '/') + '/' + (portable === true ? 'data' : String(portable).replace(/\\/g, '/'));
+  try { if (!(await tjs.stat(dir)).isDirectory) return null; } catch { return null; }
+  // The launcher reads the WebView2 folder into a MAX_PATH buffer; past that it
+  // would fall back to the profile every tinyjs app shares.
+  let why = (dir + '/WebView2').length >= 260 ? 'path too long' : null;
+  if (!why) {
+    // Program Files, a read-only share: find out now, not when saves fail.
+    const probe = dir + '/.write-test-' + crypto.randomUUID();
+    try {
+      await tjs.writeFile(probe, new Uint8Array(0));
+      await tjs.remove(probe);
+    } catch (e) { why = e?.message ?? String(e); }
+  }
+  if (!why) return dir;
+  console.log(`tinyjs: "portable" can't use ${dir} (${why}); using %APPDATA% instead`);
+  return null;
 }
 
 // Linux XDG user dirs (Downloads, Desktop, Documents) from user-dirs.dirs, the
@@ -1732,7 +1760,7 @@ function withDeclaredSize(saved, declared) {
 }
 export const __screensForTest = { screenAtIn, screenForIn, matchScreenIn, layoutKey, placementFor, screenSnapshot, withDeclaredSize };
 
-export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', isDev = null }) {
+export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null }) {
   if (typeof mainWindow !== 'boolean') throw new Error('mainWindow must be a boolean');
   if (pageOrigin !== 'file' && pageOrigin !== 'app') throw new Error('pageOrigin must be "file" or "app"');
   if (!mainWindow && url) throw new Error('`url` needs a main window to load into — drop mainWindow: false');
@@ -1775,6 +1803,11 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   const built = isDev === false || ((IS_WIN || IS_LINUX) && !!bp);
   if (built && !debug) DEBUG = false;
   const macAppAttach = !IS_WIN && !IS_LINUX && !!bp && tjs.exePath.includes('.app/Contents/MacOS/');
+  // Before anything asks for appDataDir. Dev has no app folder of its own (its
+  // exe is the shared tjs runtime), so it keeps the usual place. A packaged
+  // .app's launcher drops inherited TINYJS_* before setting this one.
+  portableDir = macAppAttach ? (tjs.env.TINYJS_PORTABLE_DIR || null)
+    : IS_WIN && built ? await portableDataDir(bp, portable) : null;
   const attachPath = (built && !macAppAttach) ? null : tjs.env.TINYJS_SOCKET;
   let proc = null;
   let readable, writable;
@@ -2174,6 +2207,13 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         if (!r) continue;
         const rr = (await realPathOrAncestor(r)).replace(/\/$/, '');
         if (fold(abs).startsWith(fold(rr) + '/')) { inside = true; break; }
+      }
+      // A portable app is often run straight from Downloads, which puts its
+      // data folder inside that root.
+      if (inside && portableDir) {
+        // Case-blind on every OS: macOS disks usually are too.
+        const own = (await realPathOrAncestor(portableDir)).replace(/\/$/, '').toLowerCase();
+        if ((abs.toLowerCase() + '/').startsWith(own + '/')) inside = false;
       }
       if (inside) return IS_WIN ? abs.replace(/\//g, '\\') : abs;
     }
@@ -3431,8 +3471,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           resources: resourcesPath,
           executables: executablesPath,
           data: appDataDir(id),
-          cache: (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Cache',
-          logs: (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Logs',
+          cache: portableDir ? portableDir + '/Cache'
+            : (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Cache',
+          logs: portableDir ? portableDir + '/Logs'
+            : (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Logs',
           temp: tjs.tmpDir,
           downloads: tjs.homeDir + '/Downloads',
           desktop: tjs.homeDir + '/Desktop',
@@ -3455,9 +3497,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           home: tjs.homeDir,
           resources: resourcesPath,
           executables: executablesPath,
-          data: tjs.homeDir + '/Library/Application Support/' + (id || 'tinyjs-app'),
-          cache: tjs.homeDir + '/Library/Caches/' + (id || 'tinyjs-app'),
-          logs: tjs.homeDir + '/Library/Logs/' + (id || 'tinyjs-app'),
+          data: appDataDir(id),
+          cache: portableDir ? portableDir + '/Cache' : tjs.homeDir + '/Library/Caches/' + (id || 'tinyjs-app'),
+          logs: portableDir ? portableDir + '/Logs' : tjs.homeDir + '/Library/Logs/' + (id || 'tinyjs-app'),
           temp: tjs.tmpDir,
           downloads: tjs.homeDir + '/Downloads',
           desktop: tjs.homeDir + '/Desktop',

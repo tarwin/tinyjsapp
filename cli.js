@@ -1329,6 +1329,23 @@ function assertProjectRelPath(field, value) {
   }
 }
 
+// "portable": true | "<folder>": where a built app may keep its data, inside
+// the app's folder (Windows) or beside the .app (macOS). Not a name the build
+// puts there: the Windows updater prunes executables/ and resources/.
+function validatePortable(cfg) {
+  const v = cfg.portable;
+  if (v == null || typeof v === 'boolean') return;
+  const segs = typeof v === 'string' ? v.replace(/\\/g, '/').split('/') : [];
+  if (!segs.length || segs.some((s) => !s || /[\x00-\x1f\x7f<>:"|?*]/.test(s) || /[. ]$/.test(s))) {
+    fail('tinyjs.json "portable" must be true, false or a folder name relative to the app, like "data" (got ' + JSON.stringify(v) + ')');
+  }
+  const taken = ['executables', 'resources', 'bin', 'launcher.exe', cfg.name.toLowerCase() + '.exe',
+    (cfg.title || cfg.name).toLowerCase() + '.app'];
+  if (taken.includes(segs[0].toLowerCase())) {
+    fail(`tinyjs.json "portable" can't be ${JSON.stringify(v)}: the build uses that name`);
+  }
+}
+
 async function loadConfig() {
   if (!(await exists('tinyjs.json'))) {
     fail('no tinyjs.json here — run this from a tinyjs project (or `tinyjs new <dir>` to create one)');
@@ -1372,6 +1389,7 @@ async function loadConfig() {
   if (cfg.pageOrigin != null && !['file', 'app'].includes(cfg.pageOrigin)) {
     fail('tinyjs.json "pageOrigin" must be "file" or "app" (got ' + JSON.stringify(cfg.pageOrigin) + ')');
   }
+  validatePortable(cfg);
   if (cfg.mainWindow === false && cfg.url) fail('tinyjs.json "url" needs a main window to load into — drop "mainWindow": false');
   cfg.resources = await validateResources(cfg.resources);
   // The app icon: "icon" if set, else assets/icon.png, else icon.png at the
@@ -1670,6 +1688,7 @@ const app = await createApp({
   rememberWindows: ${JSON.stringify(cfg.rememberWindows ?? false)},
   embedHosts: ${JSON.stringify(cfg.embedHosts ?? null)},
   pageOrigin: ${JSON.stringify(cfg.pageOrigin ?? 'file')},
+  portable: ${JSON.stringify(cfg.portable ?? false)},
 });
 if (appMod.init) appMod.init(app);
 `;
@@ -3124,6 +3143,13 @@ async function cmdBuild() {
     // Serve the frontend at app://localhost/ instead of file:// (#123).
     extraKeys += `
   <key>TinyjsPageOrigin</key>    <string>app</string>`;
+  }
+  if (cfg.portable) {
+    // The folder beside the .app that switches portable mode on. Named after
+    // the app by default: it may share /Applications with other apps' ones.
+    const folder = cfg.portable === true ? cfg.title + ' Data' : cfg.portable.replace(/\\/g, '/');
+    extraKeys += `
+  <key>TinyjsPortable</key>      <string>${escXml(folder)}</string>`;
   }
   if (cfg.popups) {
     // "popups": external | window | deny (window.open / target=_blank).

@@ -8306,6 +8306,9 @@ static void apply_webview_prefs(WKWebViewConfiguration *cfg);
 // defined in the browser-affordances section below.
 static void tiny_apply_web_delegates(WKWebView *wv);
 
+// A portable app's own data store (portable_setup); nil = WebKit's default one.
+static WKWebsiteDataStore *g_data_store = nil;
+
 static void do_winopen(webview_t w, void *arg) {
   WinOpenReq *req = static_cast<WinOpenReq *>(arg);
   @autoreleasepool {
@@ -8321,6 +8324,8 @@ static void do_winopen(webview_t w, void *arg) {
     }
     WKWebViewConfiguration *cfg =
         [[[WKWebViewConfiguration alloc] init] autorelease];
+    if (g_data_store)
+      cfg.websiteDataStore = g_data_store;
     apply_webview_prefs(cfg);
     // Main gets this from webview_create(debug); secondaries build their own
     // config, so without it child windows were never inspectable.
@@ -9847,7 +9852,8 @@ static void do_cookies(webview_t, void *arg) {
   delete req;
   auto f = [&](size_t i) { return i < p.size() ? wire_unescape(p[i]) : std::string(); };
   std::string op = p.empty() ? "" : p[0];
-  WKHTTPCookieStore *store = [WKWebsiteDataStore defaultDataStore].httpCookieStore;
+  WKHTTPCookieStore *store =
+      (g_data_store ?: [WKWebsiteDataStore defaultDataStore]).httpCookieStore;
 
   if (op == "get") {
     [store getAllCookies:^(NSArray<NSHTTPCookie *> *all) {
@@ -11090,6 +11096,62 @@ static TinyWindowlessDelegate *g_windowless_delegate = nil;
 }
 @end
 
+// tinyjs.json "portable" (TinyjsPortable = a folder name): when that folder
+// exists beside the .app, everything the app stores goes in it. Beside, not
+// inside: a write inside the bundle breaks its signature, and updates replace
+// the bundle. WebKit only takes a folder through SPI, so without the SPI the
+// app isn't portable at all, rather than leaving its logins in ~/Library.
+// Returns the folder, with g_data_store set, or "".
+static std::string portable_setup(NSBundle *mb) {
+  NSString *name = [mb objectForInfoDictionaryKey:@"TinyjsPortable"];
+  if (![name isKindOfClass:[NSString class]] || !name.length)
+    return "";
+  std::string dir = [[[[mb bundlePath] stringByDeletingLastPathComponent]
+      stringByAppendingPathComponent:name] fileSystemRepresentation];
+  struct stat st;
+  if (lstat(dir.c_str(), &st) != 0)
+    return ""; // not switched on
+  auto refuse = [&](const char *why) {
+    std::fprintf(stderr, "launcher: \"portable\" can't use %s (%s); using ~/Library\n",
+                 dir.c_str(), why);
+    return std::string();
+  };
+  if (!S_ISDIR(st.st_mode))
+    return refuse("not a folder");
+  // /Applications is shared: another account's folder is that account's data.
+  if (st.st_uid != getuid())
+    return refuse("owned by another user");
+  std::string probe = dir + "/.write-test-XXXXXX";
+  int fd = mkstemp(&probe[0]);
+  if (fd < 0)
+    return refuse(std::strerror(errno));
+  close(fd);
+  unlink(probe.c_str());
+
+  Class conf = NSClassFromString(@"_WKWebsiteDataStoreConfiguration");
+  SEL with_dir = sel_registerName("initWithDirectory:");
+  SEL with_conf = sel_registerName("_initWithConfiguration:");
+  if (![conf instancesRespondToSelector:with_dir] ||
+      ![WKWebsiteDataStore instancesRespondToSelector:with_conf])
+    return refuse("this macOS can't move WebKit's storage");
+  @try {
+    NSURL *url = [NSURL fileURLWithPath:[ns(dir) stringByAppendingPathComponent:@"WebKit"]
+                            isDirectory:YES];
+    id c = ((id(*)(id, SEL, id))objc_msgSend)([conf alloc], with_dir, url);
+    g_data_store = ((id(*)(id, SEL, id))objc_msgSend)([WKWebsiteDataStore alloc], with_conf, c);
+    [c release];
+  } @catch (NSException *) {
+    g_data_store = nil;
+  }
+  if (!g_data_store)
+    return refuse("WebKit refused the folder");
+  chmod(dir.c_str(), 0700); // it holds cookies; Finder makes folders 0755
+  webview::detail::cocoa_webkit::WKWebView_config_hook() = [](id cfg) {
+    ((WKWebViewConfiguration *)cfg).websiteDataStore = g_data_store;
+  };
+  return dir;
+}
+
 static bool bundle_mode_setup(std::string &target, std::string &title,
                               std::string &size_s, std::string &version) {
   NSBundle *mb = [NSBundle mainBundle];
@@ -11170,6 +11232,9 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
 
   // Spawn the backend; it attaches to our socket (bridge attach mode).
   setenv("TINYJS_SOCKET", sock_path.c_str(), 1);
+  std::string portable = portable_setup(mb);
+  if (!portable.empty())
+    setenv("TINYJS_PORTABLE_DIR", portable.c_str(), 1);
   std::string exe = [[mb executablePath] UTF8String];
   std::string exe_dir = exe.substr(0, exe.find_last_of('/'));
   std::string tjs = exe_dir + "/tjs";
@@ -11180,6 +11245,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   int rc = posix_spawn(&pid, tjs.c_str(), nullptr, nullptr,
                        const_cast<char *const *>(sargv), environ);
   unsetenv("TINYJS_SOCKET");
+  unsetenv("TINYJS_PORTABLE_DIR");
   if (rc != 0) {
     if (rc == EBADARCH) {
       show_arch_unsupported_alert();

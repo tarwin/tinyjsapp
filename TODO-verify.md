@@ -8,6 +8,35 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## `"portable"`: app data in the app's own folder (2026-12-10)
+
+The folder existing switches it on. Windows: `test/portable/check.js` covers the
+folder choice, but nothing has run on Windows yet (no launcher change: it rides
+the existing `TINYJS_WEBVIEW2_DATA`). macOS: `test/portable/mac.py`. The launcher
+uses WebKit SPI (`_WKWebsiteDataStoreConfiguration initWithDirectory:`); without
+it the app isn't portable at all.
+
+- [x] **macOS 27.2, `mac.py`** (arm64): no folder → `~/Library` as before; folder
+      → localStorage, IndexedDB, cookies and store all in it, nothing in
+      `~/Library`, second window shares it, signature intact; moved app + folder
+      keep their data; unwritable folder falls back and says so
+- [ ] **macOS, updates**: self-update a portable app → its folder is untouched
+      and the new version uses it
+- [ ] **macOS, older release**: the SPI on the oldest macOS we support
+- [ ] **macOS, USB stick / Downloads**: the privacy prompt appears, and Allow
+      works on that first launch
+- [ ] **Windows, off**: `"portable": true`, no `data` folder → `%APPDATA%\<id>`
+- [ ] **Windows, on**: make `dist\data`, run → `dist\data\WebView2\EBWebView`, and
+      `dist\data\store.json` after a `tiny.store.set`; nothing new in
+      `%APPDATA%\<id>` or `%LOCALAPPDATA%\<id>`; `paths()` agrees
+- [ ] **Windows, move**: quit, move the folder, run → `localStorage` and the
+      store are still there
+- [ ] **Windows, fallback**: in `C:\Program Files` with a `data` folder, not
+      elevated → runs, data in `%APPDATA%\<id>`
+- [ ] **Windows, update**: self-update a portable app → `data\` survives
+- [ ] **Windows, wrapped site**: the app's folder in Downloads, a third-party
+      page's `printToPDF` aimed inside `data\` → save dialog, no silent write
+
 ## Security hardening pass (`feat/security-review-neon`, 2026-12-06)
 
 Full security review and defensive fixes across `runtime/` (`bridge.js`,

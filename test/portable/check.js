@@ -1,0 +1,42 @@
+// "portable" (tinyjs.json): which folder a built Windows app keeps its data in,
+// and when it falls back to %APPDATA%. Headless, any OS:
+//   bin/tjs run test/portable/check.js
+// The real app on Windows is in TODO-verify.md.
+const { portableDataDir } = await import('../../runtime/bridge.js');
+
+const root = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-portable-XXXXXX');
+let fail = 0;
+const check = (name, ok, detail = '') => { if (!ok) fail++; console.log(ok ? 'ok  ' : 'FAIL', name, ok ? '' : detail); };
+const list = async (d) => { const out = []; for await (const e of await tjs.readDir(d)) out.push(e.name); return out; };
+
+const off = `${root}/off`;
+await tjs.makeDir(off);
+check('off: null', (await portableDataDir(off, false)) === null);
+check('no bundle: null', (await portableDataDir(null, true)) === null);
+check('off: nothing created', (await list(off)).length === 0);
+
+const on = `${root}/on`;
+await tjs.makeDir(on);
+check('no folder: null, and none made', (await portableDataDir(on, true)) === null && (await list(on)).length === 0);
+await tjs.makeDir(on + '/data');
+await tjs.makeDir(on + '/user/files', { recursive: true });
+const d = await portableDataDir(on, true);
+check('true: data/', d === on.replace(/\\/g, '/') + '/data', d);
+check('probe file is gone', (await list(d)).length === 0);
+const n = await portableDataDir(on, 'user\\files');
+check('a named, nested folder', n === on.replace(/\\/g, '/') + '/user/files', n);
+
+await tjs.writeFile(`${root}/on/blocked`, new Uint8Array(0));
+check('a file, not a folder: null', (await portableDataDir(on, 'blocked')) === null);
+const long = 'x'.repeat(125) + '/' + 'y'.repeat(125);
+await tjs.makeDir(`${on}/${long}`, { recursive: true }).catch(() => {});
+check('too long for the launcher: null', (await portableDataDir(on, long)) === null);
+if (tjs.env.OS !== 'Windows_NT') {
+  await tjs.makeDir(on + '/ro');
+  await tjs.chmod(on + '/ro', 0o500);
+  check('unwritable: null', (await portableDataDir(on, 'ro')) === null);
+}
+
+await tjs.remove(root, { recursive: true });
+console.log(fail ? `${fail} FAILED` : 'PASS');
+tjs.exit(fail ? 1 : 0);

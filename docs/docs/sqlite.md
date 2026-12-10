@@ -41,6 +41,8 @@ Put the file in `paths().data`, the app's own data folder:
 - Windows: `%APPDATA%\<id>`
 - Linux: `~/.local/share/<id>`
 
+An app running [portable](./config#portable) gets its own data folder instead.
+
 `paths()` creates the folder before it answers. The folder is named after the app's [`id`](./config#id), so it survives updates and is separate for each app.
 
 Not a relative path: `'./notes.db'` resolves against the process's working directory. Under `tinyjs dev` that happens to be the project folder, but a built app launched from Finder, the Start menu or a desktop launcher gets another one — often `/`, which isn't writable. And not inside the app: a file in the app bundle is replaced on every update.

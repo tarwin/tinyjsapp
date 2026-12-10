@@ -86,6 +86,12 @@ namespace cocoa_webkit {
 using namespace cocoa;
 using namespace webkit;
 
+// tinyjs: called with the main webview's configuration before it is used.
+inline void (*&WKWebView_config_hook())(id) {
+  static void (*hook)(id) = nullptr;
+  return hook;
+}
+
 class cocoa_wkwebview_engine : public engine_base {
 public:
   cocoa_wkwebview_engine(bool debug, void *window)
@@ -448,6 +454,10 @@ private:
     objc::autoreleasepool arp;
 
     auto config{objc::autorelease(WKWebViewConfiguration_new())};
+    // tinyjs: "portable" apps give the main webview their own data store,
+    // which can't be changed once the webview exists.
+    if (WKWebView_config_hook())
+      WKWebView_config_hook()(config);
 
     m_manager = WKWebViewConfiguration_get_userContentController(config);
 
