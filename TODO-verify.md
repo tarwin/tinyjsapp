@@ -34,6 +34,26 @@ it the app isn't portable at all.
 - [ ] **Windows, fallback**: in `C:\Program Files` with a `data` folder, not
       elevated → runs, data in `%APPDATA%\<id>`
 - [ ] **Windows, update**: self-update a portable app → `data\` survives
+- [ ] **Windows, permissions**: `python test/portable/win.py` passes; from an
+      elevated prompt too, which adds the other-user's-folder case
+- [ ] **Windows, USB**: an NTFS stick or USB disk, used on one PC then another
+      → the second PC reads the same localStorage and store (the folder's
+      permissions untouched). Note whether cookies survive: Chromium ties their
+      key to the Windows account, so the docs say they don't
+- [ ] **Windows, elevated once**: make `data` and run as administrator, then run
+      normally → same data both times
+- [ ] **Windows, beside an installed copy**: same `id`, both started → two
+      windows, each with its own data; starting the portable one twice still
+      gives one
+- [ ] **Windows, nothing registered**: portable copy with `urlScheme` and
+      `fileExtensions` → HKCU\Software\Classes unchanged, no Start Menu
+      shortcut; the installed copy's entries still point at it
+- [ ] **Windows, toast from a portable copy**: shows, with and without an
+      installed copy's shortcut there, and doesn't retarget that shortcut
+- [x] **macOS 27.2, two copies**: same bundle id in two folders, opened one after
+      the other → both run, the one with a data folder uses it
+- [ ] **macOS, downloaded**: a quarantined zip → not portable until the `.app` is
+      moved in Finder, then portable
 - [ ] **Windows, wrapped site**: the app's folder in Downloads, a third-party
       page's `printToPDF` aimed inside `data\` → save dialog, no silent write
 

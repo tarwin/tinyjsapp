@@ -52,6 +52,7 @@
 #include <wincrypt.h>
 #include <aclapi.h>       // instance-pipe DACL (#29.2)
 #include <sddl.h>
+#include <winioctl.h>     // a portable app's drive: USB or built in
 #include <gdiplus.h>
 #include <d2d1.h>         // colour emoji menu icons (loaded at runtime)
 #include <dwrite.h>
@@ -1337,6 +1338,11 @@ static const std::wstring &app_exe_env() {
   return exe;
 }
 
+// A "portable" app running from its own data folder (the bridge decides).
+static bool is_portable() {
+  return GetEnvironmentVariableW(L"TINYJS_PORTABLE", nullptr, 0) > 0;
+}
+
 // AppUserModelID shared by windows, toasts, and the Start-Menu shortcut.
 static std::wstring tinyjs_aumid() {
   std::string safe;
@@ -1757,6 +1763,10 @@ static void create_start_menu_shortcut(const std::wstring &aumid,
   if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) {
     LnkInfo cur = read_shortcut(lnk);
     if (_wcsicmp(cur.target.c_str(), exe.c_str()) == 0 && cur.aumid == aumid)
+      return;
+    // A portable copy only needs the AUMID, for its toasts. Wherever this one
+    // points, an installed copy probably put it there: leave it theirs.
+    if (is_portable() && cur.aumid == aumid)
       return;
   }
   IShellLinkW *link = nullptr;
@@ -11262,6 +11272,173 @@ static bool pipe_server_is_us(HANDLE pipe) {
          EqualSid((PSID)them.data(), (PSID)me.data());
 }
 
+// ── `launcher.exe --private-dir <folder>` ───────────────────────────────────
+// The bridge runs this on a "portable" app's data folder before using it, and
+// keeps %APPDATA% on anything but 0. %APPDATA% is private to its user; a folder
+// beside an exe in C:\\Apps is not, and it's about to hold cookies. The macOS
+// twin is portable_setup: no links, ours, then closed to everyone else.
+enum { PRIV_OK = 0, PRIV_ERROR = 2, PRIV_LINK = 3, PRIV_OWNER = 4, PRIV_NETWORK = 5 };
+
+// On a USB stick or drive, where permissions would be wrong even when the
+// filesystem has them (NTFS): they name this PC's account, so the next PC would
+// refuse the app its own data. A USB hard disk reports DRIVE_FIXED; ask its bus.
+static bool drive_is_external(const wchar_t *root) {
+  if (GetDriveTypeW(root) == DRIVE_REMOVABLE)
+    return true;
+  wchar_t vol[MAX_PATH];
+  if (!GetVolumeNameForVolumeMountPointW(root, vol, MAX_PATH))
+    return false;
+  size_t n = wcslen(vol);
+  if (n && vol[n - 1] == L'\\')
+    vol[n - 1] = 0; // the volume itself, not its root folder
+  HANDLE h = CreateFileW(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return false;
+  STORAGE_PROPERTY_QUERY q = {};
+  q.PropertyId = StorageDeviceProperty;
+  q.QueryType = PropertyStandardQuery;
+  alignas(STORAGE_DEVICE_DESCRIPTOR) BYTE out[1024] = {};
+  DWORD got = 0;
+  BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), out,
+                            sizeof(out), &got, nullptr);
+  CloseHandle(h);
+  if (!ok || got < offsetof(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength))
+    return false;
+  switch (reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR *>(out)->BusType) {
+  case BusTypeUsb:
+  case BusType1394:
+  case BusTypeSd:
+  case BusTypeMmc:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Already closed to everyone but `me`, SYSTEM and Administrators? Then there's
+// nothing to rewrite on every file inside, every launch.
+static bool dacl_is_private(PSECURITY_DESCRIPTOR sd, PACL dacl, PSID me) {
+  SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+  DWORD rev = 0;
+  if (!dacl || !GetSecurityDescriptorControl(sd, &ctl, &rev) ||
+      !(ctl & SE_DACL_PROTECTED))
+    return false;
+  bool mine = false;
+  for (DWORD i = 0; i < dacl->AceCount; i++) {
+    void *p = nullptr;
+    if (!GetAce(dacl, i, &p))
+      return false;
+    auto *ace = static_cast<ACCESS_ALLOWED_ACE *>(p);
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE)
+      return false;
+    PSID who = &ace->SidStart;
+    if (EqualSid(who, me)) {
+      const BYTE inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+      mine |= (ace->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS &&
+              (ace->Header.AceFlags & (inherit | INHERIT_ONLY_ACE)) == inherit;
+    } else if (!IsWellKnownSid(who, WinLocalSystemSid) &&
+               !IsWellKnownSid(who, WinBuiltinAdministratorsSid)) {
+      return false;
+    }
+  }
+  return mine;
+}
+
+static int private_dir(const wchar_t *path) {
+  std::wstring dir = path;
+  for (auto &c : dir)
+    if (c == L'/') c = L'\\';
+  // Held without FILE_SHARE_DELETE to the end, so the folder that was checked
+  // is still the one at this path when its permissions are set.
+  HANDLE h = CreateFileW(dir.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return PRIV_ERROR;
+  std::unique_ptr<void, BOOL(WINAPI *)(HANDLE)> held(h, CloseHandle);
+  FILE_ATTRIBUTE_TAG_INFO tag = {};
+  if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+      !(tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+    return PRIV_ERROR;
+  // Links and junctions only: a OneDrive folder is a reparse point too.
+  if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+      IsReparseTagNameSurrogate(tag.ReparseTag))
+    return PRIV_LINK;
+
+  wchar_t root[MAX_PATH];
+  DWORD fs = 0;
+  if (!GetVolumePathNameW(dir.c_str(), root, MAX_PATH))
+    return PRIV_ERROR;
+  // WebView2 doesn't support a profile on a share, and we can't guard one.
+  if (GetDriveTypeW(root) == DRIVE_REMOTE)
+    return PRIV_NETWORK;
+  if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, &fs, nullptr, 0))
+    return PRIV_ERROR;
+  if (!(fs & FILE_PERSISTENT_ACLS) || drive_is_external(root))
+    return PRIV_OK; // documented: no protection from others there
+
+  std::vector<BYTE> me = token_user(GetCurrentProcess());
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (me.empty() ||
+      GetSecurityInfo(h, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
+    return PRIV_ERROR;
+  std::unique_ptr<void, HLOCAL(WINAPI *)(HLOCAL)> sd_free(sd, LocalFree);
+  bool ours = owner && EqualSid(owner, (PSID)me.data());
+  bool take = false;
+  if (!ours && owner) {
+    // Elevated, or an admin with UAC off: what this user creates belongs to
+    // Administrators. Ours while running that way; put it in the user's name
+    // so a normal launch agrees.
+    HANDLE tok = nullptr;
+    BYTE buf[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+    DWORD n = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+      if (GetTokenInformation(tok, TokenOwner, buf, sizeof(buf), &n))
+        take = EqualSid(owner, reinterpret_cast<TOKEN_OWNER *>(buf)->Owner);
+      CloseHandle(tok);
+    }
+  }
+  if (!ours && !take)
+    return PRIV_OWNER;
+  if (ours && dacl_is_private(sd, dacl, (PSID)me.data()))
+    return PRIV_OK;
+
+  LPWSTR sid = nullptr;
+  if (!ConvertSidToStringSidW((PSID)me.data(), &sid))
+    return PRIV_ERROR;
+  std::wstring sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" +
+                      std::wstring(sid) + L")";
+  LocalFree(sid);
+  PSECURITY_DESCRIPTOR want = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl.c_str(), SDDL_REVISION_1, &want, nullptr))
+    return PRIV_ERROR;
+  std::unique_ptr<void, HLOCAL(WINAPI *)(HLOCAL)> want_free(want, LocalFree);
+  BOOL present = FALSE, defaulted = FALSE;
+  PACL acl = nullptr;
+  if (!GetSecurityDescriptorDacl(want, &present, &acl, &defaulted) || !present || !acl)
+    return PRIV_ERROR;
+  // The Named call also updates what's already inside.
+  DWORD err = SetNamedSecurityInfoW(
+      &dir[0], SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION |
+          (take ? OWNER_SECURITY_INFORMATION : 0),
+      take ? (PSID)me.data() : nullptr, nullptr, acl, nullptr);
+  return err == ERROR_SUCCESS ? PRIV_OK : PRIV_ERROR;
+}
+
+static int private_dir_mode() {
+  int wargc = 0;
+  LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  return wargv && wargc == 3 ? private_dir(wargv[2]) : PRIV_ERROR;
+}
+
 static void lock_instance_pipe(const std::string &name) {
   std::vector<BYTE> me = token_user(GetCurrentProcess());
   LPWSTR sid = nullptr;
@@ -11504,8 +11681,9 @@ static void read_browser_policy_env() {
 // notifications left apps that never notify unpinnable. Dev spawns are
 // skipped: with no TINYJS_APP_EXE there is no app exe worth pointing at, and
 // stamping one anyway is what littered Start with dead launcher shortcuts.
+// Portable copies are skipped too, until a toast can't do without one.
 static void ensure_start_menu_shortcut() {
-  if (!app_exe_env().empty()) {
+  if (!app_exe_env().empty() && !is_portable()) {
     std::wstring aumid = tinyjs_aumid();
     create_start_menu_shortcut(aumid, aumid.substr(7)); // strip "tinyjs."
   }
@@ -11579,6 +11757,8 @@ static int run(int argc, char **argv) {
     return spawn_detached();
   if (argc >= 3 && strcmp(argv[1], "--run") == 0)
     return run_hidden();
+  if (argc == 3 && strcmp(argv[1], "--private-dir") == 0)
+    return private_dir_mode();
   if (argc >= 4 && strcmp(argv[1], "--open") == 0)
     return open_mode(argc, argv);
   if (argc == 4 && strcmp(argv[1], "--handoff") == 0)

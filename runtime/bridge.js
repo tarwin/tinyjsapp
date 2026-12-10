@@ -1557,18 +1557,34 @@ function appDataDir(appId) {
   return tjs.homeDir + '/Library/Application Support/' + id;
 }
 
+// Only this user may read a portable app's folder, as with %APPDATA%: the
+// launcher checks whose it is and sets its permissions (private_dir in
+// launcher-win.cc). Returns why not, or null.
+async function makePrivate(bundle, dir) {
+  let code;
+  try {
+    const p = tjs.spawn([bundle + '\\launcher.exe', '--private-dir', dir],
+                        { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+    code = (await p.wait()).exit_status;
+  } catch (e) { return e?.message ?? String(e); }
+  if (code === 0) return null;
+  return { 3: 'it is a link', 4: 'owned by another user', 5: 'on a network drive' }[code]
+    ?? 'could not make it private';
+}
+
 // "portable" (Windows): the data folder inside the built app's own folder, or
 // null to stay in %APPDATA%. The folder existing is what switches it on, so one
 // build serves both. macOS decides the same in its launcher (portable_setup),
 // which needs the answer before its webview exists. Linux isn't done: its
 // updater swaps the whole app folder, data and all.
-export async function portableDataDir(bundle, portable) {
+export async function portableDataDir(bundle, portable, secure = IS_WIN ? makePrivate : null) {
   if (!bundle || !portable) return null;
   const dir = bundle.replace(/\\/g, '/') + '/' + (portable === true ? 'data' : String(portable).replace(/\\/g, '/'));
   try { if (!(await tjs.stat(dir)).isDirectory) return null; } catch { return null; }
   // The launcher reads the WebView2 folder into a MAX_PATH buffer; past that it
   // would fall back to the profile every tinyjs app shares.
   let why = (dir + '/WebView2').length >= 260 ? 'path too long' : null;
+  if (!why && secure) why = await secure(bundle, dir);
   if (!why) {
     // Program Files, a read-only share: find out now, not when saves fail.
     const probe = dir + '/.write-test-' + crypto.randomUUID();
@@ -1580,6 +1596,15 @@ export async function portableDataDir(bundle, portable) {
   if (!why) return dir;
   console.log(`tinyjs: "portable" can't use ${dir} (${why}); using %APPDATA% instead`);
   return null;
+}
+
+// A portable copy's part of the single-instance name: it and an installed copy
+// (or two portable ones) hold different data, so they're different instances.
+export async function portableInstance(dir) {
+  if (!dir) return '';
+  const real = (await tjs.realPath(dir).catch(() => dir)).replace(/\\/g, '/').toLowerCase();
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(real)));
+  return '-' + Array.from(h.subarray(0, 6), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 // Linux XDG user dirs (Downloads, Desktop, Documents) from user-dirs.dirs, the
@@ -1969,6 +1994,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // window is launcher.exe — so all of them shared cookies, localStorage
     // (file:// is one origin here), IndexedDB and permissions (#29). No
     // migration from the old shared %APPDATA%\launcher.exe: apps start fresh.
+    if (IS_WIN && portableDir) spawnEnv.TINYJS_PORTABLE = '1'; // no Start Menu entry
     if (IS_WIN) spawnEnv.TINYJS_WEBVIEW2_DATA = (appDataDir(id) + '/WebView2').replace(/\//g, '\\');
     // Linux: the app id names the WM class (window ↔ .desktop matching) and
     // the notification identity. Dev sets it from the CLI; built apps here.
@@ -4986,7 +5012,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // to a pipe whose server runs as this user (#29.2, the #12 twin).
     const instPipe = IS_WIN
       ? '\\\\.\\pipe\\tinyjs-app-' + (id || 'tinyjs-app') + '-' +
-        String(tjs.system.userInfo.userName ?? '').replace(/[^\w.-]/g, '_')
+        String(tjs.system.userInfo.userName ?? '').replace(/[^\w.-]/g, '_') +
+        await portableInstance(portableDir)
       : await linuxInstanceSock(id || 'tinyjs-app');
     const handoffExe = exeDir + 'launcher.exe';
     let haveInstancePipe = false;
@@ -5158,7 +5185,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
 
     // Registration (idempotent HKCU writes; no admin). The handler command
     // is the launcher's --open mode pointing at this exe + instance pipe.
-    if (IS_WIN && haveInstancePipe && (urlScheme || fileExtensions?.length)) {
+    // Not for a portable copy: the entries would outlive it or go stale when
+    // it moves, and would take links and files away from an installed copy.
+    if (IS_WIN && !portableDir && haveInstancePipe && (urlScheme || fileExtensions?.length)) {
       const launcherExe = exeDir + 'launcher.exe';
       if (!/[\\"\r\n]/.test(instPipe.replace(/^\\\\\.\\pipe\\/, '')) && !/["\r\n]/.test(launcherExe) && !/["\r\n]/.test(tjs.exePath)) {
         const openCmd = '"' + launcherExe + '" --open ' + instPipe + ' "' + tjs.exePath + '" "%1"';

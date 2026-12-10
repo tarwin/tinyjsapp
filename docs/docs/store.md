@@ -58,7 +58,7 @@ Each save writes a temporary file and renames it over `store.json`, so a crash m
 - Windows: `%APPDATA%\<id>\store.json`
 - Linux: `~/.local/share/<id>/store.json` (or under `$XDG_DATA_HOME`)
 
-An app running [portable](./config#portable) keeps it in its own data folder instead.
+An app running [portable](./portable-apps) keeps it in its own data folder instead.
 
 The folder is named after the app's [`id`](./config#id), so the store survives updates and each app has its own. Changing the `id` after release starts users over with an empty store.
 

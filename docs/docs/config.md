@@ -237,30 +237,13 @@ Developer tools in a built app: `true` lets F12 open them (⌥⌘I on macOS too)
 
 `true` or a folder name · default: `false` · Windows and macOS, built apps
 
-Lets the app keep its data in a folder of its own, so it can live on a USB stick or be deleted along with the app. **The folder switches it on:** if it exists when the app starts, the app uses it; if not, data goes in the usual place. One build works both ways, and the user picks by creating the folder.
+Lets the app keep its data in a folder beside it instead of the user's profile. It's used only if that folder exists when the app starts: `data` beside the exe on Windows, `<title> Data` beside the `.app` on macOS. A string names the folder instead.
 
 ```json
 { "portable": true }
 ```
 
-| | `true` looks for | a string like `"userdata"` |
-|---|---|---|
-| Windows | `data`, in the folder with the exe | `userdata`, in the same place |
-| macOS | `<title> Data`, beside the `.app` | `userdata`, beside the `.app` |
-
-On macOS, apps in `/Applications` sit side by side, so if you choose your own name there, make it unique to your app.
-
-Everything tinyjs stores for the app goes in the folder: the webview's storage (cookies, `localStorage`, IndexedDB), [`store.json`](./store), and the `data`, `cache` and `logs` folders from [`paths()`](./shell#paths).
-
-- If the folder can't be written, the app uses the usual place. On macOS that also happens if another user owns it. `paths().data` tells you which one the app got.
-- Switching doesn't move anything. An app that's already in use starts with empty data the first time it finds the folder, and has its old data back when the folder is gone.
-- [Updates](./auto-update) leave the folder alone.
-- `tinyjs build` clears `dist/`, including a Windows `data` folder you made there to try it.
-- Don't share a copy of the app together with a data folder you've used: your cookies and logins are in it.
-- On macOS, move a downloaded app out of the place it was unzipped to (in Finder) before relying on this. Until then macOS may run it from a temporary location, where it can't see the folder beside it.
-- macOS and Windows still keep small things of their own about the app, such as window and file-dialog state.
-
-`tinyjs dev` and Linux ignore it.
+Not everything moves with the folder. Logins may not survive a change of computer, [secrets](./secrets) never do, and on Windows a portable copy doesn't open `myapp://` links. Read [portable apps](./portable-apps) before you offer this to people.
 
 ### `about` {#about}
 

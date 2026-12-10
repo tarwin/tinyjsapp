@@ -41,7 +41,7 @@ Put the file in `paths().data`, the app's own data folder:
 - Windows: `%APPDATA%\<id>`
 - Linux: `~/.local/share/<id>`
 
-An app running [portable](./config#portable) gets its own data folder instead.
+An app running [portable](./portable-apps) gets its own data folder instead.
 
 `paths()` creates the folder before it answers. The folder is named after the app's [`id`](./config#id), so it survives updates and is separate for each app.
 

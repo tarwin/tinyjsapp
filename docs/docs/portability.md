@@ -6,6 +6,8 @@ title: "portability"
 
 <p class="tagline">macOS, Windows and Linux</p>
 
+This page is about one codebase running on three systems. For an app that keeps its data beside it, on a USB stick for example, see [portable apps](./portable-apps).
+
 All three run the same runtime and the same protocol; only the launcher and the transport differ.
 
 ```text

@@ -2,7 +2,9 @@
 // and when it falls back to %APPDATA%. Headless, any OS:
 //   bin/tjs run test/portable/check.js
 // The real app on Windows is in TODO-verify.md.
-const { portableDataDir } = await import('../../runtime/bridge.js');
+const bridge = await import('../../runtime/bridge.js');
+// The Windows permissions step needs a built app's launcher; win.py covers it.
+const portableDataDir = (bundle, portable, secure = null) => bridge.portableDataDir(bundle, portable, secure);
 
 const root = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-portable-XXXXXX');
 let fail = 0;
@@ -23,6 +25,7 @@ await tjs.makeDir(on + '/user/files', { recursive: true });
 const d = await portableDataDir(on, true);
 check('true: data/', d === on.replace(/\\/g, '/') + '/data', d);
 check('probe file is gone', (await list(d)).length === 0);
+check('not private: null', (await portableDataDir(on, true, async () => 'owned by another user')) === null);
 const n = await portableDataDir(on, 'user\\files');
 check('a named, nested folder', n === on.replace(/\\/g, '/') + '/user/files', n);
 
@@ -36,6 +39,11 @@ if (tjs.env.OS !== 'Windows_NT') {
   await tjs.chmod(on + '/ro', 0o500);
   check('unwritable: null', (await portableDataDir(on, 'ro')) === null);
 }
+
+const inst = bridge.portableInstance;
+check('instance: not portable adds nothing', (await inst(null)) === '');
+check('instance: same folder, same name', (await inst(d)) === (await inst(d)) && /^-[0-9a-f]{12}$/.test(await inst(d)));
+check('instance: another folder, another name', (await inst(d)) !== (await inst(n)));
 
 await tjs.remove(root, { recursive: true });
 console.log(fail ? `${fail} FAILED` : 'PASS');
