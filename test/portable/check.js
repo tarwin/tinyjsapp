@@ -1,10 +1,12 @@
-// "portable" (tinyjs.json): which folder a built Windows app keeps its data in,
-// and when it falls back to %APPDATA%. Headless, any OS:
+// "portable" (tinyjs.json): which folder a built Windows or Linux app keeps its
+// data in, and when it falls back to the usual one. Headless, any OS:
 //   bin/tjs run test/portable/check.js
-// The real app on Windows is in TODO-verify.md.
+// The real app: test/portable/win.py, linux.py, mac.py and TODO-verify.md.
 const bridge = await import('../../runtime/bridge.js');
 // The Windows permissions step needs a built app's launcher; win.py covers it.
-const portableDataDir = (bundle, portable, secure = null) => bridge.portableDataDir(bundle, portable, secure);
+const portableDataDir = (bundle, portable, secure = null) =>
+  bridge.portableDataDir(bundle, portable, { secure, beside: false });
+const LINUX = /linux/i.test(globalThis.navigator?.platform ?? '');
 
 const root = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-portable-XXXXXX');
 let fail = 0;
@@ -33,11 +35,35 @@ await tjs.writeFile(`${root}/on/blocked`, new Uint8Array(0));
 check('a file, not a folder: null', (await portableDataDir(on, 'blocked')) === null);
 const long = 'x'.repeat(125) + '/' + 'y'.repeat(125);
 await tjs.makeDir(`${on}/${long}`, { recursive: true }).catch(() => {});
-check('too long for the launcher: null', (await portableDataDir(on, long)) === null);
+if (tjs.env.OS === 'Windows_NT') check('too long for the launcher: null', (await portableDataDir(on, long)) === null);
 if (tjs.env.OS !== 'Windows_NT') {
   await tjs.makeDir(on + '/ro');
   await tjs.chmod(on + '/ro', 0o500);
   check('unwritable: null', (await portableDataDir(on, 'ro')) === null);
+}
+
+// Linux: beside the app's folder, named after the app, and private.
+const beside = (bundle, portable, opts = {}) =>
+  bridge.portableDataDir(bundle, portable, { beside: true, title: 'My App', secure: null, ...opts });
+const shelf = `${root}/shelf`;
+await tjs.makeDir(shelf + '/MyApp', { recursive: true });
+check('beside: no folder, null', (await beside(shelf + '/MyApp', true)) === null);
+await tjs.makeDir(shelf + '/MyApp/My App Data');
+check('beside: not a folder inside', (await beside(shelf + '/MyApp', true)) === null);
+await tjs.makeDir(shelf + '/My App Data');
+const b = await beside(shelf + '/MyApp/', true);
+check('beside: "<title> Data" next to it', b === shelf + '/My App Data', b);
+await tjs.makeDir(shelf + '/stuff');
+check('beside: a named folder', (await beside(shelf + '/MyApp', 'stuff')) === shelf + '/stuff');
+if (LINUX) {
+  const priv = { secure: undefined };      // the real Linux checks
+  await tjs.chmod(shelf + '/My App Data', 0o755);
+  check('linux: made private', (await beside(shelf + '/MyApp', true, priv)) === shelf + '/My App Data' &&
+    ((await tjs.stat(shelf + '/My App Data')).mode & 0o777) === 0o700);
+  await tjs.makeDir(`${root}/elsewhere`);
+  await tjs.symlink(`${root}/elsewhere`, shelf + '/linked');
+  check('linux: a link is refused', (await beside(shelf + '/MyApp', 'linked', priv)) === null);
+  check('linux: and left alone', ((await tjs.stat(`${root}/elsewhere`)).mode & 0o777) !== 0o700);
 }
 
 const inst = bridge.portableInstance;

@@ -73,6 +73,17 @@ const check = (name, ok, detail = '') => { if (!ok) fail++; console.log(ok ? 'ok
   check('last rename fails: current app back in place', (await read(f.app + '/version.txt')) === 'old');
   check('last rename fails: nothing left beside it', !(await leftovers(f.app)));
 }
+{ // "portable": the data folder beside the app (macOS, Linux) survives, and a
+  // data/ folder INSIDE it would not, which is why Linux puts it beside
+  const f = await fixture('portable');
+  const data = f.app.replace(/\/app$/, '/My App Data');
+  await tjs.makeDir(data);
+  await tjs.writeFile(data + '/store.json', enc.encode('{"n":1}'));
+  await tjs.makeDir(f.app + '/data');
+  await swapBundle(f.newApp, f.app);
+  check('portable: folder beside it kept', (await read(data + '/store.json')) === '{"n":1}');
+  check('portable: a folder inside it is gone', !(await exists(f.app + '/data')));
+}
 await new Promise((r) => tjs.spawn(['rm', '-rf', root]).wait().then(r));
 console.log(fail ? `${fail} FAILED` : 'PASS all swap cases');
 tjs.exit(fail ? 1 : 0);

@@ -6,15 +6,16 @@ https://tinyjs.app/changelog.
 
 ## Unreleased
 
-- **`"portable"` in tinyjs.json (Windows, macOS): an app can keep its data
-  in a folder of its own.** If the folder exists when a built app starts,
-  its webview storage, `store.json`, cache and logs all go there instead of
-  the user's profile: `data` in the exe's folder on Windows, `<title> Data`
-  beside the `.app` on macOS, or a name you choose. No folder, no change, so
-  one build works both ways. Existing data isn't moved, and logins and
-  `secrets` may not follow the folder to another computer. On Windows a
-  portable copy runs alongside an installed one and doesn't register
-  links, file types or a Start Menu shortcut. Docs:
+- **`"portable"` in tinyjs.json: an app can keep its data in a folder of
+  its own.** If the folder exists when a built app starts, its webview
+  storage, `store.json`, cache and logs all go there instead of the user's
+  profile: `data` in the exe's folder on Windows, `<title> Data` beside the
+  `.app` on macOS or beside the app's folder on Linux, or a name you
+  choose. No folder, no change, so one build works both ways. Existing data
+  isn't moved, and logins and `secrets` may not follow the folder to
+  another computer. On Windows and Linux a portable copy runs alongside an
+  installed one and doesn't register links or file types (nor a Start Menu
+  shortcut on Windows, nor a `.desktop` entry on Linux). Docs:
   [portable apps](https://tinyjs.app/docs/portable-apps).
 - **Fix: double-clicking a `data-tiny-drag` region selected the page's
   text.** The double-click zoomed the window as it should, but the

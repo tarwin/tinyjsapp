@@ -89,6 +89,7 @@ static std::mutex g_write_mutex;
 
 static GtkWindow* g_win = nullptr;    // main window
 static WebKitWebView* g_wv = nullptr; // main webview
+static WebKitWebContext* web_ctx();    // the app's one context (portable or default)
 static GtkWidget* g_vbox = nullptr;
 static GtkWidget* g_menubar = nullptr;   // main's bar (== g_main_menu.bar)
 static GtkAccelGroup* g_accel = nullptr; // main's accelerators
@@ -4617,14 +4618,14 @@ static void do_secret(const std::string& qid, const std::string& rest) {
   send_got(qid, "{\"ok\":false,\"error\":\"bad secret op\"}");
 }
 
-// --- app.cookies (#46): the default WebKitWebContext's cookie manager ---------
-// Every window uses the default context, so this is the whole app's jar,
+// --- app.cookies (#46): the app's WebKitWebContext's cookie manager ----------
+// Every window uses that one context (web_ctx), so this is the whole app's jar,
 // HttpOnly included. The bridge filters; get answers what WebKit gives it.
 // COOKIES <qid> get\t<url>   ('' = whole jar, WebKitGTK 2.42+)
 // COOKIES <qid> set\t<name>\t<value>\t<domain>\t<path>\t<expiresMs>\t<secure01>\t<httpOnly01>\t<samesite>
 // COOKIES <qid> delete\t<name>\t<domain>\t<path>     GOT {ok, removed}
 static WebKitCookieManager* cookie_manager() {
-  return webkit_web_context_get_cookie_manager(webkit_web_context_get_default());
+  return webkit_web_context_get_cookie_manager(web_ctx());
 }
 
 static std::string soup_cookie_json(SoupCookie* c) {
@@ -7610,6 +7611,32 @@ static std::string g_popup_mode;      // TINYJS_POPUPS: "" = external | window |
 
 static WebKitWebView* make_webview(const std::string& winid,
                                    WebKitWebView* related = nullptr);
+
+// The app's one WebKitWebContext. Normally WebKit's default, whose storage is
+// $XDG_DATA_HOME/<prgname> and $XDG_CACHE_HOME/<prgname>. A portable app
+// (TINYJS_PORTABLE_DIR, set by the bridge once it has checked the folder) gets
+// its own context whose data manager lives in that folder instead: cookies,
+// localStorage, IndexedDB, caches. Every window, the cookie jar, the custom
+// schemes and downloads go through here, so they all see the same storage.
+static WebKitWebContext* web_ctx() {
+  static WebKitWebContext* ctx = [] {
+    const char* dir = getenv("TINYJS_PORTABLE_DIR");
+    if (!dir || dir[0] != '/') return webkit_web_context_get_default();
+    std::string d = dir;
+    WebKitWebsiteDataManager* dm = webkit_website_data_manager_new(
+        "base-data-directory", (d + "/WebKit").c_str(),
+        "base-cache-directory", (d + "/Cache/WebKit").c_str(), NULL);
+    WebKitWebContext* c = webkit_web_context_new_with_website_data_manager(dm);
+    g_object_unref(dm);
+    // A data manager of our own keeps cookies in memory unless given a file,
+    // so logins would end with the app.
+    webkit_cookie_manager_set_persistent_storage(
+        webkit_web_context_get_cookie_manager(c), (d + "/WebKit/cookies.sqlite").c_str(),
+        WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    return c;
+  }();
+  return ctx;
+}
 static gboolean on_secwin_delete(GtkWidget*, GdkEvent*, gpointer);
 static void on_secwin_destroy(GtkWidget*, gpointer);
 
@@ -8478,6 +8505,7 @@ static WebKitWebView* make_webview(const std::string& winid, WebKitWebView* rela
             "website-policies", policies,
             NULL))
       : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+            "web-context", web_ctx(),
             "user-content-manager", ucm,
             "settings", settings,
             "website-policies", policies,
@@ -9493,7 +9521,7 @@ int main(int argc, char** argv) {
 
   // tiny-media:// proxy scheme must be registered on the default context
   // before any webview exists
-  webkit_web_context_register_uri_scheme(webkit_web_context_get_default(),
+  webkit_web_context_register_uri_scheme(web_ctx(),
       "tiny-media", media_scheme_cb, nullptr, nullptr);
 
   // pageOrigin "app" (#123): serve the main page's folder at
@@ -9507,7 +9535,7 @@ int main(int argc, char** argv) {
       g_app_root = f.substr(0, f.rfind('/'));
       if (g_app_root.empty()) g_app_root = "/";
       g_app_origin = true;
-      WebKitWebContext* ctx = webkit_web_context_get_default();
+      WebKitWebContext* ctx = web_ctx();
       webkit_web_context_register_uri_scheme(ctx, "app", app_scheme_cb, nullptr, nullptr);
       WebKitSecurityManager* sm = webkit_web_context_get_security_manager(ctx);
       webkit_security_manager_register_uri_scheme_as_secure(sm, "app");
@@ -9522,7 +9550,7 @@ int main(int argc, char** argv) {
   // always, so the env is the whole story — same as Windows.
   if (const char* v = getenv("TINYJS_DOWNLOADS"); v && *v) g_downloads_mode = v;
   if (const char* v = getenv("TINYJS_POPUPS"); v && *v) g_popup_mode = v;
-  g_signal_connect(webkit_web_context_get_default(), "download-started",
+  g_signal_connect(web_ctx(), "download-started",
                    G_CALLBACK(on_download_started), nullptr);
 
   // A monitor departing mid-session can strand windows in space (X11 moves

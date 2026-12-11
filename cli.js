@@ -1330,8 +1330,9 @@ function assertProjectRelPath(field, value) {
 }
 
 // "portable": true | "<folder>": where a built app may keep its data, inside
-// the app's folder (Windows) or beside the .app (macOS). Not a name the build
-// puts there: the Windows updater prunes executables/ and resources/.
+// the app's folder (Windows) or beside the .app (macOS) or the app's folder
+// (Linux, whose updater swaps that whole folder). Not a name the build puts
+// there: the Windows updater prunes executables/ and resources/.
 function validatePortable(cfg) {
   const v = cfg.portable;
   if (v == null || typeof v === 'boolean') return;

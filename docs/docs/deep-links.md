@@ -97,7 +97,7 @@ A built app runs once per user. Opening it again, by its icon, a link, Open With
 | **Windows** | a named pipe, `tinyjs-app-<id>-<user>`, locked to this user. A second launch passes its files to the first and exits |
 | **Linux** | a socket, `tinyjs-app-<id>.sock` in `$XDG_RUNTIME_DIR` (or a private `tinyjs-<uid>` folder in the temp dir when that's unset). A second launch passes its files to the first and exits |
 
-The instance is keyed on [`id`](./config#id), so two apps with the same `id` would hand off to each other. Give every app its own. On Windows a [portable](./portable-apps#windows) copy is its own instance, and doesn't register links or file types.
+The instance is keyed on [`id`](./config#id), so two apps with the same `id` would hand off to each other. Give every app its own. On Windows and Linux a [portable](./portable-apps#windows) copy is its own instance, and doesn't register links or file types.
 
 If the pipe or socket can't be used safely (on Windows, another user already holds that pipe name; on Linux, the socket folder isn't a private folder owned by this user), the app prints a warning and runs without single instance or link hand-off.
 

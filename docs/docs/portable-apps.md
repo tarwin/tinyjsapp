@@ -14,7 +14,7 @@ Normally an app's data lives in the user's profile, away from the app. A portabl
 |---|---|
 | **Windows** | supported. Sign-ins probably won't follow the app to another PC |
 | **macOS** | supported, with one extra step for downloaded apps. Uses a private WebKit call |
-| **Linux** | not supported yet. The setting is ignored |
+| **Linux** | supported. The folder goes beside the app's folder, not inside it |
 
 ## turn it on {#turn-it-on}
 
@@ -47,13 +47,26 @@ Apps/
 ```
 
 A downloaded app must also be [moved once in Finder](#macos) first.
+
+== Linux
+A folder named after the app's [`title`](./config#title) plus `Data`, beside the app's folder, not inside it:
+
+```text
+Apps/
+  MyApp/
+    myapp
+    launcher
+  My App Data/     ← create this
+```
+
+Updates replace the whole app folder, so a folder inside it would be lost.
 :::
 
 The app looks for the folder each time it starts. If it's there, the app is portable; if not, data goes in the usual place. The same build works both ways, and the app never creates the folder itself.
 
-To use another name, give a string: `{ "portable": "userdata" }`. On macOS make it unique to your app, because apps in `/Applications` sit side by side.
+To use another name, give a string: `{ "portable": "userdata" }`. On macOS and Linux it sits beside the app, so make it unique to your app: other apps may sit in the same folder.
 
-`tinyjs dev` is never portable. Test with a built app, and note that `tinyjs build` clears `dist/`, including a `data` folder you made there.
+`tinyjs dev` is never portable. Test with a built app, and note that `tinyjs build` clears `dist/`, including a `data` folder you made there. On Linux the folder for `dist/` goes in your project folder, beside `dist/`.
 
 ## check that it worked {#check}
 
@@ -63,6 +76,7 @@ If the app can't use the folder, it still runs, with its data in the usual place
 const { data } = await tiny.app.paths();
 // Windows, portable: D:/MyApp/data
 // Windows, not:      C:\Users\me\AppData\Roaming/com.example.myapp
+// Linux, portable:   /media/me/STICK/My App Data
 ```
 
 The app won't use a folder that:
@@ -74,27 +88,27 @@ The app won't use a folder that:
 
 ## what moves {#what-moves}
 
-| | Windows | macOS |
-|---|---|---|
-| [`store`](./store), [`paths()`](./shell#paths) `data`, `cache`, `logs` | yes | yes |
-| `localStorage`, IndexedDB | yes | yes |
-| cookies and site logins, same computer | yes | yes |
-| cookies and site logins, **another computer** | **expect to sign in again** | the files move, but a site may still ask |
-| [`secrets`](./secrets) | **no**, in Credential Manager | **no**, in the Keychain |
-| camera, microphone and other permissions | asked again on another computer | asked again on another computer |
-| files your code saves elsewhere | no | no |
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| [`store`](./store), [`paths()`](./shell#paths) `data`, `cache`, `logs` | yes | yes | yes |
+| `localStorage`, IndexedDB | yes | yes | yes |
+| cookies and site logins, same computer | yes | yes | yes |
+| cookies and site logins, **another computer** | **expect to sign in again** | the files move, but a site may still ask | the files move, but a site may still ask |
+| [`secrets`](./secrets) | **no**, in Credential Manager | **no**, in the Keychain | **no**, in the keyring |
+| camera, microphone and other permissions | asked again on another computer | asked again on another computer | asked again on another computer |
+| files your code saves elsewhere | no | no | no |
 
 WebView2 is built on Chromium, which encrypts cookies with a key belonging to the Windows account. Another PC, or another account on the same one, can't read them.
 
 If your app keeps a sign-in token in `secrets`, plan for it to be missing: ask the user to sign in again instead of failing.
 
-A Windows data folder and a macOS one are separate. One stick can carry both versions of your app, but they won't share data.
+Each OS's data folder is separate. One stick can carry every version of your app, but they won't share data.
 
 ## who can read it {#who-can-read-it}
 
 The profile folder is protected by the user's account. A folder you can carry isn't protected in the same way.
 
-- **On the computer's own disk**, the app makes the folder private to the current user. Administrators can still read it.
+- **On the computer's own disk**, the app makes the folder private to the current user. Administrators (root, on Linux) can still read it.
 - **On a USB drive**, anyone holding the drive can read the data. Encrypt the drive if that matters.
 - **Never share a copy of the app with a data folder that's been used.** It holds that person's data and possibly their logins. To share the app, send a fresh build: [`tinyjs publish`](./cli#publish) always makes a clean one.
 
@@ -105,7 +119,7 @@ The profile folder is protected by the user's account. A folder you can carry is
 - **Turning it on doesn't bring existing data along.** The app starts empty. Your old data stays in the usual place, and comes back if you remove the folder.
 - **[Updates](./auto-update) keep the folder.** The app does need to be somewhere it can replace itself.
 
-Deleting the app and its folder removes nearly everything. These can stay behind: `secrets`, a [launch at login](./shell#launch-at-login) entry, small settings macOS or Windows keep about any app, and on Windows a Start Menu shortcut if the app showed a notification.
+Deleting the app and its folder removes nearly everything. These can stay behind: `secrets`, a [launch at login](./shell#launch-at-login) entry, small settings the OS keeps about any app, and on Windows a Start Menu shortcut if the app showed a notification.
 
 ## Windows {#windows}
 
@@ -131,6 +145,18 @@ The other computer needs the WebView2 runtime. Windows 11 includes it; some Wind
 
 Apple has no public way to choose where WebKit keeps its data, so tinyjs uses a private one. If a future macOS removes it, the app goes back to the usual place, and data in the folder stays there but isn't loaded. Keep anything people can't afford to lose somewhere they can export it from. Private calls are also a reason for the Mac App Store to reject an app.
 
+## Linux {#linux}
+
+**Where to put it:** a folder you own, or a USB drive formatted as ext4 or exFAT. A FAT32 stick usually mounts with nothing marked executable, so the app won't start from one at all, portable or not.
+
+A portable copy stays out of the way of an installed one, as on Windows:
+
+- It runs alongside the installed copy, each with its own data.
+- It writes no `.desktop` entry, so it isn't in the app menu and doesn't register [links or file types](./deep-links): `myapp://` links don't open it, **including sign-ins that return to the app through one**.
+- Without a `.desktop` entry, some desktops (GNOME on Wayland, for one) show a generic icon for its window in the dock.
+
+The folder can't be a link, and must belong to the current user. The other computer needs the same libraries as any tinyjs app: GTK 3 and WebKitGTK 4.1.
+
 ## tell your users {#tell-your-users}
 
 Most people won't expect any of this. Something like this in a README, shipped with [extras](./extras), covers it:
@@ -142,6 +168,7 @@ Running My App as a portable app
 2. Windows: create a folder called "data" next to myapp.exe.
    Mac: drag My App to another folder in Finder, then create a folder
    called "My App Data" next to it.
+   Linux: create a folder called "My App Data" next to the MyApp folder.
 3. Open My App. It starts empty and keeps its data in that folder.
 
 - Always quit My App before moving it or unplugging the drive.

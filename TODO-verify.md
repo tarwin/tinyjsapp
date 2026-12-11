@@ -60,6 +60,24 @@ it the app isn't portable at all.
       moved in Finder, then portable
 - [x] **Windows 11, wrapped site** (local 2-origin rig, app in Downloads; control bare-name print still lands in Downloads): the app's folder in Downloads, a third-party
       page's `printToPDF` aimed inside `data\` → save dialog, no silent write
+- [x] **Linux, `linux.py`** (Ubuntu 24.04 arm64 VM, Wayland, 2026-12-11): no
+      folder → XDG as before, `.desktop` written; `<title> Data` beside the
+      app folder → localStorage, IndexedDB, cookies and store all in it,
+      `paths()` agrees, nothing in `~/.local/share|.cache|.local/state/<id>`,
+      no `.desktop`, made 0700, second window shares it; kept across runs and
+      after moving both; runs beside an installed copy, each with its own
+      data; read-only folder falls back and says so; named folder; inherited
+      `TINYJS_PORTABLE_DIR` ignored; bad values fail the build
+- [x] **Linux, FAT stick** (loop-mounted by udisks, 2026-12-11): the folder is
+      accepted (chmod is a silent no-op there, owner is the mounting user).
+      But the default `showexec` mount leaves the binaries non-executable, so
+      no tinyjs app runs from FAT32 at all; docs say ext4/exFAT
+- [ ] **Linux, exFAT / ext4 stick, two machines**: data and cookies follow
+- [ ] **Linux, update** (the swap alone passes `test/update-swap/check.js`):
+      self-update a portable app → the folder beside it is
+      untouched and the new version uses it
+- [ ] **Linux x86_64**: `linux.py` on an x86_64 box
+- [ ] **Linux, X11 session**: `linux.py` (only Wayland so far)
 
 ## Security hardening pass (`feat/security-review-neon`, 2026-12-06)
 

@@ -1572,18 +1572,42 @@ async function makePrivate(bundle, dir) {
     ?? 'could not make it private';
 }
 
-// "portable" (Windows): the data folder inside the built app's own folder, or
-// null to stay in %APPDATA%. The folder existing is what switches it on, so one
-// build serves both. macOS decides the same in its launcher (portable_setup),
-// which needs the answer before its webview exists. Linux isn't done: its
-// updater swaps the whole app folder, data and all.
-export async function portableDataDir(bundle, portable, secure = IS_WIN ? makePrivate : null) {
+// Linux: the same promise as %APPDATA% and ~/.local/share, and the same checks
+// as macOS's portable_setup. lstat, so a link to someone else's folder isn't
+// followed. The chmod takes away group and other access (the folder holds
+// cookies, and mkdir made it 0755) but adds nothing: a folder its owner made
+// read-only stays read-only, and the write probe below then refuses it. A
+// FAT/exFAT stick has no permissions to set, and chmod may fail there: that
+// isn't a reason to refuse it (Windows skips the step on USB drives too).
+async function makePrivateLinux(bundle, dir) {
+  let st;
+  try { st = await tjs.lstat(dir); } catch (e) { return e?.message ?? String(e); }
+  if (!st.isDirectory) return 'it is a link';
+  if (st.uid !== tjs.system.userInfo.userId) return 'owned by another user';
+  if (st.mode & 0o077) await tjs.chmod(dir, st.mode & 0o700).catch(() => {});
+  return null;
+}
+
+// "portable": the built app's own data folder, or null to stay in the usual
+// place. The folder existing is what switches it on, so one build serves both.
+// Windows: inside the app's folder (data\ by the exe), which its in-place
+// updater leaves alone. Linux: BESIDE the app's folder ("<title> Data"), as on
+// macOS, because the Linux updater swaps the whole app folder and would delete
+// anything inside it. macOS decides in its launcher (portable_setup), which
+// needs the answer before its webview exists.
+export async function portableDataDir(bundle, portable, {
+  secure = IS_WIN ? makePrivate : IS_LINUX ? makePrivateLinux : null,
+  beside = IS_LINUX, title = 'tinyjs',
+} = {}) {
   if (!bundle || !portable) return null;
-  const dir = bundle.replace(/\\/g, '/') + '/' + (portable === true ? 'data' : String(portable).replace(/\\/g, '/'));
+  let base = bundle.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (beside) base = base.replace(/\/[^/]*$/, '') || '/';
+  const name = portable === true ? (beside ? title + ' Data' : 'data') : String(portable).replace(/\\/g, '/');
+  const dir = (base === '/' ? '' : base) + '/' + name;
   try { if (!(await tjs.stat(dir)).isDirectory) return null; } catch { return null; }
   // The launcher reads the WebView2 folder into a MAX_PATH buffer; past that it
   // would fall back to the profile every tinyjs app shares.
-  let why = (dir + '/WebView2').length >= 260 ? 'path too long' : null;
+  let why = IS_WIN && (dir + '/WebView2').length >= 260 ? 'path too long' : null;
   if (!why && secure) why = await secure(bundle, dir);
   if (!why) {
     // Program Files, a read-only share: find out now, not when saves fail.
@@ -1594,7 +1618,7 @@ export async function portableDataDir(bundle, portable, secure = IS_WIN ? makePr
     } catch (e) { why = e?.message ?? String(e); }
   }
   if (!why) return dir;
-  console.log(`tinyjs: "portable" can't use ${dir} (${why}); using %APPDATA% instead`);
+  console.log(`tinyjs: "portable" can't use ${dir} (${why}); using ${IS_WIN ? '%APPDATA%' : 'the usual folder'} instead`);
   return null;
 }
 
@@ -1832,7 +1856,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // exe is the shared tjs runtime), so it keeps the usual place. A packaged
   // .app's launcher drops inherited TINYJS_* before setting this one.
   portableDir = macAppAttach ? (tjs.env.TINYJS_PORTABLE_DIR || null)
-    : IS_WIN && built ? await portableDataDir(bp, portable) : null;
+    : (IS_WIN || IS_LINUX) && built ? await portableDataDir(bp, portable, { title }) : null;
   const attachPath = (built && !macAppAttach) ? null : tjs.env.TINYJS_SOCKET;
   let proc = null;
   let readable, writable;
@@ -1995,6 +2019,11 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // (file:// is one origin here), IndexedDB and permissions (#29). No
     // migration from the old shared %APPDATA%\launcher.exe: apps start fresh.
     if (IS_WIN && portableDir) spawnEnv.TINYJS_PORTABLE = '1'; // no Start Menu entry
+    // Linux: the launcher gives WebKit its own data manager in this folder
+    // (cookies, localStorage, IndexedDB, cache) instead of ~/.local/share/<id>.
+    // Dev keeps everything (see `built`), so drop an inherited one there too.
+    if (IS_LINUX) delete spawnEnv.TINYJS_PORTABLE_DIR;
+    if (IS_LINUX && portableDir) spawnEnv.TINYJS_PORTABLE_DIR = portableDir;
     if (IS_WIN) spawnEnv.TINYJS_WEBVIEW2_DATA = (appDataDir(id) + '/WebView2').replace(/\//g, '\\');
     // Linux: the app id names the WM class (window ↔ .desktop matching) and
     // the notification identity. Dev sets it from the CLI; built apps here.
@@ -3512,8 +3541,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           resources: resourcesPath,
           executables: executablesPath,
           data: appDataDir(id),
-          cache: (tjs.env.XDG_CACHE_HOME || tjs.homeDir + '/.cache') + '/' + (id || 'tinyjs-app'),
-          logs: (tjs.env.XDG_STATE_HOME || tjs.homeDir + '/.local/state') + '/' + (id || 'tinyjs-app'),
+          cache: portableDir ? portableDir + '/Cache'
+            : (tjs.env.XDG_CACHE_HOME || tjs.homeDir + '/.cache') + '/' + (id || 'tinyjs-app'),
+          logs: portableDir ? portableDir + '/Logs'
+            : (tjs.env.XDG_STATE_HOME || tjs.homeDir + '/.local/state') + '/' + (id || 'tinyjs-app'),
           temp: tjs.tmpDir,
           downloads: xdgDirs.DOWNLOAD,
           desktop: xdgDirs.DESKTOP,
@@ -5014,7 +5045,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       ? '\\\\.\\pipe\\tinyjs-app-' + (id || 'tinyjs-app') + '-' +
         String(tjs.system.userInfo.userName ?? '').replace(/[^\w.-]/g, '_') +
         await portableInstance(portableDir)
-      : await linuxInstanceSock(id || 'tinyjs-app');
+      : await linuxInstanceSock((id || 'tinyjs-app') + await portableInstance(portableDir));
     const handoffExe = exeDir + 'launcher.exe';
     let haveInstancePipe = false;
     // Relaunched by an update: the instance that spawned us still owns the
@@ -5116,7 +5147,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // x-scheme-handler MimeType (+ xdg-mime default); fileExtensions get
     // glob'd mime types via a shared-mime-info package. Failures are silent:
     // a sandboxed/odd session still runs the app, just unregistered.
-    if (IS_LINUX && haveInstancePipe) {
+    // Not for a portable copy, as on Windows: the entry would go stale when
+    // it moves, and would take links and files away from an installed copy.
+    if (IS_LINUX && haveInstancePipe && !portableDir) {
       try {
         const dataHome = tjs.env.XDG_DATA_HOME || tjs.homeDir + '/.local/share';
         const appIdStr = id || 'tinyjs-app';

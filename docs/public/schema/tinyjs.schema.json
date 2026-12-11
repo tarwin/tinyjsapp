@@ -61,7 +61,7 @@
         "api": { "$ref": "#/$defs/api" },
         "contextMenu": { "$ref": "#/$defs/optionalBoolean", "description": "false suppresses the webview's default context menu." },
         "browserAccelerators": { "$ref": "#/$defs/optionalBoolean", "description": "Windows: keep WebView2's own shortcuts (Ctrl+P, Ctrl+F, Ctrl+R…), off by default. Ignored elsewhere." },
-        "portable": { "type": ["boolean", "string", "null"], "description": "Windows and macOS, built apps: when this folder exists, keep the app's data (webview storage, store.json, cache, logs) in it instead of the user's profile. true = data beside the exe (Windows), '<title> Data' beside the .app (macOS); a string names the folder. Ignored on Linux and in tinyjs dev." },
+        "portable": { "type": ["boolean", "string", "null"], "description": "Built apps: when this folder exists, keep the app's data (webview storage, store.json, cache, logs) in it instead of the user's profile. true = data beside the exe (Windows), '<title> Data' beside the .app (macOS) or beside the app's folder (Linux); a string names the folder. Ignored in tinyjs dev." },
         "debug": { "type": ["boolean", "string", "null"], "description": "Developer tools in a built app: true lets F12 open them (⌥⌘I on macOS too), \"open\" opens them with every window. tinyjs dev always has F12." },
         "about": { "$ref": "#/$defs/optionalString", "description": "macOS: \"menu\" sends the About item to onMenu('about') / the page's menu event instead of the standard panel." },
         "urlScheme": {

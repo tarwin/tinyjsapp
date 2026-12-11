@@ -218,7 +218,7 @@ myapp/
                          #   browserAccelerators? (true re-enables the engine's own keys —
                          #   Ctrl+F find, Ctrl+R reload…; default suppressed, Windows only),
                          #   portable? (true or a folder name: if that folder exists beside a built
-                         #   Windows/macOS app, its data lives there, not in the user's profile),
+                         #   app, its data lives there, not in the user's profile),
                          #   activation? ("regular" default | "accessory" = menu-bar agent: no Dock, starts hidden),
                          #   mainWindow? (false = no main window/WebView at all — tray agents),
                          #   macos?/windows?/linux? (merged on top for that OS),

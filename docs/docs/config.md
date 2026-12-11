@@ -235,15 +235,15 @@ Developer tools in a built app: `true` lets F12 open them (⌥⌘I on macOS too)
 
 ### `portable` {#portable}
 
-`true` or a folder name · default: `false` · Windows and macOS, built apps
+`true` or a folder name · default: `false` · built apps
 
-Lets the app keep its data in a folder beside it instead of the user's profile. It's used only if that folder exists when the app starts: `data` beside the exe on Windows, `<title> Data` beside the `.app` on macOS. A string names the folder instead.
+Lets the app keep its data in a folder beside it instead of the user's profile. It's used only if that folder exists when the app starts: `data` beside the exe on Windows, `<title> Data` beside the `.app` on macOS or beside the app's folder on Linux. A string names the folder instead.
 
 ```json
 { "portable": true }
 ```
 
-Not everything moves with the folder. Logins may not survive a change of computer, [secrets](./secrets) never do, and on Windows a portable copy doesn't open `myapp://` links. Read [portable apps](./portable-apps) before you offer this to people.
+Not everything moves with the folder. Logins may not survive a change of computer, [secrets](./secrets) never do, and on Windows and Linux a portable copy doesn't open `myapp://` links. Read [portable apps](./portable-apps) before you offer this to people.
 
 ### `about` {#about}
 
