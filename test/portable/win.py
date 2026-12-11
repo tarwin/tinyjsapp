@@ -19,7 +19,11 @@ def check(name, ok, detail=''):
 
 def guard(p): return subprocess.run([LAUNCHER, '--private-dir', str(p)]).returncode
 def ps(cmd):
-    return subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, text=True).stdout.strip()
+    # Windows PowerShell started from pwsh 7 inherits its PSModulePath and then
+    # can't load Get-Acl's module; let it rebuild its own.
+    env = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
+    return subprocess.run(['powershell', '-NoProfile', '-Command', cmd],
+                          capture_output=True, text=True, env=env).stdout.strip()
 def rights(p):
     """(inheritance cut off?, {SIDs allowed in})"""
     out = ps(f"$a = Get-Acl -LiteralPath '{p}'; $a.AreAccessRulesProtected; "

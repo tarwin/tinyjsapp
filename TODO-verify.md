@@ -25,36 +25,40 @@ it the app isn't portable at all.
 - [ ] **macOS, older release**: the SPI on the oldest macOS we support
 - [ ] **macOS, USB stick / Downloads**: the privacy prompt appears, and Allow
       works on that first launch
-- [ ] **Windows, off**: `"portable": true`, no `data` folder → `%APPDATA%\<id>`
-- [ ] **Windows, on**: make `dist\data`, run → `dist\data\WebView2\EBWebView`, and
+- [x] **Windows 11 arm64 (x64 launcher), off**: `"portable": true`, no `data` folder → `%APPDATA%\<id>`
+- [x] **Windows 11, on**: make `dist\data`, run → `dist\data\WebView2\EBWebView`, and
       `dist\data\store.json` after a `tiny.store.set`; nothing new in
       `%APPDATA%\<id>` or `%LOCALAPPDATA%\<id>`; `paths()` agrees
-- [ ] **Windows, move**: quit, move the folder, run → `localStorage` and the
+- [x] **Windows 11, move** (into a path with spaces + non-ASCII): quit, move the folder, run → `localStorage` and the
       store are still there
-- [ ] **Windows, fallback**: in `C:\Program Files` with a `data` folder, not
+- [x] **Windows 11, fallback** (basic-user token via `runas /trustlevel:0x20000`; data\ left empty, ACL untouched): in `C:\Program Files` with a `data` folder, not
       elevated → runs, data in `%APPDATA%\<id>`
 - [ ] **Windows, update**: self-update a portable app → `data\` survives
-- [ ] **Windows, permissions**: `python test/portable/win.py` passes; from an
+- [x] **Windows 11, permissions**: `python test/portable/win.py` passes; from an
       elevated prompt too, which adds the other-user's-folder case
 - [ ] **Windows, USB**: an NTFS stick or USB disk, used on one PC then another
       → the second PC reads the same localStorage and store (the folder's
       permissions untouched). Note whether cookies survive: Chromium ties their
       key to the Windows account, so the docs say they don't
-- [ ] **Windows, elevated once**: make `data` and run as administrator, then run
+- [x] **Windows 11, elevated once** (normal run = basic-user token): make `data` and run as administrator, then run
       normally → same data both times
-- [ ] **Windows, beside an installed copy**: same `id`, both started → two
+- [x] **Windows 11, beside an installed copy**: same `id`, both started → two
       windows, each with its own data; starting the portable one twice still
       gives one
-- [ ] **Windows, nothing registered**: portable copy with `urlScheme` and
+- [x] **Windows 11, nothing registered**: portable copy with `urlScheme` and
       `fileExtensions` → HKCU\Software\Classes unchanged, no Start Menu
       shortcut; the installed copy's entries still point at it
 - [ ] **Windows, toast from a portable copy**: shows, with and without an
-      installed copy's shortcut there, and doesn't retarget that shortcut
+      installed copy's shortcut there, and doesn't retarget that shortcut.
+      2026-12-11, Windows 11: the shortcut half is seen (left alone when
+      present; created pointing at the portable exe when absent; notify()
+      true). The toast on screen still needs eyes: History.GetHistory reads 0
+      from another process even for the installed copy
 - [x] **macOS 27.2, two copies**: same bundle id in two folders, opened one after
       the other → both run, the one with a data folder uses it
 - [ ] **macOS, downloaded**: a quarantined zip → not portable until the `.app` is
       moved in Finder, then portable
-- [ ] **Windows, wrapped site**: the app's folder in Downloads, a third-party
+- [x] **Windows 11, wrapped site** (local 2-origin rig, app in Downloads; control bare-name print still lands in Downloads): the app's folder in Downloads, a third-party
       page's `printToPDF` aimed inside `data\` → save dialog, no silent write
 
 ## Security hardening pass (`feat/security-review-neon`, 2026-12-06)
