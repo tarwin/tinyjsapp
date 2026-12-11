@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.82.0 — 2026-12-11
 
 - **`"portable"` in tinyjs.json: an app can keep its data in a folder of
   its own.** If the folder exists when a built app starts, its webview
