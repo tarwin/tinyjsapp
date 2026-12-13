@@ -5,6 +5,7 @@
 // 'gain' (1 = unchanged). A missing gain used to default to 0 for every
 // type, so { type: 'gain' } silenced the app natively while the page chain
 // passed it through.
+// ci: any
 const { audioFilterRow, filterGain } = await import(tjs.env.BRIDGE_JS || '../../runtime/bridge.js');
 
 const cases = [

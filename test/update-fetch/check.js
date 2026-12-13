@@ -5,6 +5,7 @@
 //
 //   bin/tjs run test/update-fetch/check.js          (Windows: bin\tjs.exe)
 //   bin/tjs run test/update-fetch/check.js --quick  (skips the ~32 s tarpit case)
+// ci: any
 //
 // The server picks its behaviour from the request path:
 //   /nativedrop/*       drop anything carrying `pragma:` (native fetch sends it,

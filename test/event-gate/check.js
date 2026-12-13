@@ -2,6 +2,7 @@
 // and the delivery script's own origin check. Headless, any OS:
 //   bin/tjs run test/event-gate/check.js
 // test/event-gate/README.md has the end-to-end run with a wrapped site.
+// ci: any
 const { eventGateName, eventScript, compileApiGate } =
   await import(tjs.env.BRIDGE_JS || '../../runtime/bridge.js');
 let fail = 0;

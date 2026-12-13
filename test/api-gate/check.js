@@ -4,6 +4,7 @@
 // Each case: [spec, method, calling origin (undefined = no stamp), allowed].
 // The rows marked FIXED failed open before (2026-10-21): "api": false and an
 // enable list with nothing disabled both meant "allow everything".
+// ci: any
 const { compileApiGate } = await import(tjs.env.BRIDGE_JS || '../../runtime/bridge.js');
 
 const A = 'https://a.com', B = 'https://b.com';

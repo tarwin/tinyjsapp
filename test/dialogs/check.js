@@ -1,5 +1,6 @@
 // Real bridge + pipe transport; only the native UI peer is simulated.
 // Run from the repo root: bin/tjs run test/dialogs/check.js
+// ci: any
 import { createApp } from '../../runtime/bridge.js';
 
 const enc = new TextEncoder(), dec = new TextDecoder();

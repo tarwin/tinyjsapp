@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ci: any
 """Fail when cli.js or the runtime reads a top-level tinyjs.json key the
 schema doesn't describe: python3 test/config-schema/coverage.py
 

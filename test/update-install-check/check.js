@@ -9,6 +9,7 @@
 // Outside a built app install() stops at "auto-update only works …" — so a
 // case that reaches THAT message got past the availability check, and one
 // that stops at "no newer update available …" didn't.
+// ci: any
 const { installUpdate } = await import(tjs.env.UPDATE_JS || '../../runtime/update.js');
 
 const zip = { url: 'https://example.invalid/app.zip', sha256: 'a'.repeat(64) };

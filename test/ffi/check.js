@@ -6,6 +6,7 @@
 //
 // Lines after a dash report something a pass doesn't prove, such as what comes back
 // past 2^53.
+// ci: windows
 import ffi, {
   dlopen, dlopenCProto, types, read, suffix, errno, strerror, defineStruct, defineEnum, allocStruct,
   StructType, ArrayType, StaticStringType, Pointer, PointerType, JSCallback, ExternalArrayBuffer,

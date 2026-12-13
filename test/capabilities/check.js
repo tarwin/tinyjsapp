@@ -1,6 +1,7 @@
 // tiny.capabilities: the bridge's per-name verdicts, and the page side that
 // maps tiny.* paths onto them. Headless, any OS:
 //   bin/tjs run test/capabilities/check.js
+// ci: any
 const { capabilityVerdicts, mediaTrusted, mediaTrustLines, compileApiGate, eventGateName } =
   await import(tjs.env.BRIDGE_JS || '../../runtime/bridge.js');
 let fail = 0;
@@ -75,7 +76,7 @@ check('file: own page', mediaTrusted(lines, 'file', 'file://'));
 check('file: no api key grants it', !mediaTrusted(lines, 'file', 'https://x.a.com') && !mediaTrusted(lines, 'file', S));
 
 // ── page: tiny.js maps paths onto wire names ────────────────────────────────
-const here = new URL('.', import.meta.url).pathname;
+const here = new URL('.', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');  // /D:/x → D:/x on Windows
 const src = new TextDecoder().decode(await tjs.readFile(tjs.env.TINY_JS || here + '../../runtime/tiny.js'));
 let asked = null;
 const answer = { calls: {}, events: {} };

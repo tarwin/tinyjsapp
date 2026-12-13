@@ -2,6 +2,7 @@
 // data in, and when it falls back to the usual one. Headless, any OS:
 //   bin/tjs run test/portable/check.js
 // The real app: test/portable/win.py, linux.py, mac.py and TODO-verify.md.
+// ci: any
 const bridge = await import('../../runtime/bridge.js');
 // The Windows permissions step needs a built app's launcher; win.py covers it.
 const portableDataDir = (bundle, portable, secure = null) =>
@@ -46,15 +47,17 @@ if (tjs.env.OS !== 'Windows_NT') {
 const beside = (bundle, portable, opts = {}) =>
   bridge.portableDataDir(bundle, portable, { beside: true, title: 'My App', secure: null, ...opts });
 const shelf = `${root}/shelf`;
+const shelfFwd = shelf.replace(/\\/g, '/');   // what portableDataDir returns on Windows
 await tjs.makeDir(shelf + '/MyApp', { recursive: true });
 check('beside: no folder, null', (await beside(shelf + '/MyApp', true)) === null);
 await tjs.makeDir(shelf + '/MyApp/My App Data');
 check('beside: not a folder inside', (await beside(shelf + '/MyApp', true)) === null);
 await tjs.makeDir(shelf + '/My App Data');
 const b = await beside(shelf + '/MyApp/', true);
-check('beside: "<title> Data" next to it', b === shelf + '/My App Data', b);
+check('beside: "<title> Data" next to it', b === shelfFwd + '/My App Data', b);
 await tjs.makeDir(shelf + '/stuff');
-check('beside: a named folder', (await beside(shelf + '/MyApp', 'stuff')) === shelf + '/stuff');
+const st = await beside(shelf + '/MyApp', 'stuff');
+check('beside: a named folder', st === shelfFwd + '/stuff', st);
 if (LINUX) {
   const priv = { secure: undefined };      // the real Linux checks
   await tjs.chmod(shelf + '/My App Data', 0o755);

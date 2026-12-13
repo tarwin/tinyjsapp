@@ -1,5 +1,6 @@
 // tjs run test/embed-url/check.js — headless, any OS: which URLs tiny.embedURL
 // accepts, what the loopback page contains, and what the server refuses.
+// ci: any
 import { embedTarget, embedPage, makeEmbedHost } from '../../runtime/bridge.js';
 
 let fail = 0, n = 0;

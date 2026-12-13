@@ -1,6 +1,7 @@
 // tjs run test/shell-open-gate/check.js — headless: which (origin, target)
 // pairs shell.open lets through. A page the app didn't ship gets web and mail
 // links only; the app's own pages keep everything.
+// ci: any
 import { shellOpenAllowed } from '../../runtime/bridge.js';
 
 const own = new Set(['file://', 'http://127.0.0.1:5173']);   // as createApp builds it in devUrl mode

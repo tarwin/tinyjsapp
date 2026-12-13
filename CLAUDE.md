@@ -8,7 +8,11 @@ delimited lines over a Unix socket; `CMD@<winid>` targets a window, bare
 global app handle.
 
 Releases are git tags (`vX.Y.Z` on main); a tag push builds macOS + Windows
-+ linux-x86_64 + linux-arm64 in CI. Update CHANGELOG.md before tagging
++ linux-x86_64 + linux-arm64 in CI. Every branch push (not fork PRs — on
+purpose, see its header) runs .github/workflows/checks.yml: `test/run-headless.sh` on all three OSes plus
+the macOS/Linux launcher builds through scripts/ci/verify-*.sh (shared with
+release.yml). A headless check joins CI with a `// ci: any` (or
+`macos,linux`, `windows`; args may follow) line in its first 15 lines. Update CHANGELOG.md before tagging
 (the site's /changelog includes it). If the API changed (tiny.d.ts, bridge.js's
 `app`, tiny.js), update the matching page in docs/docs/ and regenerate
 docs/docs/api-map.md with

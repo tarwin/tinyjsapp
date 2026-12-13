@@ -1,5 +1,6 @@
 // SemVer update precedence, through the same manifest check on every OS.
 // Headless, any OS: bin/tjs run test/update-versions/check.js
+// ci: any
 const { checkForUpdate } = await import('../../runtime/update.js');
 
 let manifest;

@@ -1,0 +1,110 @@
+name: checks
+
+# Every push to a branch of THIS repo (main included): the headless test/*/
+# checks on macOS, Linux and Windows (test/run-headless.sh picks them by their
+# `ci:` marker), plus the macOS and Linux launcher builds with the same verify
+# scripts release.yml runs. A full release dry run is still a
+# release-test/<name> branch (#87).
+#
+# No pull_request trigger, on purpose: only people who can push here run
+# code on these runners. Fork PRs run nothing. If PRs are added later, use
+# `pull_request` (never pull_request_target) and set Settings → Actions →
+# "Require approval for all external contributors" first.
+#
+# Also deliberately NOT here: caches and write permissions (nothing a run does
+# may reach a release), the tjs-from-source Linux build (it only runs below
+# when the pinned TJS_VERSION moved), arm64 legs, packaging and the GUI smoke.
+
+on:
+  push:
+    branches: ['**']
+    # docs-only changes: the site workflow covers those
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/docs/**'
+      - 'docs/.vitepress/**'
+      - 'docs/public/images/**'
+      - 'docs/public/*.html'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      # Universal, so the launcher is the same two-slice build release.yml
+      # ships and the verify below asserts the same things on it.
+      - name: Build (setup.sh)
+        run: TINYJS_UNIVERSAL=1 ./setup.sh
+      - name: Verify the launcher
+        run: scripts/ci/verify-macos-launcher.sh arm64 x86_64
+      - name: Headless checks
+        run: test/run-headless.sh
+
+  linux:
+    # 22.04 ON PURPOSE, same as release.yml: the glibc floor is set by the
+    # build image. Read release.yml's comments before changing it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install build deps
+        run: scripts/ci/linux-build-deps.sh
+      # setup.sh takes tjs from the latest tinyjs release. If this PR pins a
+      # different TJS_VERSION, that binary is the wrong one: build the pinned
+      # version from source instead (slow, but only on a txiki bump).
+      - name: Fetch tjs (build it if the pin moved)
+        run: |
+          TINYJS_TJS_ONLY=1 ./setup.sh
+          want=$(sed -n 's/^TJS_VERSION="${TJS_VERSION:-\(v[^}]*\)}"$/\1/p' setup.sh)
+          got=$(bin/tjs --version)
+          [ -n "$want" ] || { echo "::error::couldn't read TJS_VERSION from setup.sh"; exit 1; }
+          if [ "$got" != "$want" ]; then
+            echo "released tjs is $got, setup.sh pins $want — building from source"
+            rm bin/tjs
+            TINYJS_TJS_ONLY=1 TJS_BUILD=1 CC=gcc-12 CXX=g++-12 ./setup.sh
+          fi
+      - name: Build launcher (setup.sh)
+        run: ./setup.sh
+      - name: Verify the binaries
+        run: scripts/ci/verify-linux-binaries.sh x86_64
+      - name: Headless checks
+        run: test/run-headless.sh
+
+  windows:
+    # tjs.exe only: the launcher build needs MinGW from choco, which costs
+    # more than every check here put together. release-test/** covers it.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Fetch tjs.exe (setup.ps1 -TjsOnly)
+        run: powershell -ExecutionPolicy Bypass -File setup.ps1 -TjsOnly
+      - name: Headless checks
+        run: test/run-headless.sh

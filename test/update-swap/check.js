@@ -6,6 +6,7 @@
 // rename can't cross filesystems), then swaps with two renames. It used to
 // copy straight into the app's place after moving it aside, so a copy that
 // failed partway left a half-copied app and stranded the real one.
+// ci: macos,linux
 if (tjs.env.OS === 'Windows_NT') { console.log('SKIP: Windows swaps file by file (winSwapDir)'); tjs.exit(0); }
 const { swapBundle } = await import(tjs.env.UPDATE_JS || '../../runtime/update.js');
 

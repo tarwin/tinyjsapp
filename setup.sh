@@ -13,6 +13,9 @@ trap 'rm -rf "$TMPD"' EXIT
 
 TJS_VERSION="${TJS_VERSION:-v26.11.0}"
 REPO="tarwin/tinyjsapp"
+# TINYJS_TJS_ONLY=1: fetch (or build) bin/tjs and stop — no launcher, so no
+# GTK/WebKit dev packages either. CI's headless checks need nothing more.
+TJS_ONLY="${TINYJS_TJS_ONLY:-0}"
 
 OS="$(uname -s)"
 case "$(uname -m)" in
@@ -44,7 +47,7 @@ if [ "$OS" = "Linux" ]; then
         ;;
     esac
   fi
-  for p in gtk+-3.0 webkit2gtk-4.1; do
+  [ "$TJS_ONLY" = 1 ] || for p in gtk+-3.0 webkit2gtk-4.1; do
     pkg-config --exists "$p" 2>/dev/null || {
       echo "missing dev package: $p" >&2
       echo "install with: $DEPS_HINT" >&2
@@ -118,6 +121,7 @@ if [ "$OS" = "Linux" ]; then
     fi
     chmod +x bin/tjs
   fi
+  [ "$TJS_ONLY" = 1 ] && { ./bin/tjs --version; exit 0; }
 
   echo "==> compiling launcher"
   ./native/gen-client.sh
@@ -183,6 +187,7 @@ if [ ! -x bin/tjs ]; then
   mv "$TMPD/txiki/txiki-macos-$TJS_ARCH/tjs" bin/tjs
   chmod +x bin/tjs
 fi
+[ "$TJS_ONLY" = 1 ] && { ./bin/tjs --version; exit 0; }
 
 echo "==> compiling launcher"
 ./native/gen-client.sh

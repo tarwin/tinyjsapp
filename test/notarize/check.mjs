@@ -1,6 +1,7 @@
 // CLI config → notarytool arguments, without Apple tools or credentials.
 // Any OS, Node 22+: node test/notarize/check.mjs
 // Only the txiki runtime boundary is substituted; cli.js runs unchanged.
+// ci: any
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';

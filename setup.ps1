@@ -11,7 +11,9 @@
 # there makes an x64 one that runs emulated):
 #   winget install MartinStorsjo.LLVM-MinGW.UCRT
 # $env:CXX overrides the compiler search.
-param([switch]$SkipPath)
+# -TjsOnly: fetch bin\tjs.exe and stop (no WebView2 header, no compiler, no
+# PATH change). CI's headless checks need nothing more.
+param([switch]$SkipPath, [switch]$TjsOnly)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -89,6 +91,10 @@ if (-not (Test-Path 'bin\tjs.exe')) {
     }
     Copy-Item $exe 'bin\tjs.exe'
     Remove-Item -Recurse -Force $zip, $dst
+}
+if ($TjsOnly) {
+    & .\bin\tjs.exe --version
+    exit $LASTEXITCODE
 }
 
 # --- WebView2 SDK header (from the NuGet package; header-only, the vendored

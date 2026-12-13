@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ci: macos,linux
 """Which Windows download an app picks from a per-arch "win" block (#82).
 
 Simulates Windows on a macOS/Linux host: update.js reads OS=Windows_NT and

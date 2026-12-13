@@ -9,6 +9,7 @@
 //
 // "upstream:" lines are report-only. They say whether native fetch still has a
 // bug bridge.js works around; once one reads "fixed", that rule can go.
+// ci: any --offline
 
 await import('../../runtime/bridge.js');
 

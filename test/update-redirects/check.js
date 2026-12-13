@@ -6,6 +6,7 @@
 // own manifest. A hop to plain http (other than localhost) is now refused
 // before it's requested. (http://127.0.0.1 / localhost are allowed for local
 // testing, which is what lets this test run without TLS.)
+// ci: any
 const { checkForUpdate } = await import(tjs.env.UPDATE_JS || '../../runtime/update.js');
 
 const manifest = { version: '9.9.9', url: 'https://example.invalid/a.zip', sha256: 'a'.repeat(64) };

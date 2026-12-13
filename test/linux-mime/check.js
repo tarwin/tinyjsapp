@@ -2,6 +2,7 @@
 // extension, instead of inventing application/x-<id>-<ext> with the same
 // glob. Headless, any OS (it only reads fake shared-mime-info files):
 //   bin/tjs run test/linux-mime/check.js
+// ci: any
 const { systemMimeForExt } = await import(tjs.env.BRIDGE_JS || '../../runtime/bridge.js');
 const enc = new TextEncoder();
 const root = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-mime-XXXXXX');
