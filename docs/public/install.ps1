@@ -1,4 +1,4 @@
-﻿# tinyjs installer (Windows).
+# tinyjs installer (Windows).
 #
 #   irm https://tinyjs.app/install.ps1 | iex
 #
