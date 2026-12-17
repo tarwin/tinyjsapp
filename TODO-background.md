@@ -5,7 +5,8 @@ nothing — CPU and memory — when the app says so. Tray apps with a hidden mai
 window are the main beneficiary: today a parked page can hold a few hundred
 MB and keep its timers running for the life of the app.
 
-Nothing here is built yet except step 0.
+Nothing here is built yet except step 0. Parked 2026-12-17 after the macOS
+measurements below.
 
 ## What the engines already do
 
@@ -74,13 +75,67 @@ from gotchas.md's "Hidden windows are slowed down" and from tray.md. Numbers:
 measure a typical page (one of tinyjsapp-examples) hidden, frozen and
 discarded on each OS and put them in the doc.
 
-## Measurements to take first
+## Measured: macOS 27.2.1 (2026-12-17)
+
+`test/wv2-lifecycle/app` copied, `index.html` given ~80 MB of touched
+Float64Arrays + 5000 DOM nodes + a 1 Hz `setInterval` on top of its busy rAF;
+the backend stepped through timed phases (`app.win.minimize/restore/hide/show`,
+then `app.eval("location.href='about:blank'")`). Sampled the app's own WebKit
+processes (the pids that appeared at launch) every 5 s: `ps` cpu time + rss,
+`footprint -p` (Activity Monitor's number).
+
+| phase | WebContent cpu | GPU cpu | WebContent footprint |
+|---|---|---|---|
+| visible | 20% | 9% | 120 MB |
+| minimized, 120 s | 0.1% | 0.1% | 117 MB |
+| hidden, 150 s | 0.5% | 0.3% | 120 MB |
+| `about:blank`, 60 s | 0% | 0% | 107 MB |
+
+- **CPU already goes to ~0** when hidden or minimized (rAF stops). The 1 Hz
+  timer kept firing at 1 Hz while hidden, though: pages doing periodic work
+  keep doing it. Windows matches since #129's `IsVisible` fix (renderer
+  2.20 → 0.00 CPU-s per 5 s, TODO-verify.md).
+- **Hiding frees no memory.** Neither does minimizing.
+- **Navigating to `about:blank` freed 13 MB of 120.** Same WebContent pid;
+  almost certainly WebKit's back/forward cache keeping the old page alive.
+  So "discard by navigating away" barely works on macOS.
+- `app.reload()` after that reloaded `about:blank` (it reloads the current
+  URL): a discard must keep the page's URL itself.
+
+### What that means
+
+1. **`freeze` buys little.** The engines already take CPU to ~0; the only
+   extra would be stopping timers outright, which only WebView2's
+   `TrySuspend` does. Low priority.
+2. **`discard` is the feature, and it has to end the page's process**, not
+   navigate:
+   - macOS: end the WebContent process (WebKit SPI, e.g.
+     `_killWebContentProcess`; the launcher already uses SPI for "portable"),
+     then reload the remembered URL on show. Reload after the process dies is
+     verified (#129, TODO-verify.md).
+   - Linux: `webkit_web_view_terminate_web_process()` (public); its
+     `WEBKIT_WEB_PROCESS_TERMINATED_BY_API` reason keeps it out of `crash`.
+   - Windows: unknown. WebView2 may share one renderer between windows of the
+     same site in a profile, so one window's renderer may not be killable;
+     `TrySuspend` + `MemoryUsageTargetLevel` LOW may be the most there is.
+   - Either way the launcher must not report its own termination as `crash`.
+
+### Next, when this is picked up
+
+- macOS prototype of `discard` (end process, reload on show), measured with
+  the same phases: expect ~120 MB → ~0 while hidden.
+- Windows: the same phases plus `TrySuspend` and memory target LOW; check
+  whether a hidden named window's renderer is shared with main's.
+- Then settle the API and the open questions above.
+
+Parked 2026-12-17: nothing shipped beyond step 0.
+
+## Measurements still to take
 
 - Windows: working set of the app's `msedgewebview2.exe` renderer + browser,
   for a visible / minimized (before and after step 0) / hidden / TrySuspend'd
   / about:blank page. Process Explorer or `Get-Process` sums.
-- macOS: WebContent process RSS, visible vs hidden for 10 minutes.
 - Linux: `WebKitWebProcess` RSS, same.
 
-If macOS/Linux already get most of the way by themselves, `freeze` is a
-Windows-only nicety and `discard` is the real feature.
+macOS answered this (above): `discard` is the real feature. If Linux matches, `freeze` is a
+Windows-only nicety.

@@ -51,7 +51,7 @@ TODO-screens.md, planned 2026-10-19.
 Opening a window hidden (`win.open({ show: false })`, #102):
 TODO-win-open-hidden.md, planned 2026-11-01.
 Background windows costing ~nothing (throttle / freeze / discard when
-hidden; WebView2 TrySuspend): TODO-background.md, planned 2026-12-17.
+hidden; WebView2 TrySuspend): TODO-background.md, planned 2026-12-17; parked after macOS measurements.
 Serving pages from `app://localhost/` instead of `file://` (#123,
 `"pageOrigin": "app"`, SPA fallback, security-sensitive trust paths):
 TODO-page-origin.md, planned 2026-11-30.
