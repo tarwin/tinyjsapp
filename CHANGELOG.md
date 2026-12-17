@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.83.0 — 2026-12-17
 
 - **Fix (Windows): quitting could leave WebView2 processes behind.** The
   launcher exited without closing its webviews, so `msedgewebview2.exe`
