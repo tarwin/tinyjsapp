@@ -67,8 +67,8 @@ WebView2 159.0.4402.55, `tinyjs dev`, 2026-12-17 (seen):
       hides the window → `hidden`; tray "Show main" → `visible`, paints.
       (`presence()` itself hides and re-shows main, so the page sees a
       `hidden`/`visible` pair at that moment — harmless, noted)
-- [ ] **Windows, resize drag** still smooth — by hand still owed. Programmatic
-      stand-in: 173 `SetWindowPos` resizes in 3 s → page kept ~129 fps, zero
+- [x] **Windows, resize drag** still smooth: dragged by hand (edges and
+      corners) on the fixed build, smooth by eye. Programmatic stand-in: 173 `SetWindowPos` resizes in 3 s → page kept ~129 fps, zero
       visibility events
 - [ ] **macOS, `app.reload()` after a crash**: `kill -9` the WebContent process →
       `crash`, then the backend example in backend.md#crash brings the page back
