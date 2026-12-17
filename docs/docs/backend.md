@@ -87,11 +87,32 @@ Export any of these and tinyjs calls it. Each also reaches the page as an event,
 | `onClipboardChange(info, app)` | the clipboard changes (exporting it starts watching) | [clipboard](./clipboard) |
 | `onAudioTap(chunk, app)` | a chunk of tapped audio arrives | [audioTap](./audiotap) |
 | `onUpdateAvailable(info, app)` | an automatic update check finds a newer version | [auto-update](./auto-update) |
-| `onNavigate(info, app)` | a page navigates — and the backend may allow or block it | [site wrappers](./site-wrappers) |
+| `onNavigate(info, app)` | a page navigates or [crashes](#crash) — and the backend may allow or block a navigation | [site wrappers](./site-wrappers) |
 | `onDownload(info, app)` | a download starts, finishes or fails — it reports; the [`downloads`](./config#downloads) setting decides | [site wrappers](./site-wrappers) |
 | `onWindowOpen(info, app)` | a page opens a popup — and the backend decides where it goes | [site wrappers](./site-wrappers) |
 | `onBeforeQuit(info, app)` | the user asks to quit — return `false` to cancel | [quitting](./api#quit) |
 | `onQuit(app)` | the app is ending, whatever the reason — awaited, up to 5 seconds | [quitting](./api#quit) |
+
+### when a page crashes {#crash}
+
+If the process drawing a window's page dies or is killed, `onNavigate` gets `{ window, kind: 'crash', url }`. The window stays open but shows a blank or error page, and nothing reloads it for you. On every platform it's up to the app to decide what happens next.
+
+The page that crashed can't hear about it, because its `tiny.api.on('navigate', fn)` died with it. The backend hears it, and so do the app's other windows.
+
+To bring the main window back, reload it. Count the reloads, so a page that crashes as it loads doesn't loop forever:
+
+```js
+let reloads = 0;
+export function onNavigate(info, app) {
+  if (info.kind === 'finish') reloads = 0;
+  if (info.kind === 'crash' && info.window === 'main' && reloads++ < 3) app.reload();
+}
+```
+
+For another window, close it and open it again with `app.win.open(id, …)`.
+
+- **What counts as a crash.** The page's own process exiting. On Windows, WebView2 also restarts its GPU and helper processes by itself, and an iframe's process dying leaves the page standing; neither is reported. A page that stops responding isn't reported either.
+- **Windows.** If WebView2's browser process dies, every window gets `crash` at once and reloading can't bring them back. The app has to be started again.
 
 ## the app handle {#app}
 

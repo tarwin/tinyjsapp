@@ -8,6 +8,34 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #129 — Windows: close WebView2 on quit; `crash` only for the page (`fix/win-webview2-shutdown`, 2026-12-17)
+
+Cross-compiled with MinGW on macOS (links clean); never run. Before each quit
+check, note the app's browser process: in PowerShell,
+`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ? CommandLine -match '<app-id>' | select ProcessId,CommandLine`
+(the `--user-data-dir` names the app's profile).
+
+- [ ] **Windows, quit from main's close button**: windows vanish at once; within
+      ~1s that query returns nothing
+- [ ] **Windows, `app.quit()` with a second window open**: same, no process left
+- [ ] **Windows, `"mainWindow": false`** (tray agent) with a named window open,
+      then quit from the tray: same
+- [ ] **Windows, quick relaunch**: quit and start a single-instance app straight
+      away, five times → it opens every time (no environment failure in the log)
+- [ ] **Windows, quit feels instant**: no visible pause while the 1s wait runs
+- [ ] **Windows, `crash` from the renderer**: kill the page's renderer (Edge
+      DevTools → Browser Task Manager, or Task Manager on the
+      `--type=renderer` child) → backend `onNavigate` gets `crash` once;
+      `app.reload()` brings main back
+- [ ] **Windows, no `crash` for the GPU process**: kill the `--type=gpu-process`
+      child → WebView2 restarts it, page keeps working, no `crash` event
+- [ ] **Windows, browser process killed**: kill the app's main
+      `msedgewebview2.exe` → every window gets one `crash`; quitting afterwards
+      still exits cleanly (no hang past ~1s)
+- [ ] **macOS, `app.reload()` after a crash**: `kill -9` the WebContent process →
+      `crash`, then the backend example in backend.md#crash brings the page back
+- [ ] **Linux, same**: kill `WebKitWebProcess` → `crash`, reload works
+
 ## `"portable"`: app data in the app's own folder (2026-12-10)
 
 The folder existing switches it on. Windows: `test/portable/check.js` covers the

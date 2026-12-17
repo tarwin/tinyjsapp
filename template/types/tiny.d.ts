@@ -2012,7 +2012,8 @@ declare type TinyApiHandler = (
  *  'external' hands them to the OS. No answer denies. isMainFrame is null
  *  where the engine can't tell (other schemes on Linux and Windows). The
  *  rest narrate the load: start | commit | finish | fail (with error) |
- *  crash (web content process died). */
+ *  crash (the page's process died; the window stays blank until the app
+ *  reloads it — the crashed page itself never hears this one). */
 declare interface TinyNavEvent {
   window: string;
   kind: 'policy' | 'start' | 'commit' | 'finish' | 'fail' | 'crash';

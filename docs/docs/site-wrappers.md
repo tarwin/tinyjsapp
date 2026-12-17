@@ -242,7 +242,7 @@ export function onNavigate(info, app) {
 | `policy` | before a navigation to any other scheme (`mailto:`, `tel:`, `zoommtg:`…), in any frame | `'external'` hands it to the OS; anything else blocks it |
 | `start`, `commit`, `finish` | the load's progress | ignored |
 | `fail` | the load failed; `error` says why | ignored |
-| `crash` | the page's web process died | ignored |
+| `crash` | the page's web process died — see [when a page crashes](./backend#crash) | ignored |
 
 - **Answer fast.** Once you export `onNavigate`, an ask with no answer after about 400 ms is blocked — a slow handler fails closed, for `http(s)` and every other scheme. Without an `onNavigate`, `http(s)` loads go ahead.
 - `file://` pages and iframe navigations to `http(s)` aren't asked.

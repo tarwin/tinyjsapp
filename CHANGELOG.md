@@ -4,6 +4,21 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Fix (Windows): quitting could leave WebView2 processes behind.** The
+  launcher exited without closing its webviews, so `msedgewebview2.exe`
+  had to notice on its own that the app was gone, and sometimes stayed
+  running and kept the app's profile folder in use
+  ([#129](https://github.com/tarwin/tinyjsapp/issues/129)). Quitting now
+  hides every window, closes every webview and waits up to a second for
+  WebView2 to exit.
+- **Fix (Windows): `crash` navigation events for things that weren't
+  crashes.** WebView2 reports its GPU and helper processes restarting, and
+  an iframe's process dying; those were all passed on as `crash`. Now
+  `crash` means the page's own process died, as on macOS and Linux. Docs:
+  [when a page crashes](https://tinyjs.app/docs/backend#crash).
+
 ## 0.82.0 — 2026-12-11
 
 - **`"portable"` in tinyjs.json: an app can keep its data in a folder of
