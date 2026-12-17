@@ -8,6 +8,43 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #130 — Windows: frameless windows keep `WS_CAPTION` (`feat/win-taskbar-animations`, 2026-12-17)
+
+Frameless used to mean "no `WS_CAPTION`"; it is now a flag
+(`is_frameless()` in launcher-win.cc), and `WM_NCCALCSIZE` hides the title
+bar. Windows-only code, so nothing to check on macOS or Linux. Rig:
+`test/win-frameless-caption/` (README there).
+
+Windows 11 Pro 26300 ARM64 laptop, x64 launcher (WinLibs g++), `tinyjs dev`,
+2026-12-17 (seen):
+
+- [x] all 22 PASS lines from the rig: page sizes unchanged for main and a
+  frameless kid through maximize, minimize/restore and `setChrome({ frame })`
+  both ways; a maximized frameless kid fills the work area exactly
+  (1728x1036 == availWidth x availHeight).
+- [x] native styles read back while running: main and kid both have
+  `WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME`,
+  kid's client == window rect (400x300), main's client 500x400.
+
+By eye, still owed on Windows:
+
+- [x] click the taskbar button of a frameless window in front: it minimizes,
+  animated; click again: it restores, animated (main AND a `win.open` kid).
+  Seen by hand 2026-12-17.
+- [x] Win+Up / Win+Down on a frameless window: animated maximize / restore.
+  Seen by hand 2026-12-17.
+- [ ] no title bar strip flashes at the top of a frameless window when it is
+  activated / deactivated (the `WM_NCACTIVATE` guard), Windows 11 and, if one
+  is to hand, Windows 10.
+- [x] #116's caption buttons on a frameless window still show and work
+  (minimize / maximize / close), and Snap Layouts still open from maximize.
+  Seen by hand 2026-12-17.
+- [ ] `squareCorners: true`, `transparent: true` + `frame: false`, and
+  fullscreen in and out of a frameless main all still look right.
+- [ ] a frameless app with `windowControls: ['close']`: no minimize button,
+  and (no `WS_MINIMIZEBOX`) taskbar click doesn't minimize; say whether that
+  is what we want.
+
 ## #129 — Windows: close WebView2 on quit; `crash` only for the page; hidden/minimized windows tell WebView2 (`fix/win-webview2-shutdown`, 2026-12-17)
 
 Cross-compiled with MinGW on macOS (links clean). Before each quit

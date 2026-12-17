@@ -1,0 +1,9 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>kid</title></head>
+<body style="font:14px system-ui;background:#68f;color:#fff;margin:0;padding:12px" data-tiny-drag><h2>kid (frameless)</h2>
+<script>
+  // What the page itself sees: a maximized frameless window used to hang its
+  // edges off the screen by the resize border, so the page was bigger than
+  // the work area.
+  window.pageBox = () => ({ w: innerWidth, h: innerHeight, aw: screen.availWidth, ah: screen.availHeight });
+  tiny.api.call('kidReady');
+</script></body></html>
