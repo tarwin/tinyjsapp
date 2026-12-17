@@ -7132,6 +7132,29 @@ struct TinyWin {
   WinMenu menu;                        // this window's bar (see WinMenu)
 };
 
+// Tell WebView2 whether anyone can see the page. It gets no message when its
+// top-level window is minimized or hidden — Microsoft's guidance is to set
+// IsVisible FALSE on SIZE_MINIMIZED / hide and TRUE on restore / show, which
+// throttles timers and rAF, drops rendering, and makes
+// document.visibilityState 'hidden' (as WebKit already does on macOS and
+// Linux). Until this, a minimized or hidden window on Windows stayed "visible"
+// to WebView2 and kept rendering. Cached per window: WM_SIZE fires
+// continuously during a resize drag.
+static std::map<HWND, bool> g_wv_visible;
+// BrowserProcessExited seen (see watch_browser_exit); a new controller means a
+// browser is running again, so it clears.
+static bool g_browser_exited = false;
+static void wv_sync_visible(HWND hwnd, ICoreWebView2Controller *ctrl) {
+  if (!ctrl || !hwnd)
+    return;
+  bool vis = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+  auto it = g_wv_visible.find(hwnd);
+  if (it != g_wv_visible.end() && it->second == vis)
+    return;
+  g_wv_visible[hwnd] = vis;
+  ctrl->put_IsVisible(vis ? TRUE : FALSE);
+}
+
 static TinyWin *win_for_id(const std::string &id) {
   auto it = g_windows.find(id);
   return it == g_windows.end() ? nullptr : it->second;
@@ -7572,13 +7595,16 @@ struct SecCtrlHandler
     ctrl->AddRef();
     tw->ctrl = ctrl;
     ctrl->get_CoreWebView2(&tw->wv);
+    g_browser_exited = false;
     RECT rc;
     GetClientRect(tw->hwnd, &rc);
     ctrl->put_Bounds(rc);
     // show() can beat controller creation on a show: false window; the
     // WM_WINDOWPOSCHANGED catch-up in secwin_proc had no controller to wake.
-    if (IsWindowVisible(tw->hwnd))
-      ctrl->put_IsVisible(TRUE);
+    // (A new controller starts visible: forget any state a closed window on
+    // a recycled HWND left behind.)
+    g_wv_visible.erase(tw->hwnd);
+    wv_sync_visible(tw->hwnd, ctrl);
     // The WebView2 child was just created on top of the caption buttons;
     // put them back above it.
     cap_sync(tw->hwnd);
@@ -7730,6 +7756,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
       GetClientRect(hwnd, &rc);
       tw->ctrl->put_Bounds(rc);
     }
+    wv_sync_visible(hwnd, tw ? tw->ctrl : nullptr); // minimize / restore
     cap_sync(hwnd);      // caption buttons follow the corner (and the glyph)
     emit_winstate(hwnd); // maximize/minimize/restore land here
     geom_msg(hwnd, msg);
@@ -7739,10 +7766,11 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     // A controller created on a never-shown HWND (win.open show: false, #102)
     // stays IsVisible = FALSE through the window's first show: the frame came
     // up black with document.visibilityState still 'hidden'. Any show route
-    // (WINOP show, the windowless app show, a maximize) passes through here.
+    // (WINOP show, the windowless app show, a maximize) passes through here,
+    // and so does every hide.
     TinyWin *tw = win_for_id(id_for_hwnd(hwnd));
-    if (tw && tw->ctrl && (((WINDOWPOS *)lp)->flags & SWP_SHOWWINDOW))
-      tw->ctrl->put_IsVisible(TRUE);
+    if (tw && (((WINDOWPOS *)lp)->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+      wv_sync_visible(hwnd, tw->ctrl);
     break; // DefWindowProc still turns it into WM_SIZE / WM_MOVE
   }
   case WM_MOVE:
@@ -7809,6 +7837,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     return 0;
   case WM_DESTROY: {
     cap_forget(hwnd);
+    g_wv_visible.erase(hwnd);
     std::string id = id_for_hwnd(hwnd);
     if (!id.empty()) {
       TinyWin *tw = g_windows[id];
@@ -7849,6 +7878,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
 // also the moment WebView2's processes start. Controllers asked for while it
 // is being created wait here.
 static ICoreWebView2Environment *g_env = nullptr;
+static void watch_browser_exit(); // see the shutdown section
 struct EnvWaiter {
   HWND hwnd;
   SecCtrlHandler *ch;
@@ -7935,6 +7965,7 @@ struct EnvCreatedHandler
     }
     env->AddRef();
     g_env = env;
+    watch_browser_exit();
     g_env_creating = false;
     flush_env_waiters();
     return S_OK;
@@ -8834,11 +8865,23 @@ struct NavDoneHandler : public ICoreWebView2NavigationCompletedEventHandler {
   }
 };
 
+// `crash` means the page is gone, as on macOS/Linux (#129). WebView2 also
+// reports helper processes (GPU, utility, sandbox helpers), which it restarts
+// itself, and an iframe-only renderer dying, which leaves the page standing;
+// none of those are a crash. RENDER_PROCESS_UNRESPONSIVE repeats every ~15s
+// while a page is hung and may come back, so it isn't one either. After
+// BROWSER_PROCESS_EXITED every window is dead and Reload can't help — the
+// app has to restart; docs/docs/backend.md#crash says so.
 struct ProcFailHandler : public ICoreWebView2ProcessFailedEventHandler {
   TINY_COM_BOILERPLATE(ICoreWebView2ProcessFailedEventHandler)
   std::string winid;
   HRESULT STDMETHODCALLTYPE
-  Invoke(ICoreWebView2 *sender, ICoreWebView2ProcessFailedEventArgs *) override {
+  Invoke(ICoreWebView2 *sender, ICoreWebView2ProcessFailedEventArgs *args) override {
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+    if (args && SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
+        kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED &&
+        kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+      return S_OK;
     LPWSTR s = nullptr;
     std::string url;
     if (SUCCEEDED(sender->get_Source(&s)) && s) {
@@ -8849,6 +8892,100 @@ struct ProcFailHandler : public ICoreWebView2ProcessFailedEventHandler {
     return S_OK;
   }
 };
+
+// -- shutdown (#129) -----------------------------------------------------------
+// ExitProcess with live controllers leaves WebView2's browser process to
+// notice on its own that the host is gone; until it does it holds the
+// profile folder (a quick relaunch of a single-instance app then fails to
+// create its environment), and orphans were seen staying behind. So on the
+// way out: hide everything (quitting should look instant), Close every
+// controller, and wait — bounded — for BrowserProcessExited. wry does the
+// Close half too.
+static ICoreWebView2Environment5 *g_exit_env = nullptr;
+static EventRegistrationToken g_exit_tok{};
+
+struct BrowserExitedHandler
+    : public ICoreWebView2BrowserProcessExitedEventHandler {
+  TINY_COM_BOILERPLATE(ICoreWebView2BrowserProcessExitedEventHandler)
+  HRESULT STDMETHODCALLTYPE
+  Invoke(ICoreWebView2Environment *,
+         ICoreWebView2BrowserProcessExitedEventArgs *) override {
+    g_browser_exited = true;
+    return S_OK;
+  }
+};
+
+// Listen for BrowserProcessExited as soon as there is an environment — main's
+// webview is up (run), or the windowless one is created — not at quit: by
+// then the close button has destroyed main's HWND, which closes its webview,
+// and a closed webview can't hand over its environment, so a main-only app
+// had nothing to wait on (seen on Windows 11, 2026-12-17). Listening early
+// also means a browser that died mid-session is already known at quit, and
+// the wait is skipped instead of running out its full bound.
+static void watch_browser_exit() {
+  if (g_exit_env || !g_env)
+    return;
+  if (FAILED(g_env->QueryInterface(IID_ICoreWebView2Environment5,
+                                   (void **)&g_exit_env)) ||
+      !g_exit_env) {
+    g_exit_env = nullptr;
+    return;
+  }
+  BrowserExitedHandler *h = new BrowserExitedHandler();
+  if (FAILED(g_exit_env->add_BrowserProcessExited(h, &g_exit_tok))) {
+    g_exit_env->Release();
+    g_exit_env = nullptr;
+  }
+  h->Release();
+}
+
+// UI thread, after the message loop ends and g_stopping is set. Closes the
+// named windows' controllers; main's is closed by webview_destroy (the
+// engine's destructor), which must come next.
+static void webviews_close() {
+  watch_browser_exit(); // normally already listening (see above)
+  if (g_hwnd && IsWindow(g_hwnd))
+    ShowWindow(g_hwnd, SW_HIDE);
+  for (auto &kv : g_windows) {
+    TinyWin *tw = kv.second;
+    if (tw->hwnd && IsWindow(tw->hwnd))
+      ShowWindow(tw->hwnd, SW_HIDE);
+    // Close only: the TinyWin is never destroyed now (ExitProcess follows),
+    // and a closed controller's calls just fail.
+    if (tw->ctrl)
+      tw->ctrl->Close();
+  }
+  if (g_wv2) { // our reference from get_CoreWebView2
+    g_wv2->Release();
+    g_wv2 = nullptr;
+  }
+}
+
+// Pump until WebView2's processes for this profile are gone, at most
+// `ms`. No environment (it never started, or a runtime too old for
+// Environment5) means nothing to wait for.
+static void webviews_wait_exit(DWORD ms) {
+  if (!g_exit_env)
+    return;
+  ULONGLONG deadline = GetTickCount64() + ms;
+  while (!g_browser_exited) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline)
+      break;
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, (DWORD)(deadline - now),
+                              QS_ALLINPUT);
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT)
+        continue;
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+  g_exit_env->remove_BrowserProcessExited(g_exit_tok);
+  g_exit_env->Release();
+  g_exit_env = nullptr;
+}
 
 // popup windows adopt the page's own title once it has one (macOS twin:
 // didFinishNavigation's popup branch)
@@ -9755,7 +9892,10 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     return r;
   }
   case WM_TINY_DISPATCH: // windowless tiny_dispatch
-    ((tiny_fn)wp)(g_w, (void *)lp);
+    // Not once shutdown has closed the controllers (webviews_wait_exit
+    // still pumps); arg leaks, as in tiny_dispatch_run.
+    if (!g_stopping)
+      ((tiny_fn)wp)(g_w, (void *)lp);
     return 0;
   case WM_CLOSE:
     // The windowless host is plumbing, not a window anyone closes — it can be
@@ -9799,9 +9939,16 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     if (g_ctrl)
       g_ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     break;
+  case WM_WINDOWPOSCHANGED: // main hidden or shown (see wv_sync_visible)
+    if (hwnd == g_hwnd &&
+        (((WINDOWPOS *)lp)->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+      wv_sync_visible(hwnd, g_ctrl);
+    break;
   case WM_SIZE:
     // The webview library's own proc does the bounds work for main; this is
     // only the state event (maximize/minimize/restore, deduped in the emit).
+    if (hwnd == g_hwnd)
+      wv_sync_visible(hwnd, g_ctrl); // minimize / restore
     emit_winstate(hwnd);
     if (hwnd == g_hwnd)
       geom_msg(hwnd, msg);
@@ -11742,10 +11889,16 @@ static int run_windowless() {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  {
+    std::lock_guard<std::mutex> lk(g_dispatch_mx); // see tiny_dispatch
+    g_stopping = true;
+  }
+  webviews_close();
   if (g_tray_added) {
     tray_ensure_icon_struct();
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
   }
+  webviews_wait_exit(1000);
   // The pipe thread may still be blocked in ReadFile; exit hard.
   ExitProcess(0);
 }
@@ -11940,6 +12093,17 @@ static int run(int argc, char **argv) {
       g_w, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER);
   if (g_ctrl)
     g_ctrl->get_CoreWebView2(&g_wv2);
+  // Main's environment, while its webview is alive to hand it over: named
+  // windows share it, and the quit wait listens on it (watch_browser_exit).
+  if (g_wv2 && !g_env) {
+    ICoreWebView2_2 *wv22 = nullptr;
+    if (SUCCEEDED(g_wv2->QueryInterface(IID_ICoreWebView2_2, (void **)&wv22)) &&
+        wv22) {
+      wv22->get_Environment(&g_env);
+      wv22->Release();
+    }
+  }
+  watch_browser_exit();
   if (g_wv2) {
     SecMsgHandler *mh = new SecMsgHandler;
     mh->winid = "main";
@@ -12094,11 +12258,14 @@ static int run(int argc, char **argv) {
     std::lock_guard<std::mutex> lk(g_dispatch_mx); // see tiny_dispatch
     g_stopping = true;
   }
-  webview_destroy(g_w);
+  webviews_close();
+  webview_destroy(g_w); // closes main's controller (win32_edge.hh)
+  g_ctrl = nullptr;     // freed with it; webviews_wait_exit still pumps
   if (g_tray_added) {
     tray_ensure_icon_struct();
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
   }
+  webviews_wait_exit(1000);
   // The pipe thread may still be blocked in ReadFile; exit hard.
   ExitProcess(0);
 }

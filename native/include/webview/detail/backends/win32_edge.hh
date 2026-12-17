@@ -529,6 +529,10 @@ public:
       m_webview = nullptr;
     }
     if (m_controller) {
+      // tinyjs patch (#129): Close() first. A bare Release leaves WebView2's
+      // browser process to notice the host is gone on its own, and until it
+      // does it holds the profile folder; stock skips this (wry doesn't).
+      m_controller->Close();
       m_controller->Release();
       m_controller = nullptr;
     }
@@ -1024,14 +1028,12 @@ private:
       return error_info{WEBVIEW_ERROR_UNSPECIFIED, "get_Settings failed"};
     }
     res = settings->put_AreDevToolsEnabled(debug ? TRUE : FALSE);
+    if (res == S_OK)
+      res = settings->put_IsStatusBarEnabled(FALSE);
+    settings->Release(); // tinyjs patch (#129): stock leaked it
     if (res != S_OK) {
       return error_info{WEBVIEW_ERROR_UNSPECIFIED,
-                        "put_AreDevToolsEnabled failed"};
-    }
-    res = settings->put_IsStatusBarEnabled(FALSE);
-    if (res != S_OK) {
-      return error_info{WEBVIEW_ERROR_UNSPECIFIED,
-                        "put_IsStatusBarEnabled failed"};
+                        "settings (dev tools / status bar) failed"};
     }
     // tinyjs patch: capture postMessage in a document-start script — a
     // page-level `function chrome() {}` overwrites window.chrome (seen in

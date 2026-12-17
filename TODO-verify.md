@@ -8,6 +8,75 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## #129 — Windows: close WebView2 on quit; `crash` only for the page; hidden/minimized windows tell WebView2 (`fix/win-webview2-shutdown`, 2026-12-17)
+
+Cross-compiled with MinGW on macOS (links clean). Before each quit
+check, note the app's browser process: in PowerShell,
+`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ? CommandLine -match '<app-id>' | select ProcessId,CommandLine`
+(the `--user-data-dir` names the app's profile). The rig in
+`test/wv2-lifecycle/` (README there) drives all of these without clicks.
+
+Windows 11 Pro 26300 ARM64 laptop, x64 launcher (WinLibs g++, emulated),
+WebView2 159.0.4402.55, `tinyjs dev`, 2026-12-17 (seen):
+
+- **Found and fixed while verifying:** in a main-only app the quit wait never
+  ran. The close button destroys main's HWND before `webviews_close()`, which
+  closes its webview, so `get_Environment` failed and nothing listened for
+  `BrowserProcessExited` (traced: `g_env=0, exit_env=0`); the launcher exited
+  first and WebView2 cleaned up ~200 ms later on its own. Apps that had opened
+  a named window waited fine (that sets `g_env`). Now `watch_browser_exit()`
+  listens from the moment main's webview (or the windowless environment)
+  exists. Measurements below are from the fixed build.
+- [x] **Windows, quit from main's close button**: window hidden in 3–77 ms;
+      launcher and the last WebView2 process gone together at 266–297 ms, 0
+      left (before the fix: launcher gone at 3–105 ms, WebView2 ~250 ms)
+- [x] **Windows, `app.quit()` with a second window open**: WebView2 gone at
+      416 ms, launcher at 475 ms (times include a CDP call), 0 left
+- [x] **Windows, `"mainWindow": false`** (tray agent) with a named window open,
+      then quit from the tray: WebView2 gone at 271 ms, launcher at 334 ms, 0 left
+- [x] **Windows, quick relaunch**: 5/5 open, no environment error, 0 left.
+      Doesn't discriminate here: the pre-branch launcher also passes 5/5 on this
+      machine (its WebView2 exits ~200 ms after the host dies, and `tinyjs dev`
+      takes longer than that to start), so the stuck-profile case is still unseen
+- [x] **Windows, quit feels instant**: measured, not felt — every window is
+      hidden 3–77 ms after the close; the rest of the wait happens invisibly
+- [x] **Windows, `crash` from the renderer**: `Stop-Process` on the
+      `--type=renderer` child → one `crash` for main; backend.md#crash's
+      `app.reload()` brought the page back (`finish` ~90 ms later, rAF running)
+- [x] **Windows, no `crash` for the GPU process**: killed `--type=gpu-process`
+      → WebView2 started a new one, rAF kept going (170 → 673 frames in 4 s),
+      the page still reaches the backend, no `crash`
+- [x] **Windows, browser process killed**: main + a named window each got one
+      `crash`; reload did nothing (as documented). Quit afterwards: launcher gone
+      at 67 ms (before the fix it sat out the full 1 s wait for an exit that had
+      already happened)
+- [x] **Windows, minimize → hidden**: `hidden` on SC_MINIMIZE and `visible` on
+      SC_RESTORE, for main and a named window, each independently
+- [x] **Windows, hide/show**: `win.hide()` / `show()` on main and a named window,
+      and hideOnClose (close button on main) → `hidden` / `visible`, pages paint
+      (screen grabs, 0% black). #102: `test/win-open-hidden` run 1 and run 2 all
+      PASS (one run-2 FAIL on "ran JS while hidden" was a timing race while a
+      busy rig loaded the CPU — 3/3 PASS when re-run)
+- [x] **Windows, CPU while minimized**: busy-rAF page: renderer 2.20 → 0.00
+      CPU-s per 5 s (GPU process 0.80 → 0.00), 3 frames in ~12 s; 2.41 on restore
+- [x] **Windows, audio keeps playing** while minimized and while hidden:
+      Windows' own session peak meter on WebView2's audio process (peak.ps1):
+      `<audio>` 0.0027 and `tiny.audio.sampler` 0.0019 in visible, minimized and
+      hidden alike; 0.0000 between and after (the meter reads real output)
+- [x] **Windows, no-taskbar minimize** (`presence('menubar')`): caption minimize
+      hides the window → `hidden`; tray "Show main" → `visible`, paints.
+      (`presence()` itself hides and re-shows main, so the page sees a
+      `hidden`/`visible` pair at that moment — harmless, noted)
+- [x] **Windows, resize drag** still smooth: dragged by hand (edges and
+      corners) on the fixed build, smooth by eye. Programmatic stand-in: 173 `SetWindowPos` resizes in 3 s → page kept ~129 fps, zero
+      visibility events
+- [x] **macOS 27.2.1, `app.reload()` after a crash** (2026-12-17, `tinyjs dev` in
+      `test/wv2-lifecycle/app`): `kill -9` on its WebContent process (the one
+      new pid after launch) → one `crash` for main 0 ms before the backend's
+      `app.reload()`; `start`/`commit`/`finish` within ~50 ms, a new WebContent
+      process, and the reloaded page's own `tiny.api.call` reached the backend
+- [ ] **Linux, same**: kill `WebKitWebProcess` → `crash`, reload works
+
 ## `"portable"`: app data in the app's own folder (2026-12-10)
 
 The folder existing switches it on. Windows: `test/portable/check.js` covers the

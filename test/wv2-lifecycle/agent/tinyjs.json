@@ -1,0 +1,7 @@
+{
+  "name": "wv2rig-agent",
+  "title": "wv2 lifecycle rig (agent)",
+  "id": "app.tinyjs.test.wv2rigagent",
+  "version": "0.1.0",
+  "mainWindow": false
+}
