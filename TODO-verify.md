@@ -70,8 +70,11 @@ WebView2 159.0.4402.55, `tinyjs dev`, 2026-12-17 (seen):
 - [x] **Windows, resize drag** still smooth: dragged by hand (edges and
       corners) on the fixed build, smooth by eye. Programmatic stand-in: 173 `SetWindowPos` resizes in 3 s → page kept ~129 fps, zero
       visibility events
-- [ ] **macOS, `app.reload()` after a crash**: `kill -9` the WebContent process →
-      `crash`, then the backend example in backend.md#crash brings the page back
+- [x] **macOS 27.2.1, `app.reload()` after a crash** (2026-12-17, `tinyjs dev` in
+      `test/wv2-lifecycle/app`): `kill -9` on its WebContent process (the one
+      new pid after launch) → one `crash` for main 0 ms before the backend's
+      `app.reload()`; `start`/`commit`/`finish` within ~50 ms, a new WebContent
+      process, and the reloaded page's own `tiny.api.call` reached the backend
 - [ ] **Linux, same**: kill `WebKitWebProcess` → `crash`, reload works
 
 ## `"portable"`: app data in the app's own folder (2026-12-10)
