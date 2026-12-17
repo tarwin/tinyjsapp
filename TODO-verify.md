@@ -8,7 +8,7 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
-## #129 — Windows: close WebView2 on quit; `crash` only for the page (`fix/win-webview2-shutdown`, 2026-12-17)
+## #129 — Windows: close WebView2 on quit; `crash` only for the page; hidden/minimized windows tell WebView2 (`fix/win-webview2-shutdown`, 2026-12-17)
 
 Cross-compiled with MinGW on macOS (links clean); never run. Before each quit
 check, note the app's browser process: in PowerShell,
@@ -32,6 +32,19 @@ check, note the app's browser process: in PowerShell,
 - [ ] **Windows, browser process killed**: kill the app's main
       `msedgewebview2.exe` → every window gets one `crash`; quitting afterwards
       still exits cleanly (no hang past ~1s)
+- [ ] **Windows, minimize → hidden**: a page logging `visibilitychange` sees
+      `hidden` on minimize and `visible` on restore, for main and a named window
+- [ ] **Windows, hide/show**: `win.hide()` / hideOnClose → `hidden`; show →
+      `visible`, page paints (not black — the #102 case: `win.open({ show: false })`
+      then show)
+- [ ] **Windows, CPU while minimized**: a page with a busy rAF animation →
+      renderer CPU in Task Manager drops to ~0 when minimized
+- [ ] **Windows, audio keeps playing** while minimized and while hidden (an
+      `<audio>` element and the `tiny.audio.sampler` Web Audio path)
+- [ ] **Windows, no-taskbar minimize** (`g_no_taskbar`, minimize hides) →
+      `hidden`, and restore from tray → `visible`
+- [ ] **Windows, resize drag** still smooth (the visible state is cached, so
+      WM_SIZE during a drag doesn't call into WebView2)
 - [ ] **macOS, `app.reload()` after a crash**: `kill -9` the WebContent process →
       `crash`, then the backend example in backend.md#crash brings the page back
 - [ ] **Linux, same**: kill `WebKitWebProcess` → `crash`, reload works

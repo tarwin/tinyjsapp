@@ -13,6 +13,13 @@ https://tinyjs.app/changelog.
   ([#129](https://github.com/tarwin/tinyjsapp/issues/129)). Quitting now
   hides every window, closes every webview and waits up to a second for
   WebView2 to exit.
+- **Windows: minimized and hidden windows now tell WebView2 they're
+  hidden.** WebView2 isn't told when its window is minimized or hidden, so
+  those pages kept rendering at full rate. Now they're throttled like a
+  background browser tab, and `document.visibilityState` is `'hidden'`
+  while minimized, as on macOS and Linux. A page that keeps time with
+  `setInterval` in a minimized window will drift, as it already did on
+  macOS and Linux; do that work in the backend.
 - **Fix (Windows): `crash` navigation events for things that weren't
   crashes.** WebView2 reports its GPU and helper processes restarting, and
   an iframe's process dying; those were all passed on as `crash`. Now

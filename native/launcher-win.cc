@@ -7132,6 +7132,26 @@ struct TinyWin {
   WinMenu menu;                        // this window's bar (see WinMenu)
 };
 
+// Tell WebView2 whether anyone can see the page. It gets no message when its
+// top-level window is minimized or hidden — Microsoft's guidance is to set
+// IsVisible FALSE on SIZE_MINIMIZED / hide and TRUE on restore / show, which
+// throttles timers and rAF, drops rendering, and makes
+// document.visibilityState 'hidden' (as WebKit already does on macOS and
+// Linux). Until this, a minimized or hidden window on Windows stayed "visible"
+// to WebView2 and kept rendering. Cached per window: WM_SIZE fires
+// continuously during a resize drag.
+static std::map<HWND, bool> g_wv_visible;
+static void wv_sync_visible(HWND hwnd, ICoreWebView2Controller *ctrl) {
+  if (!ctrl || !hwnd)
+    return;
+  bool vis = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+  auto it = g_wv_visible.find(hwnd);
+  if (it != g_wv_visible.end() && it->second == vis)
+    return;
+  g_wv_visible[hwnd] = vis;
+  ctrl->put_IsVisible(vis ? TRUE : FALSE);
+}
+
 static TinyWin *win_for_id(const std::string &id) {
   auto it = g_windows.find(id);
   return it == g_windows.end() ? nullptr : it->second;
@@ -7577,8 +7597,10 @@ struct SecCtrlHandler
     ctrl->put_Bounds(rc);
     // show() can beat controller creation on a show: false window; the
     // WM_WINDOWPOSCHANGED catch-up in secwin_proc had no controller to wake.
-    if (IsWindowVisible(tw->hwnd))
-      ctrl->put_IsVisible(TRUE);
+    // (A new controller starts visible: forget any state a closed window on
+    // a recycled HWND left behind.)
+    g_wv_visible.erase(tw->hwnd);
+    wv_sync_visible(tw->hwnd, ctrl);
     // The WebView2 child was just created on top of the caption buttons;
     // put them back above it.
     cap_sync(tw->hwnd);
@@ -7730,6 +7752,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
       GetClientRect(hwnd, &rc);
       tw->ctrl->put_Bounds(rc);
     }
+    wv_sync_visible(hwnd, tw ? tw->ctrl : nullptr); // minimize / restore
     cap_sync(hwnd);      // caption buttons follow the corner (and the glyph)
     emit_winstate(hwnd); // maximize/minimize/restore land here
     geom_msg(hwnd, msg);
@@ -7739,10 +7762,11 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     // A controller created on a never-shown HWND (win.open show: false, #102)
     // stays IsVisible = FALSE through the window's first show: the frame came
     // up black with document.visibilityState still 'hidden'. Any show route
-    // (WINOP show, the windowless app show, a maximize) passes through here.
+    // (WINOP show, the windowless app show, a maximize) passes through here,
+    // and so does every hide.
     TinyWin *tw = win_for_id(id_for_hwnd(hwnd));
-    if (tw && tw->ctrl && (((WINDOWPOS *)lp)->flags & SWP_SHOWWINDOW))
-      tw->ctrl->put_IsVisible(TRUE);
+    if (tw && (((WINDOWPOS *)lp)->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+      wv_sync_visible(hwnd, tw->ctrl);
     break; // DefWindowProc still turns it into WM_SIZE / WM_MOVE
   }
   case WM_MOVE:
@@ -7809,6 +7833,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     return 0;
   case WM_DESTROY: {
     cap_forget(hwnd);
+    g_wv_visible.erase(hwnd);
     std::string id = id_for_hwnd(hwnd);
     if (!id.empty()) {
       TinyWin *tw = g_windows[id];
@@ -9904,9 +9929,16 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     if (g_ctrl)
       g_ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     break;
+  case WM_WINDOWPOSCHANGED: // main hidden or shown (see wv_sync_visible)
+    if (hwnd == g_hwnd &&
+        (((WINDOWPOS *)lp)->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+      wv_sync_visible(hwnd, g_ctrl);
+    break;
   case WM_SIZE:
     // The webview library's own proc does the bounds work for main; this is
     // only the state event (maximize/minimize/restore, deduped in the emit).
+    if (hwnd == g_hwnd)
+      wv_sync_visible(hwnd, g_ctrl); // minimize / restore
     emit_winstate(hwnd);
     if (hwnd == g_hwnd)
       geom_msg(hwnd, msg);
@@ -12207,6 +12239,7 @@ static int run(int argc, char **argv) {
   }
   webviews_close();
   webview_destroy(g_w); // closes main's controller (win32_edge.hh)
+  g_ctrl = nullptr;     // freed with it; webviews_wait_exit still pumps
   if (g_tray_added) {
     tray_ensure_icon_struct();
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
