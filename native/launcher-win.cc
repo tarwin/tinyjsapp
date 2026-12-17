@@ -7141,6 +7141,9 @@ struct TinyWin {
 // to WebView2 and kept rendering. Cached per window: WM_SIZE fires
 // continuously during a resize drag.
 static std::map<HWND, bool> g_wv_visible;
+// BrowserProcessExited seen (see watch_browser_exit); a new controller means a
+// browser is running again, so it clears.
+static bool g_browser_exited = false;
 static void wv_sync_visible(HWND hwnd, ICoreWebView2Controller *ctrl) {
   if (!ctrl || !hwnd)
     return;
@@ -7592,6 +7595,7 @@ struct SecCtrlHandler
     ctrl->AddRef();
     tw->ctrl = ctrl;
     ctrl->get_CoreWebView2(&tw->wv);
+    g_browser_exited = false;
     RECT rc;
     GetClientRect(tw->hwnd, &rc);
     ctrl->put_Bounds(rc);
@@ -7874,6 +7878,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
 // also the moment WebView2's processes start. Controllers asked for while it
 // is being created wait here.
 static ICoreWebView2Environment *g_env = nullptr;
+static void watch_browser_exit(); // see the shutdown section
 struct EnvWaiter {
   HWND hwnd;
   SecCtrlHandler *ch;
@@ -7960,6 +7965,7 @@ struct EnvCreatedHandler
     }
     env->AddRef();
     g_env = env;
+    watch_browser_exit();
     g_env_creating = false;
     flush_env_waiters();
     return S_OK;
@@ -8895,7 +8901,6 @@ struct ProcFailHandler : public ICoreWebView2ProcessFailedEventHandler {
 // way out: hide everything (quitting should look instant), Close every
 // controller, and wait — bounded — for BrowserProcessExited. wry does the
 // Close half too.
-static bool g_browser_exited = false;
 static ICoreWebView2Environment5 *g_exit_env = nullptr;
 static EventRegistrationToken g_exit_tok{};
 
@@ -8910,30 +8915,35 @@ struct BrowserExitedHandler
   }
 };
 
+// Listen for BrowserProcessExited as soon as there is an environment — main's
+// webview is up (run), or the windowless one is created — not at quit: by
+// then the close button has destroyed main's HWND, which closes its webview,
+// and a closed webview can't hand over its environment, so a main-only app
+// had nothing to wait on (seen on Windows 11, 2026-12-17). Listening early
+// also means a browser that died mid-session is already known at quit, and
+// the wait is skipped instead of running out its full bound.
+static void watch_browser_exit() {
+  if (g_exit_env || !g_env)
+    return;
+  if (FAILED(g_env->QueryInterface(IID_ICoreWebView2Environment5,
+                                   (void **)&g_exit_env)) ||
+      !g_exit_env) {
+    g_exit_env = nullptr;
+    return;
+  }
+  BrowserExitedHandler *h = new BrowserExitedHandler();
+  if (FAILED(g_exit_env->add_BrowserProcessExited(h, &g_exit_tok))) {
+    g_exit_env->Release();
+    g_exit_env = nullptr;
+  }
+  h->Release();
+}
+
 // UI thread, after the message loop ends and g_stopping is set. Closes the
 // named windows' controllers; main's is closed by webview_destroy (the
 // engine's destructor), which must come next.
 static void webviews_close() {
-  // The environment, while main's webview can still hand it over.
-  if (!g_env && g_wv2) {
-    ICoreWebView2_2 *wv22 = nullptr;
-    if (SUCCEEDED(g_wv2->QueryInterface(IID_ICoreWebView2_2, (void **)&wv22)) &&
-        wv22) {
-      wv22->get_Environment(&g_env);
-      wv22->Release();
-    }
-  }
-  if (g_env &&
-      SUCCEEDED(g_env->QueryInterface(IID_ICoreWebView2Environment5,
-                                      (void **)&g_exit_env)) &&
-      g_exit_env) {
-    BrowserExitedHandler *h = new BrowserExitedHandler();
-    if (FAILED(g_exit_env->add_BrowserProcessExited(h, &g_exit_tok))) {
-      g_exit_env->Release();
-      g_exit_env = nullptr;
-    }
-    h->Release();
-  }
+  watch_browser_exit(); // normally already listening (see above)
   if (g_hwnd && IsWindow(g_hwnd))
     ShowWindow(g_hwnd, SW_HIDE);
   for (auto &kv : g_windows) {
@@ -12083,6 +12093,17 @@ static int run(int argc, char **argv) {
       g_w, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER);
   if (g_ctrl)
     g_ctrl->get_CoreWebView2(&g_wv2);
+  // Main's environment, while its webview is alive to hand it over: named
+  // windows share it, and the quit wait listens on it (watch_browser_exit).
+  if (g_wv2 && !g_env) {
+    ICoreWebView2_2 *wv22 = nullptr;
+    if (SUCCEEDED(g_wv2->QueryInterface(IID_ICoreWebView2_2, (void **)&wv22)) &&
+        wv22) {
+      wv22->get_Environment(&g_env);
+      wv22->Release();
+    }
+  }
+  watch_browser_exit();
   if (g_wv2) {
     SecMsgHandler *mh = new SecMsgHandler;
     mh->winid = "main";
