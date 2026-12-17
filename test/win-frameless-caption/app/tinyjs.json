@@ -1,0 +1,8 @@
+{
+  "name": "framelesscaption",
+  "title": "frameless caption test",
+  "size": "500x400",
+  "id": "app.tinyjs.test.framelesscaption",
+  "version": "0.1.0",
+  "chrome": { "frame": false }
+}

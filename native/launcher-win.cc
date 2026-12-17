@@ -242,6 +242,7 @@ struct TinyWin;
 static std::map<std::string, TinyWin *> g_windows;
 static TinyWin *win_for_id(const std::string &id);
 static HWND hwnd_for_win(const std::string &id);
+static bool is_frameless(HWND h);             // flag, not the style (#130)
 static ICoreWebView2 *wv2_for_id(const std::string &id);
 // focused: -1 derive from GetForegroundWindow(); 0/1 the WM_ACTIVATE truth
 // (during deactivation the foreground handoff hasn't happened yet, so
@@ -3480,7 +3481,7 @@ static LRESULT CALLBACK cap_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static void cap_sync(HWND top) {
   CapBar *b = cap_bar(top, false);
   int want = b ? b->want : CAP_ALL;
-  bool frameless = !(GetWindowLongW(top, GWL_STYLE) & WS_CAPTION);
+  bool frameless = is_frameless(top);
   // g_host is main itself in a windowed app; only a windowless app's host is
   // plumbing that never shows.
   bool show = frameless && want && !(top == g_hwnd && g_fullscreen) &&
@@ -3588,6 +3589,8 @@ static void apply_window_controls(HWND hwnd, const std::string &c) {
   set_style_bits_keep_client(hwnd, WS_MAXIMIZEBOX, (mask & CAP_MAX) != 0);
 }
 
+static void set_frameless_flag(HWND hwnd, const std::string &win, bool on);
+
 struct ChromeReq {
   std::string win, frame, traffic, transparent, vibrancy, square, first_mouse,
       menu;
@@ -3608,9 +3611,7 @@ static void do_chrome(webview_t, void *arg) {
   bool remenu = !req->menu.empty();
   if (!req->frame.empty()) {
     bool frameless = req->frame == "0";
-    if (main)
-      g_frameless = frameless;
-    set_style_bits_keep_client(hwnd, WS_CAPTION, !frameless);
+    set_frameless_flag(hwnd, req->win, frameless);
     remenu = true;  // the caption going away takes the bar's strip with it
   }
   if (!req->menu.empty()) {
@@ -3625,13 +3626,7 @@ static void do_chrome(webview_t, void *arg) {
       g_square = square;
     if (square) {
       // Borderless like macOS: square corners, no titlebar; resize edges kept.
-      if (main)
-        g_frameless = true;
-      // keep_client here too: g_square/g_frameless flip what WM_NCCALCSIZE
-      // hands back, so even when WS_CAPTION is already off the FRAMECHANGED
-      // re-calc donates the border inset to the page (main came out +12 wide
-      // and +6 tall — exactly the left/right and bottom resize borders).
-      set_style_bits_keep_client(hwnd, WS_CAPTION, false);
+      set_frameless_flag(hwnd, req->win, true);
     }
     DWORD pref = square ? 1 /* DWMWCP_DONOTROUND */ : 0 /* DEFAULT */;
     DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
@@ -6721,7 +6716,7 @@ static std::string win_state_json(HWND hwnd) {
     px_to_dip(*on, r.left, r.top, &gx, &gy);
   LONG style = GetWindowLongW(hwnd, GWL_STYLE);
   LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-  bool frameless = main ? (g_frameless || g_square) : !(style & WS_CAPTION);
+  bool frameless = main ? (g_frameless || g_square) : is_frameless(hwnd);
   char buf[1280]; // truncation here would emit half a JSON object
   // Read the styles back so set -> get round-trips. WS_MINIMIZEBOX and
   // WS_MAXIMIZEBOX only mean anything while WS_SYSMENU is present.
@@ -6729,7 +6724,7 @@ static std::string win_state_json(HWND hwnd) {
   // report that; a titled one shows what its styles allow.
   std::string controls = "[";
   CapBar *cb = cap_bar(hwnd, false);
-  if (!(style & WS_CAPTION) && cb) {
+  if (is_frameless(hwnd) && cb) {
     const char *sep = "";
     for (auto kv : {std::make_pair((int)CAP_CLOSE, "close"),
                     std::make_pair((int)CAP_MIN, "minimize"),
@@ -7217,6 +7212,38 @@ static std::string id_for_hwnd(HWND h) {
   return "";
 }
 
+// Frameless is a FLAG, not a missing WS_CAPTION (#130). A frameless window
+// KEEPS its caption style and hides the title bar by answering WM_NCCALCSIZE
+// with no top inset, the way Electron, Tauri and Windows Terminal do. Without
+// WS_CAPTION, DWM skips the minimize / maximize / restore animations and a
+// click on the taskbar button of the active window doesn't minimize it. The
+// only window left without the style is main in fullscreen, which counts as
+// frameless as before.
+static bool is_frameless(HWND h) {
+  if (!(GetWindowLongW(h, GWL_STYLE) & WS_CAPTION))
+    return true;
+  if (h == g_hwnd)
+    return g_frameless || g_square;
+  TinyWin *tw = win_for_id(id_for_hwnd(h));
+  return tw && tw->frameless;
+}
+
+// Flip a window between titled and frameless. WS_CAPTION stays on either way
+// (is_frameless): the flag decides what WM_NCCALCSIZE hands back, and the
+// FRAMECHANGED re-asks it. keep_client because that re-calc moves the frame's
+// insets in or out of the page (main came out +12 wide and +6 tall from the
+// left/right and bottom resize borders, or short by the title bar). Main in
+// fullscreen has its caption parked in g_fs_style and picks the flag up on
+// the way out.
+static void set_frameless_flag(HWND hwnd, const std::string &win, bool on) {
+  if (hwnd == g_hwnd)
+    g_frameless = on;
+  else if (TinyWin *tw = win_for_id(win))
+    tw->frameless = on;
+  if (!(hwnd == g_hwnd && g_fullscreen))
+    set_style_bits_keep_client(hwnd, WS_CAPTION, true);
+}
+
 // --- window state events ----------------------------------------------------
 // WINSTATE <id> {"fullscreen":b,"maximized":b,"minimized":b,"focused":b} —
 // deduped per window, because WM_SIZE fires the whole way through a drag
@@ -7339,9 +7366,9 @@ static bool menu_allowed(HWND hwnd) {
   // No caption, no bar. A frameless (or squareCorners) window answers
   // WM_NCCALCSIZE with "the client IS the window", so there is no non-client
   // strip for GDI to draw a menu in — asked anyway, Win32 takes the row out
-  // of the page instead. Read the live style rather than the creation flag:
-  // a setChrome({ frame: false }) later is the same window either way.
-  if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION))
+  // of the page instead. is_frameless reads the live flag, not the creation
+  // one: a setChrome({ frame: false }) later is the same window either way.
+  if (is_frameless(hwnd))
     return false;
   if (hwnd == g_hwnd)
     return !g_main_transparent;
@@ -7736,11 +7763,29 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
     // `resizable`. Believing it bought hit-testing is what hid the fact that
     // frameless satellites had NO grabbable edge on Windows at all — the
     // page's grips are the whole story here (see sec_shim_js).
+    // WS_CAPTION is on even here (is_frameless, #130), so a maximized window
+    // overhangs its monitor by the caption frame on every side and the page
+    // lost that much off each edge. Hold the client to the work area instead.
     TinyWin *tw = win_for_id(id_for_hwnd(hwnd));
-    if (wp && tw && tw->frameless)
+    if (wp && tw && tw->frameless) {
+      if (IsZoomed(hwnd)) {
+        RECT *rc = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
+        MONITORINFO mi = {sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST),
+                            &mi))
+          IntersectRect(rc, rc, &mi.rcWork);
+      }
       return 0;
+    }
     break;
   }
+  case WM_NCACTIVATE:
+    // lParam -1: flip the active state without repainting the non-client
+    // area, which a frameless window doesn't have but its caption style
+    // would otherwise paint a title bar strip into on activation.
+    if (is_frameless(hwnd))
+      return DefWindowProcW(hwnd, msg, wp, -1);
+    break;
   case WM_GETMINMAXINFO: {
     // let the default fill in the usual limits, then lower-bound them
     LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
@@ -8052,8 +8097,11 @@ static void do_winopen(webview_t, void *arg) {
   }
   ensure_secwin_class();
   bool frameless = wr->frame == "0" || wr->square == "1";
-  DWORD style = frameless ? (WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX |
-                             WS_MAXIMIZEBOX | WS_SYSMENU)
+  // WS_CAPTION on frameless too: it's what buys the minimize / maximize
+  // animations and taskbar-click-to-minimize (#130); secwin_proc's
+  // WM_NCCALCSIZE takes the title bar away.
+  DWORD style = frameless ? (WS_POPUP | WS_CAPTION | WS_THICKFRAME |
+                             WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
                           : WS_OVERLAPPEDWINDOW;
   double sc = window_scale(g_hwnd); // logical wire units -> physical pixels
   // A position is a global DIP point (screen_layout); the window is sized in
@@ -9855,11 +9903,12 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     return r;
   }
   case WM_NCCALCSIZE:
-    // Frameless polish: WS_CAPTION removal leaves a top frame sliver; extend
-    // the client to the true top while keeping left/right/bottom resize
-    // borders (top-edge resize is traded away — the standard frameless
-    // compromise, since the WebView2 child owns all client hit-testing).
-    if (wp && (g_frameless || g_square)) {
+    // Frameless: WS_CAPTION stays on (is_frameless, #130), so the default
+    // puts a title bar's height above the client; extend the client to the
+    // true top while keeping left/right/bottom resize borders (top-edge
+    // resize is traded away — the standard frameless compromise, since the
+    // WebView2 child owns all client hit-testing).
+    if (wp && (g_frameless || g_square) && !g_fullscreen) {
       RECT *rc = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
       LONG top = rc->top;
       LRESULT r = CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
@@ -9924,6 +9973,10 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     }
     break;
   }
+  case WM_NCACTIVATE: // see secwin_proc
+    if (hwnd == g_hwnd && is_frameless(hwnd))
+      return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, -1);
+    break;
   case WM_SYSCOMMAND:
     // Minimize with no taskbar button (accessory / presence('menubar')): the
     // tray or the app is the way back, so hide rather than leave an owned
