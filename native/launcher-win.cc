@@ -2465,6 +2465,11 @@ static void set_fullscreen(bool on) {
                  mi.rcMonitor.bottom - mi.rcMonitor.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
   } else {
+    // Clear the flag BEFORE the caption style comes back: SetWindowPlacement
+    // re-asks WM_NCCALCSIZE, and while g_fullscreen is set a frameless main
+    // gets the default answer, a title bar's worth of frame the page never
+    // got back (a white band under the page after leaving fullscreen, #130).
+    g_fullscreen = false;
     SetWindowLongW(g_hwnd, GWL_STYLE, g_fs_style);
     SetWindowLongW(g_hwnd, GWL_EXSTYLE, g_fs_exstyle);
     SetWindowPlacement(g_hwnd, &g_fs_placement);
