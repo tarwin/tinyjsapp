@@ -122,6 +122,8 @@ If the build can't clear `dist/` because the app is still running, it says which
 - `dist/<name>` — the app.
 - `dist/launcher`, `dist/icon.png`, `dist/resources/`, `dist/executables/` — ship the whole folder. The page is packed inside `<name>`.
 - [Extras](./extras) are copied in beside them.
+
+The machine that runs the app needs WebKitGTK 4.1 and Ayatana AppIndicator, even if the app has no tray icon; without either, the app doesn't start. Tell your users, or list them as dependencies if you package the app: `libwebkit2gtk-4.1-0 libayatana-appindicator3-1` on Debian and Ubuntu, `webkit2gtk4.1 libayatana-appindicator-gtk3` on Fedora.
 :::
 
 | flag | |
