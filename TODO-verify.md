@@ -33,17 +33,38 @@ By eye, still owed on Windows:
   Seen by hand 2026-12-17.
 - [x] Win+Up / Win+Down on a frameless window: animated maximize / restore.
   Seen by hand 2026-12-17.
-- [ ] no title bar strip flashes at the top of a frameless window when it is
-  activated / deactivated (the `WM_NCACTIVATE` guard), Windows 11 and, if one
-  is to hand, Windows 10.
+- [x] no title bar strip flashes at the top of a frameless window when it is
+  activated / deactivated (the `WM_NCACTIVATE` guard), Windows 11. Seen
+  2026-12-17 with `test/win-frameless-looks/`: top rows of main, a
+  `squareCorners` kid and a close-only kid sampled from the screen at ~60 fps
+  while focus moved between them 8 times (confirmed focused each time):
+  ~300 frames each, every one page colour. Same with the pre-#130 launcher.
+- [ ] the same on Windows 10 (none to hand).
 - [x] #116's caption buttons on a frameless window still show and work
   (minimize / maximize / close), and Snap Layouts still open from maximize.
   Seen by hand 2026-12-17.
-- [ ] `squareCorners: true`, `transparent: true` + `frame: false`, and
-  fullscreen in and out of a frameless main all still look right.
-- [ ] a frameless app with `windowControls: ['close']`: no minimize button,
-  and (no `WS_MINIMIZEBOX`) taskbar click doesn't minimize; say whether that
-  is what we want.
+- [x] `squareCorners: true` and `transparent: true` + `frame: false` still
+  look right: screenshots focused and unfocused match a pre-#130 launcher
+  built side by side (differences only in what was behind them); no strip,
+  no border, the desktop shows right up to the transparent kid's top edge.
+  Seen 2026-12-17 (`test/win-frameless-looks/`).
+- [x] fullscreen in and out of a frameless main. **Found and fixed while
+  verifying:** leaving fullscreen left a white band one title bar tall
+  (~29 DIP) under the page, while `getState` still said 500x400.
+  `set_fullscreen` restored `WS_CAPTION` with `g_fullscreen` still set, so
+  `WM_NCCALCSIZE` gave the default answer; the flag now clears first. The
+  rig's `strip-bottom` check fails on the unfixed build (19/19 frames band)
+  and passes on the fix (23/23). Pre-#130 launcher had no band. Seen
+  2026-12-17.
+- [x] a frameless window with `windowControls: ['close']`: only the close
+  button shows, and its style is `WS_CAPTION` without `WS_MINIMIZEBOX`
+  (0x14CC0000 vs 0x14CF0000 with all controls), so the taskbar won't
+  minimize it. Not clicked: Windows 11 taskbar buttons offer no UIA Invoke,
+  only a real mouse click would do. Seen 2026-12-17.
+- [x] decided 2026-12-17: close-only stays un-minimizable from the taskbar,
+  as Windows' own close-only windows (dialogs) are — hiding minimize says
+  "don't minimize me". (Were that to change: frameless windows draw their
+  own buttons, so `WS_MINIMIZEBOX` could stay on behind a close-only bar.)
 
 ## #129 — Windows: close WebView2 on quit; `crash` only for the page; hidden/minimized windows tell WebView2 (`fix/win-webview2-shutdown`, 2026-12-17)
 
