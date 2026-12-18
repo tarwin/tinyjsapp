@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.83.1 — 2026-12-17
 
 - **Fix (Windows): frameless windows had no minimize / maximize / restore
   animations, and clicking their taskbar button didn't minimize them**
