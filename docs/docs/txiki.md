@@ -35,6 +35,16 @@ for await (const chunk of p.stdout) output += new TextDecoder().decode(chunk);
 await p.wait();
 ```
 
+`tjs.copyFile()` copies single files only. Given a folder it fails, with `ENOTSUP: operation not supported on socket` on macOS. That includes macOS bundles such as `.app` and `.pxd`, which Finder shows as one file. To copy either kind on macOS, run the system `cp`:
+
+```js
+const p = tjs.spawn(['/bin/cp', '-Rpc', src, dest]);
+const { exit_status } = await p.wait();
+if (exit_status !== 0) throw new Error('copy failed');
+```
+
+It keeps permissions and extended attributes. Make sure `dest` doesn't exist yet: if it's already a folder, `cp` puts the copy inside it.
+
 On Windows, use [`app.spawnHidden()`](./backend#app) rather than `tjs.spawn()` for console programs, so each one doesn't flash a terminal window.
 
 ## tjs: modules {#modules}
