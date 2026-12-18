@@ -4,6 +4,17 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Docs (Linux): the AppIndicator library is now listed as required.**
+  The Linux launcher links `libayatana-appindicator3` (for tray icons), so
+  without it neither tinyjs nor any app built with it starts, even an app
+  with no tray icon; the install page only listed WebKitGTK
+  ([#130](https://github.com/tarwin/tinyjsapp/issues/130)). The install
+  page, the Linux build notes and `tinyjs doctor` now name it, and doctor
+  fails with the install command when the launcher needs it and it's
+  missing.
+
 ## 0.83.1 — 2026-12-17
 
 - **Fix (Windows): frameless windows had no minimize / maximize / restore

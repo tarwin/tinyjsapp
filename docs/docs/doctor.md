@@ -22,7 +22,8 @@ plain, and setting `NO_COLOR` turns colour off.
   different install from the one running doctor, or when a second install
   sits later on PATH, the usual cause of "I updated but nothing changed".
 - **The webview:** on Windows, the WebView2 Runtime in its usual install
-  folders; on Linux, WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`), plus a
+  folders; on Linux, WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) and Ayatana AppIndicator
+  (`libayatana-appindicator3.so.1`; the launcher won't start without it), plus a
   warning when there is no desktop session (`DISPLAY` / `WAYLAND_DISPLAY`).
   macOS always has WebKit.
 - **Node tooling:** which of `node`, `npm`, `pnpm`, `yarn`, `bun` and `vp`

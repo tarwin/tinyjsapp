@@ -4002,17 +4002,33 @@ async function cmdDoctor() {
     else warn('WebView2 Runtime not found in the usual folders — if windows fail to open, ' +
               'install the Microsoft Edge WebView2 Evergreen Runtime');
   } else if (IS_LINUX) {
+    let ldCache = '';
+    try { ldCache = dec.decode(await tjs.readFile('/etc/ld.so.cache')); } catch {}
+    const hasLib = async (lib) => {
+      if (ldCache.includes(lib)) return true;
+      for (const d of ['/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib64', '/usr/lib'])
+        if (await exists(d + '/' + lib)) return true;
+      return false;
+    };
     const lib = 'libwebkit2gtk-4.1.so.0';
-    let found = false;
-    try { found = dec.decode(await tjs.readFile('/etc/ld.so.cache')).includes(lib); } catch {}
-    for (const d of ['/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib64', '/usr/lib']) {
-      if (found) break;
-      found = await exists(d + '/' + lib);
-    }
-    if (found) ok('WebKitGTK 4.1');
+    if (await hasLib(lib)) ok('WebKitGTK 4.1');
     else bad('WebKitGTK 4.1 (' + lib + ') not found',
              'Install it — Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-0; ' +
              'Fedora: sudo dnf install webkit2gtk4.1; openSUSE: sudo zypper install libwebkit2gtk-4_1-0');
+    // Released launchers link AppIndicator (tray) directly, so without it they
+    // don't start at all (#130). A checkout built without the dev package
+    // doesn't link it: ask the launcher which one it needs, if any.
+    let ind = null;
+    try {
+      ind = dec.decode(await tjs.readFile(LAUNCHER_EXE)).match(/lib(?:ayatana-)?appindicator3\.so\.1/)?.[0] ?? null;
+    } catch {}
+    if (ind) {
+      if (await hasLib(ind)) ok('AppIndicator (' + ind + ')');
+      else bad('AppIndicator (' + ind + ') not found — the launcher won\'t start without it',
+               'Install it — Debian/Ubuntu: sudo apt install libayatana-appindicator3-1; ' +
+               'Fedora: sudo dnf install libayatana-appindicator-gtk3; ' +
+               'openSUSE: sudo zypper install libayatana-appindicator3-1');
+    }
     if (!tjs.env.DISPLAY && !tjs.env.WAYLAND_DISPLAY)
       warn('neither DISPLAY nor WAYLAND_DISPLAY is set — windows need a desktop session');
   }
