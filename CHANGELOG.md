@@ -4,8 +4,17 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.83.2 — 2026-12-21
 
+- **Fix (macOS): windows opened by a windowless app (`"mainWindow": false`)
+  couldn't load module scripts.** The launcher turned on WebKit's file://
+  access settings only for apps with a main window, so every `win.open`
+  window of a windowless app came up blank when its page used a
+  `crossorigin` module script (every Vite build), and `fetch`/XHR of the
+  app's own files failed. Windowless apps now get the same settings as
+  any other file:// app, as they already did on Linux. A side effect:
+  `"downloads"` now defaults to `auto` for these apps too, as it does for
+  every other file:// app (it was `ask`).
 - **Docs (Linux): the AppIndicator library is now listed as required.**
   The Linux launcher links `libayatana-appindicator3` (for tray icons), so
   without it neither tinyjs nor any app built with it starts, even an app

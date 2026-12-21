@@ -11604,7 +11604,9 @@ int main(int argc, char *argv[]) {
   // Known before the main webview is built: enable_file_access (run from the
   // webview_create hook) only turns on file:// access when g_html_path is
   // set, and without it a file:// page's module scripts never load (blank).
-  if (!g_windowless && !target.empty() && target.rfind("http://", 0) != 0 &&
+  // Windowless apps too (mainWindow: false): they have no main webview, but
+  // every window they open goes through the same gate.
+  if (!target.empty() && target.rfind("http://", 0) != 0 &&
       target.rfind("https://", 0) != 0)
     g_html_path = target;
   // Must precede webview_create: it swizzles WKWebView init so the main
