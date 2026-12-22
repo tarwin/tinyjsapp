@@ -6968,3 +6968,19 @@ Examples' `origin/ffi-dlopen` (098328f, NOT merged) moves its 7 FFI apps over; o
   `test/ffi/check.js` skips here (Windows only), so the feature matrix didn't run.
   A leftover `.call(x)` throws `RangeError: expected 1 arguments but got 0` on a
   one-argument symbol (`abs.call(-5)`) rather than quietly losing it. x86_64 not run.
+
+## File drops don't take over the window (#133, branch fix/file-drop-navigation)
+
+The guard is in `runtime/tiny.js` (all OSes); Windows' DROP_FORWARD_JS no longer
+cancels anything itself. Each box: drop a picture on an empty part of the page
+(app stays), on a textarea (no path typed), on `<input type=file>` (file chosen),
+and drag selected text into a textarea (text lands). `tiny.win.onDrop` fires for
+the file drops.
+
+- [x] **macOS, WebKit's side** (2026-12-22, macOS 27.2): `test/file-drop/run.sh`, 9
+  cases against a real WKWebView through its dragging methods, each with and
+  without tiny.js. Without: the picture and a link navigate, the textarea gets the
+  path. With: none do. The drag is synthetic and the launcher isn't involved.
+- [ ] **macOS, by hand** — a real Finder drag onto a running app, with `onDrop`.
+- [ ] **Linux** — also drop on a contenteditable.
+- [ ] **Windows** — also check the picture on an iframe.
