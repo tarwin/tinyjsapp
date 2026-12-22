@@ -17,6 +17,11 @@ https://tinyjs.app/changelog.
 - **Fix (Windows): text can be dragged into text fields, and files dropped
   on `<input type="file">`.** The Windows launcher cancelled every drop the
   page didn't handle; it now follows the same rules as the other two.
+- **Fix (Windows): `app.paths()` uses backslashes throughout**
+  ([#132](https://github.com/tarwin/tinyjsapp/issues/132)). It mixed the
+  two (`C:\Users\me\AppData\Roaming/com.myapp`). The folders are the same
+  ones; an app that saved one of these strings and compares it with a new one
+  should normalize both first.
 
 ## 0.83.2 — 2026-12-21
 

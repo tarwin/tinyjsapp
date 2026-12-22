@@ -6984,3 +6984,10 @@ the file drops.
 - [ ] **macOS, by hand** — a real Finder drag onto a running app, with `onDrop`.
 - [ ] **Linux** — also drop on a contenteditable.
 - [ ] **Windows** — also check the picture on an iframe.
+
+## app.paths() all backslashes (#132, branch fix/file-drop-navigation)
+
+- [ ] **Windows** — `await tiny.app.paths()` and `(await app.paths())` have no `/`
+  in any field, dev and built, and with `"portable"` on; `data`, `cache` and `logs`
+  still exist after the call, and a sampler sound loads from `resources + '/x.wav'`.
+  The conversion itself is covered by `test/app-paths/check.js` on every OS.
