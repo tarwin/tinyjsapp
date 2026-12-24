@@ -6968,3 +6968,66 @@ Examples' `origin/ffi-dlopen` (098328f, NOT merged) moves its 7 FFI apps over; o
   `test/ffi/check.js` skips here (Windows only), so the feature matrix didn't run.
   A leftover `.call(x)` throws `RangeError: expected 1 arguments but got 0` on a
   one-argument symbol (`abs.call(-5)`) rather than quietly losing it. x86_64 not run.
+
+## File drops don't take over the window (#133, branch fix/file-drop-navigation)
+
+The guard is in `runtime/tiny.js` (all OSes); Windows' DROP_FORWARD_JS no longer
+cancels anything itself. Each box: drop a picture on an empty part of the page
+(app stays), on a textarea (no path typed), on `<input type=file>` (file chosen),
+and drag selected text into a textarea (text lands). `tiny.win.onDrop` fires for
+the file drops.
+
+- [x] **macOS, WebKit's side** (2026-12-22, macOS 27.2): `test/file-drop/run.sh`, 9
+  cases against a real WKWebView through its dragging methods, each with and
+  without tiny.js. Without: the picture and a link navigate, the textarea gets the
+  path. With: none do. The drag is synthetic and the launcher isn't involved.
+- [x] **macOS, by hand** (2026-12-23, macOS 27.2, `tinyjs dev`, launcher rebuilt from
+  658454f): a picture from Finder on the empty area, textarea and contenteditable —
+  app stays, nothing typed; on `<input type=file>` it's chosen; `onDrop` fires once
+  for each of the four. Selected text lands in the textarea and the contenteditable;
+  a link dragged from a browser doesn't navigate.
+- [x] **Linux** — also drop on a contenteditable. *(2026-12-23, Ubuntu 24.04 arm64,
+  GNOME Wayland, native Wayland launcher, by hand: a picture dragged from Nautilus
+  onto the empty page, a textarea and a contenteditable — app stays, nothing typed,
+  `onDrop` fires; selected text dragged into the textarea lands.)* NOT fixed:
+  `<input type=file>` gets no file from a Nautilus drop — it didn't on main either
+  (main navigated instead), because WebKitGTK gives the page no `Files`. Whether
+  that's WebKitGTK or the launcher's drag-dest handling (launcher-linux.cc
+  `on_drag_drop`) is unknown — follow-up.
+  - Rig run 2026-12-23 (Ubuntu 24.04 arm64, XWayland via `GDK_BACKEND=x11`): XDND
+    from a GTK3 source offering only `text/uri-list` (as Nautilus does), pointer
+    driven with XTest, branch vs main. WebKitGTK gives the page such a drop as
+    `text/uri-list` + `text/html` with NO `Files`, and `getData('text/uri-list')`
+    is `""` (file URLs hidden; a browser link gives its URL). The first cut let
+    the path through into textareas/contenteditables; tiny.js now treats an
+    empty/all-`file:` list at drop as files. After: empty page, textarea,
+    contenteditable all cancelled with `onDrop` firing; https link and plain text
+    still drop into fields; nothing navigates (main navigated). `<input type=file>`
+    got no file on either build — maybe the rig; a real Nautilus drag decides.
+- [x] **Windows** (2026-12-23, Windows 11 arm64, x64 launcher, `tinyjs dev`), by
+  hand from Explorer: a picture on the empty area, textarea, file input,
+  contenteditable and iframe: the app stays and `onDrop` fires every time (the
+  iframe too); no path typed into the textarea or contenteditable; the file
+  input gets the picture. Selected text drags into a
+  textarea. A picture/link dragged from Edge doesn't navigate.
+  Re-run over CDP after 778fdef (tiny.js treats an empty/all-`file:` uri-list as
+  files): the same results on every case above; https links still drop into a textarea.
+  Earlier, page side over CDP `Input.dispatchDragEvent` (2026-12-23, Windows 11 arm64, x64
+  launcher, `tinyjs dev`): file on empty area / textarea / contenteditable → no
+  navigation, nothing typed, `onDrop` fires; on `<input type=file>` → file chosen +
+  `onDrop`; plain text and an external link drop into a textarea; an in-page
+  selection drag lands in a textarea (all cancelled on main). File on an iframe:
+  nothing happens, and `onDrop` does NOT fire (a real drag does). Not enough alone:
+  with tiny.js's guard bypassed, the CDP drop doesn't open the file over the app
+  either, so this rig can't show the guard is what stops it.
+
+## app.paths() all backslashes (#132, branch fix/file-drop-navigation)
+
+- [x] **Windows** (2026-12-23, Windows 11 arm64, x64 launcher; dev, built, built
+  with `"portable"` + `dist\data`): page, backend and backend `toJSON` all
+  backslash-only; data/cache/logs exist; the sampler loads `resources + '/x.wav'`
+  from both page and backend.
+  `await tiny.app.paths()` and `(await app.paths())` have no `/`
+  in any field, dev and built, and with `"portable"` on; `data`, `cache` and `logs`
+  still exist after the call, and a sampler sound loads from `resources + '/x.wav'`.
+  The conversion itself is covered by `test/app-paths/check.js` on every OS.

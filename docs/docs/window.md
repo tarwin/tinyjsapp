@@ -262,6 +262,8 @@ const off = tiny.win.onDrop((paths) => {
 
 The drop isn't tied to a window: every window's `onDrop` hears it, whichever window the files were dropped on.
 
+A file dropped where the page has no drop handler of its own does nothing else: tinyjs stops the webview from opening it in place of your app, or typing its path into a text field. Links and pictures dragged in from a browser don't navigate the window either, though they still drop into text fields. Dragging text and your own `dragover`/`drop` handlers work as usual, and so does dropping a file on `<input type="file">` on macOS and Windows. On Linux the input doesn't get the file, so use `onDrop` there.
+
 To drag files *out* of the app — into Finder, Explorer, a chat app — call `startDrag({ files })` from a `mousedown` handler while the button is held:
 
 ```js

@@ -128,6 +128,8 @@ Use these instead of hardcoding `~/Library/…` or `%APPDATA%`:
 | `resources` | your [resources](./resources) folder, or `null` without one |
 | `executables` | the folder of your [executables](./executables), or `null` if none shipped |
 
+On Windows they're written with backslashes throughout (`C:\Users\me\AppData\Roaming\com.example.app`). Windows accepts either slash when you open a file, so joining with `/` works on every platform; to show a path or compare it with another, join with `path.join` from [`tjs:path`](./txiki) in the backend.
+
 ## language and region {#locale}
 
 The user's languages, region and time zone come from `tiny.system.locale()`, and changes arrive in the backend's `onLocale` hook — see [system](./system#locale).

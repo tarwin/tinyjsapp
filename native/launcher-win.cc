@@ -5024,16 +5024,15 @@ struct DropTarget : public IDropTarget {
 // OLE drop (its target rejects when AllowExternalDrop is off and never lets
 // the walk reach the host hwnd), so instead the page forwards the dropped
 // File objects via chrome.webview.postMessageWithAdditionalObjects and the
-// host reads each ICoreWebView2File's real path.
+// host reads each ICoreWebView2File's real path. Cancelling the default drop
+// (opening the file over the app) is tiny.js's job, on every OS (#133).
 static const char *DROP_FORWARD_JS =
     "(() => {"
     // capture at document-start (window.chrome is shadowable by page code)
     "const wv = window.chrome && window.chrome.webview;"
     "const postObjs = wv && wv.postMessageWithAdditionalObjects"
     "  && wv.postMessageWithAdditionalObjects.bind(wv);"
-    "window.addEventListener('dragover', (e) => e.preventDefault());"
     "window.addEventListener('drop', (e) => {"
-    "  e.preventDefault();"
     "  if (postObjs && e.dataTransfer && e.dataTransfer.files.length)"
     "    postObjs('tinyjs-drop', e.dataTransfer.files);"
     "});"

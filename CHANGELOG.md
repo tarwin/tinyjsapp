@@ -4,6 +4,27 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Fix (macOS, Linux): dropping a file on a window no longer replaces the
+  app with it** ([#133](https://github.com/tarwin/tinyjsapp/issues/133)). A
+  picture dropped where the page had no drop handler was opened by the
+  webview over the app, and one dropped on a text field had its path typed
+  in. Both are now cancelled, as is navigating to a link or picture dragged
+  in from a browser. `tiny.win.onDrop`, the page's own drop handlers,
+  `<input type="file">` and dragging text work as before. An app that relied
+  on a dropped picture taking over the window should show it from `onDrop`.
+  Still open on Linux: a file dropped on `<input type="file">` isn't chosen
+  (before, it opened over the app); `onDrop` gets its path.
+- **Fix (Windows): text can be dragged into text fields, and files dropped
+  on `<input type="file">`.** The Windows launcher cancelled every drop the
+  page didn't handle; it now follows the same rules as the other two.
+- **Fix (Windows): `app.paths()` uses backslashes throughout**
+  ([#132](https://github.com/tarwin/tinyjsapp/issues/132)). It mixed the
+  two (`C:\Users\me\AppData\Roaming/com.myapp`). The folders are the same
+  ones; an app that saved one of these strings and compares it with a new one
+  should normalize both first.
+
 ## 0.83.2 — 2026-12-21
 
 - **Fix (macOS): windows opened by a windowless app (`"mainWindow": false`)

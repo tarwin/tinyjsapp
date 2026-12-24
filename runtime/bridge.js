@@ -1545,6 +1545,12 @@ export function mediaTrustLines(spec, ownOrigins) {
   return lines.join('\n');
 }
 
+// Windows takes either slash, but app.paths() should hand out one kind: its
+// folders come from the system with \, and the bridge joins with / (#132).
+// Null fields (no resources/) stay null.
+export const backslashPaths = (rec) => Object.fromEntries(Object.entries(rec)
+  .map(([k, v]) => [k, typeof v === 'string' ? v.replace(/\//g, '\\') : v]));
+
 // Per-app data root: ~/Library/Application Support/<id> (macOS),
 // %APPDATA%\<id> (Windows), or $XDG_DATA_HOME/<id> (Linux). A built app
 // running portable uses its own folder instead (set by createApp).
@@ -4222,7 +4228,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     Object.defineProperty(fn, 'toJSON', { value: () => ({ ...obj }) });
     return fn;
   };
-  const pathsRecord = app.paths;
+  const pathsRecord = IS_WIN ? backslashPaths(app.paths) : app.paths;
   app.info = callableRecord('info', app.info);
   // The per-app dirs exist by the time paths() resolves, so a first
   // writeFile(paths.logs + '/x.log') just works (#71). Once per run; a dir

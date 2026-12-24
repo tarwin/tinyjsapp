@@ -1309,6 +1309,51 @@
     else call('win.startDrag');
   });
 
+  // A file dropped where the page doesn't handle it is opened by the webview
+  // in place of the app, or has its path typed into the editor under it
+  // (#133). Cancel that default; tiny.win.onDrop still gets the paths. Bubble
+  // phase on window, so the page's own handlers run first and see an
+  // uncancelled event (editors such as ProseMirror skip a cancelled one).
+  // Left alone: <input type=file>, text drags, and drags that began in this
+  // page. A link or picture dragged in from a browser would navigate too, but
+  // still drops into text fields. Windows: DROP_FORWARD_JS in launcher-win.cc
+  // only forwards the paths and relies on this.
+  // WebKitGTK hands the page a file-manager drag as text/uri-list with no
+  // "Files", so it looks like a browser link. Only the drop can read the list,
+  // and WebKit hides file: URLs from it: the type is listed but getData gives
+  // "" (a browser link gives its URL). So an empty or all-file: list is a file
+  // drop. Measured 2026-12-23, XDND from a uri-list source under XWayland.
+  let ownDrag = false;
+  const ownDragEnd = () => { ownDrag = false; };
+  window.addEventListener('dragstart', () => {
+    ownDrag = true;
+    // dragend never comes if the dragged element was removed; the mouse only
+    // moves again once the drag is over
+    window.addEventListener('mousemove', ownDragEnd, { capture: true, once: true });
+  }, true);
+  window.addEventListener('dragend', ownDragEnd, true);
+  const onlyFileUris = (dt) => {
+    let lines;
+    try { lines = dt.getData('text/uri-list').split(/\r?\n/); } catch { return false; }
+    lines = lines.map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    return lines.every((l) => /^file:/i.test(l));
+  };
+  const guardDrop = (e) => {
+    if (e.defaultPrevented || ownDrag || !e.dataTransfer) return;
+    const types = Array.from(e.dataTransfer.types);
+    const el = e.composedPath()[0];
+    const field = el instanceof Element ? el : el && el.parentElement;
+    if (types.includes('Files')) {
+      if (field && field.matches('input[type=file]:enabled')) return;
+    } else if (types.includes('text/uri-list')) {
+      if (field && (field.isContentEditable || field.matches('input, textarea'))
+          && !(e.type === 'drop' && onlyFileUris(e.dataTransfer))) return;
+    } else return;
+    e.preventDefault();
+  };
+  window.addEventListener('dragover', guardDrop);
+  window.addEventListener('drop', guardDrop);
+
   // Resize grips for frameless windows. An undecorated window has no WM resize
   // border and the WebView covers the whole surface, so without these a
   // frameless app simply cannot be resized. Eight thin strips around the edge,
