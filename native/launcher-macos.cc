@@ -10122,10 +10122,39 @@ static void apply_webview_prefs(WKWebViewConfiguration *cfg) {
 
 // -----------------------------------------------------------------------------
 
+static void remove_sock_dir() {
+  if (g_sock_dir.empty()) return;
+  unlink((g_sock_dir + "/app.sock").c_str());
+  rmdir(g_sock_dir.c_str());
+}
+
+// Bundle mode: a backend that dies before attaching (a throw while the app's
+// modules load) never shows up as an EOF, and accept() would wait on a dead
+// window forever. Once attached, the read loop's EOF ends the app instead.
+// Exits from here rather than through do_terminate: this can land before
+// [NSApp run] is going, when a stop: would be lost, and nothing needs saving.
+static void watch_backend_start(pid_t pid) {
+  int st = 0;
+  pid_t r;
+  while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+  if (r != pid || g_sock.load() >= 0) return;
+  if (WIFSIGNALED(st))
+    std::fprintf(stderr, "launcher: the backend was killed by signal %d while starting; quitting\n",
+                 WTERMSIG(st));
+  else
+    std::fprintf(stderr, "launcher: the backend exited (code %d) while starting; quitting\n",
+                 WEXITSTATUS(st));
+  std::fflush(nullptr);
+  remove_sock_dir();
+  _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 1);
+}
+
 static void sock_read_loop() {
   // Bundle mode: wait for our spawned backend to attach, verifying peer UID
   // and PID so no other local process can race the socket and control the app.
   if (g_listen_fd >= 0) {
+    if (g_backend_pid > 0)
+      std::thread(watch_backend_start, g_backend_pid).detach();
     int fd = -1;
     for (;;) {
       int cfd = accept(g_listen_fd, nullptr, nullptr);
@@ -11718,10 +11747,7 @@ int main(int argc, char *argv[]) {
 
   [NSApp run];
   if (g_w) webview_destroy(g_w);
-  if (!g_sock_dir.empty()) {
-    unlink((g_sock_dir + "/app.sock").c_str());
-    rmdir(g_sock_dir.c_str());
-  }
+  remove_sock_dir();
   // The socket thread may still be blocked in read; exit hard.
   _exit(0);
 }

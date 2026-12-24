@@ -14,6 +14,9 @@ https://tinyjs.app/changelog.
   launcher's messages and programs that inherit the app's output; Windows
   catches less. Off by default, and `tinyjs dev` still prints to the
   terminal. See [logging](https://tinyjs.app/docs/logging).
+- **Fix (macOS): a built app whose backend fails while it loads now quits.**
+  The launcher kept waiting for it, leaving a window that did nothing. Linux
+  and Windows never opened one.
 
 ## 0.83.3 — 2026-12-23
 

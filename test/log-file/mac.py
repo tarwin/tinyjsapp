@@ -7,7 +7,7 @@ Builds an app in a temp folder and runs the .app (whose launcher opens the
 log) and the bare binary (which opens it itself), with crashes at load and in
 a timer, with a portable folder, over the size cap, and with the option off.
 """
-import json, os, plistlib, shutil, subprocess, sys, tempfile, time
+import json, os, plistlib, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,16 +46,6 @@ def run(exe, **env):
                        text=True, timeout=40, env={**os.environ, **env})
     return p.returncode, p.stdout
 
-def run_until(exe, log, word, **env):
-    """For a crash at load: the launcher stays up when tjs dies before connecting."""
-    p = subprocess.Popen([str(exe)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, env={**os.environ, **env})
-    end = time.time() + 15
-    while time.time() < end and not (log.exists() and word in log.read_text()):
-        time.sleep(0.1)
-    time.sleep(0.5)
-    p.terminate(); p.wait()
-
 def build(proj, **cfg):
     (proj / 'tinyjs.json').write_text(json.dumps({'name': 'logtest', 'title': TITLE, 'id': ID,
                                                   'version': '1.0.0', 'size': '240x140', **cfg}))
@@ -85,7 +75,8 @@ try:
     check('.app: private', log.stat().st_mode & 0o777 == 0o600)
     check('.app: inherited TINYJS_LOG_FILE ignored', not (tmp / 'evil.log').exists())
 
-    fresh(); run_until(exe, log, 'load boom', CRASH='load'); text = log.read_text()
+    fresh(); code, _ = run(exe, CRASH='load'); text = log.read_text()
+    check('.app: load crash quits', code != 0 and 'while starting; quitting' in text, f'{code} {text}')
     check('.app: load crash', text.count('load boom') == 1 and '    at ' in text, text)
     fresh(); run(exe, CRASH='timer'); text = log.read_text()
     check('.app: timer crash', text.count('timer boom') == 1 and '    at ' in text, text)
