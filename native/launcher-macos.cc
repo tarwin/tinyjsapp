@@ -11152,6 +11152,41 @@ static std::string portable_setup(NSBundle *mb) {
   return dir;
 }
 
+// tinyjs.json "logFile" (TinyjsLogFile = a file name, #134): send our stdout
+// and stderr to that file in the app's logs folder. The backend is spawned
+// with no file actions, so it inherits both; runtime/log.js trims the file,
+// which O_APPEND makes safe. The folder must match logsDir in bridge.js.
+// Returns the path, or "" when off or when it can't be opened.
+static std::string log_setup(NSBundle *mb, const std::string &portable) {
+  NSString *name = [mb objectForInfoDictionaryKey:@"TinyjsLogFile"];
+  if (![name isKindOfClass:[NSString class]] || !name.length ||
+      [name rangeOfString:@"/"].location != NSNotFound)
+    return "";
+  const char *home = getenv("HOME");
+  std::string dir =
+      !portable.empty()
+          ? portable + "/Logs"
+          : std::string(home && *home ? home : [NSHomeDirectory() UTF8String]) +
+                "/Library/Logs/" + [[mb bundleIdentifier] UTF8String];
+  [[NSFileManager defaultManager] createDirectoryAtPath:ns(dir)
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+  std::string path = dir + "/" + [name fileSystemRepresentation];
+  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    std::fprintf(stderr, "launcher: \"logFile\" can't open %s: %s\n", path.c_str(),
+                 std::strerror(errno));
+    return "";
+  }
+  fchmod(fd, 0600);
+  std::fflush(stdout);
+  bool ok = dup2(fd, STDOUT_FILENO) >= 0 && dup2(fd, STDERR_FILENO) >= 0;
+  close(fd);
+  std::setvbuf(stdout, nullptr, _IOLBF, 0); // a file would be block buffered
+  return ok ? path : "";
+}
+
 static bool bundle_mode_setup(std::string &target, std::string &title,
                               std::string &size_s, std::string &version) {
   NSBundle *mb = [NSBundle mainBundle];
@@ -11235,6 +11270,9 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   std::string portable = portable_setup(mb);
   if (!portable.empty())
     setenv("TINYJS_PORTABLE_DIR", portable.c_str(), 1);
+  std::string log_path = log_setup(mb, portable);
+  if (!log_path.empty())
+    setenv("TINYJS_LOG_FILE", log_path.c_str(), 1);
   std::string exe = [[mb executablePath] UTF8String];
   std::string exe_dir = exe.substr(0, exe.find_last_of('/'));
   std::string tjs = exe_dir + "/tjs";
@@ -11246,6 +11284,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
                        const_cast<char *const *>(sargv), environ);
   unsetenv("TINYJS_SOCKET");
   unsetenv("TINYJS_PORTABLE_DIR");
+  unsetenv("TINYJS_LOG_FILE");
   if (rc != 0) {
     if (rc == EBADARCH) {
       show_arch_unsupported_alert();

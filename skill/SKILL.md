@@ -103,6 +103,8 @@ tinyjs.json          { name, title, size, id, version, icon?,
                                             // data/ by the exe, "<title> Data"/ by
                                             // the .app or the Linux app folder,
                                             // IF that folder exists
+                       logFile?: true | "my.log",  // built apps: backend output and
+                                            // uncaught errors → app.log in paths().logs
                        permissions?: { microphone?: "why", camera?: "why",
                                        speechRecognition?: "why" },
                        chrome?: { frame, windowControls, windowControlsPos,

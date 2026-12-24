@@ -219,6 +219,8 @@ myapp/
                          #   Ctrl+F find, Ctrl+R reload…; default suppressed, Windows only),
                          #   portable? (true or a folder name: if that folder exists beside a built
                          #   app, its data lives there, not in the user's profile),
+                         #   logFile? (true or a file name: a built app's backend output goes to
+                         #   app.log in app.paths().logs),
                          #   activation? ("regular" default | "accessory" = menu-bar agent: no Dock, starts hidden),
                          #   mainWindow? (false = no main window/WebView at all — tray agents),
                          #   macos?/windows?/linux? (merged on top for that OS),

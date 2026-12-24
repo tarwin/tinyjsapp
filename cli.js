@@ -1347,6 +1347,17 @@ function validatePortable(cfg) {
   }
 }
 
+// "logFile": true | "<name>": a file in the app's own logs folder, so a name
+// only. The rotated copy goes beside it (log.js).
+function validateLogFile(cfg) {
+  const v = cfg.logFile;
+  if (v == null || typeof v === 'boolean') { cfg.logFile = v ? 'app.log' : null; return; }
+  if (typeof v !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9 ._-]{0,63}$/.test(v) || /[. ]$/.test(v) ||
+      /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(v)) {
+    fail('tinyjs.json "logFile" must be true, false or a plain file name like "app.log" (got ' + JSON.stringify(v) + ')');
+  }
+}
+
 async function loadConfig() {
   if (!(await exists('tinyjs.json'))) {
     fail('no tinyjs.json here — run this from a tinyjs project (or `tinyjs new <dir>` to create one)');
@@ -1391,6 +1402,7 @@ async function loadConfig() {
     fail('tinyjs.json "pageOrigin" must be "file" or "app" (got ' + JSON.stringify(cfg.pageOrigin) + ')');
   }
   validatePortable(cfg);
+  validateLogFile(cfg);
   if (cfg.mainWindow === false && cfg.url) fail('tinyjs.json "url" needs a main window to load into — drop "mainWindow": false');
   cfg.resources = await validateResources(cfg.resources);
   // The app icon: "icon" if set, else assets/icon.png, else icon.png at the
@@ -1492,6 +1504,7 @@ async function generateBuild(cfg, dev = false) {
     enc.encode(JSON.stringify({ version: 0, build: {}, main: 'entry.js' })));
   await tjs.writeFile(B + '/bridge.js', await tjs.readFile(TOOL_DIR + 'runtime/bridge.js'));
   await tjs.writeFile(B + '/update.js', await tjs.readFile(TOOL_DIR + 'runtime/update.js'));
+  await tjs.writeFile(B + '/log.js', await tjs.readFile(TOOL_DIR + 'runtime/log.js'));
   await tjs.writeFile(B + '/update-signing.js', await tjs.readFile(TOOL_DIR + 'runtime/update-signing.js'));
 
   // Backend: TypeScript (or any entry, with npm packages) bundles via esbuild;
@@ -1626,8 +1639,19 @@ try {
       : bundled('EXECUTABLES', '/executables', '/Contents/Helpers'),
   ].filter(Boolean).join('\n');
 
+  // With a log, the app's modules load only once it is open. import(), since
+  // a static import would run them before (or, with a top-level await in
+  // log.js, alongside) anything here. Built apps only.
+  const appSrc = JSON.stringify('./src/' + entryName);
+  const logFile = dev ? null : cfg.logFile;
+  const loadApp = !logFile ? `import * as appMod from ${appSrc};` : `import { startLog } from './log.js';
+
+const LOG = await startLog(${JSON.stringify({ file: logFile, id: cfg.id, title: cfg.title,
+    version: cfg.version || '0.0.0', tinyjsVersion: await toolVersion(), portable: cfg.portable ?? false })});
+const appMod = await import(${appSrc});`;
+
   let entry = `import { createApp } from './bridge.js';
-import * as appMod from ${JSON.stringify('./src/' + entryName)};
+${loadApp}
 
 ${frontendResolver}
 ${resourceResolver}
@@ -1689,7 +1713,7 @@ const app = await createApp({
   rememberWindows: ${JSON.stringify(cfg.rememberWindows ?? false)},
   embedHosts: ${JSON.stringify(cfg.embedHosts ?? null)},
   pageOrigin: ${JSON.stringify(cfg.pageOrigin ?? 'file')},
-  portable: ${JSON.stringify(cfg.portable ?? false)},
+  portable: ${JSON.stringify(cfg.portable ?? false)},${logFile ? '\n  logWrite: LOG.write,' : ''}
 });
 if (appMod.init) appMod.init(app);
 `;
@@ -3151,6 +3175,11 @@ async function cmdBuild() {
     const folder = cfg.portable === true ? cfg.title + ' Data' : cfg.portable.replace(/\\/g, '/');
     extraKeys += `
   <key>TinyjsPortable</key>      <string>${escXml(folder)}</string>`;
+  }
+  if (cfg.logFile) {
+    // The launcher opens the log: it starts first, and tjs inherits its stdio.
+    extraKeys += `
+  <key>TinyjsLogFile</key>       <string>${escXml(cfg.logFile)}</string>`;
   }
   if (cfg.popups) {
     // "popups": external | window | deny (window.open / target=_blank).

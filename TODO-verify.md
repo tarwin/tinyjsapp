@@ -7031,3 +7031,21 @@ the file drops.
   in any field, dev and built, and with `"portable"` on; `data`, `cache` and `logs`
   still exist after the call, and a sampler sound loads from `resources + '/x.wav'`.
   The conversion itself is covered by `test/app-paths/check.js` on every OS.
+
+## "logFile" (#134, branch feat/log-file)
+
+`test/log-file/check.js` (headless, every OS) covers what lands in the file for a
+normal run, a throw in a timer, an unhandled rejection and a failed module load,
+plus rotation. Below is what only a real built app shows.
+
+- [x] **macOS** (2026-12-23, macOS 27.2, arm64, ad-hoc signed): `test/log-file/mac.py`
+  — the `.app` and the bare binary, load and timer crashes, portable folder, the 5 MB
+  cap, a named file, and the option off. Not tried: a notarized build.
+- [ ] **Linux** — a built app started from the app menu: `~/.local/state/<id>/app.log`
+  gets the start line, `console.log`, a `tiny.log` from the page, launcher messages, and
+  a timer crash. Also with `"portable"` on, and a second launch while it's running (the
+  first copy keeps logging).
+- [ ] **Windows** — the same from a double-clicked exe (no std handles):
+  `%LOCALAPPDATA%\<id>\Logs\app.log`, including the launcher's stderr, which goes
+  through a pipe there. Check that the app still quits cleanly and that a second launch
+  hands over.
