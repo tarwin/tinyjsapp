@@ -7000,11 +7000,30 @@ the file drops.
     contenteditable all cancelled with `onDrop` firing; https link and plain text
     still drop into fields; nothing navigates (main navigated). `<input type=file>`
     got no file on either build — maybe the rig; a real Nautilus drag decides.
-- [ ] **Windows** — also check the picture on an iframe.
+- [x] **Windows** (2026-12-23, Windows 11 arm64, x64 launcher, `tinyjs dev`), by
+  hand from Explorer: a picture on the empty area, textarea, file input,
+  contenteditable and iframe: the app stays and `onDrop` fires every time (the
+  iframe too); no path typed into the textarea or contenteditable; the file
+  input gets the picture. Selected text drags into a
+  textarea. A picture/link dragged from Edge doesn't navigate.
+  Re-run over CDP after 778fdef (tiny.js treats an empty/all-`file:` uri-list as
+  files): the same results on every case above; https links still drop into a textarea.
+  Earlier, page side over CDP `Input.dispatchDragEvent` (2026-12-23, Windows 11 arm64, x64
+  launcher, `tinyjs dev`): file on empty area / textarea / contenteditable → no
+  navigation, nothing typed, `onDrop` fires; on `<input type=file>` → file chosen +
+  `onDrop`; plain text and an external link drop into a textarea; an in-page
+  selection drag lands in a textarea (all cancelled on main). File on an iframe:
+  nothing happens, and `onDrop` does NOT fire (a real drag does). Not enough alone:
+  with tiny.js's guard bypassed, the CDP drop doesn't open the file over the app
+  either, so this rig can't show the guard is what stops it.
 
 ## app.paths() all backslashes (#132, branch fix/file-drop-navigation)
 
-- [ ] **Windows** — `await tiny.app.paths()` and `(await app.paths())` have no `/`
+- [x] **Windows** (2026-12-23, Windows 11 arm64, x64 launcher; dev, built, built
+  with `"portable"` + `dist\data`): page, backend and backend `toJSON` all
+  backslash-only; data/cache/logs exist; the sampler loads `resources + '/x.wav'`
+  from both page and backend.
+  `await tiny.app.paths()` and `(await app.paths())` have no `/`
   in any field, dev and built, and with `"portable"` on; `data`, `cache` and `logs`
   still exist after the call, and a sampler sound loads from `resources + '/x.wav'`.
   The conversion itself is covered by `test/app-paths/check.js` on every OS.
