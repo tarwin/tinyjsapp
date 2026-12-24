@@ -6982,7 +6982,14 @@ the file drops.
   without tiny.js. Without: the picture and a link navigate, the textarea gets the
   path. With: none do. The drag is synthetic and the launcher isn't involved.
 - [ ] **macOS, by hand** — a real Finder drag onto a running app, with `onDrop`.
-- [ ] **Linux** — also drop on a contenteditable.
+- [x] **Linux** — also drop on a contenteditable. *(2026-12-23, Ubuntu 24.04 arm64,
+  GNOME Wayland, native Wayland launcher, by hand: a picture dragged from Nautilus
+  onto the empty page, a textarea and a contenteditable — app stays, nothing typed,
+  `onDrop` fires; selected text dragged into the textarea lands.)* NOT fixed:
+  `<input type=file>` gets no file from a Nautilus drop — it didn't on main either
+  (main navigated instead), because WebKitGTK gives the page no `Files`. Whether
+  that's WebKitGTK or the launcher's drag-dest handling (launcher-linux.cc
+  `on_drag_drop`) is unknown — follow-up.
   - Rig run 2026-12-23 (Ubuntu 24.04 arm64, XWayland via `GDK_BACKEND=x11`): XDND
     from a GTK3 source offering only `text/uri-list` (as Nautilus does), pointer
     driven with XTest, branch vs main. WebKitGTK gives the page such a drop as
