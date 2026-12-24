@@ -6981,7 +6981,11 @@ the file drops.
   cases against a real WKWebView through its dragging methods, each with and
   without tiny.js. Without: the picture and a link navigate, the textarea gets the
   path. With: none do. The drag is synthetic and the launcher isn't involved.
-- [ ] **macOS, by hand** — a real Finder drag onto a running app, with `onDrop`.
+- [x] **macOS, by hand** (2026-12-23, macOS 27.2, `tinyjs dev`, launcher rebuilt from
+  658454f): a picture from Finder on the empty area, textarea and contenteditable —
+  app stays, nothing typed; on `<input type=file>` it's chosen; `onDrop` fires once
+  for each of the four. Selected text lands in the textarea and the contenteditable;
+  a link dragged from a browser doesn't navigate.
 - [x] **Linux** — also drop on a contenteditable. *(2026-12-23, Ubuntu 24.04 arm64,
   GNOME Wayland, native Wayland launcher, by hand: a picture dragged from Nautilus
   onto the empty page, a textarea and a contenteditable — app stays, nothing typed,

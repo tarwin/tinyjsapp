@@ -14,6 +14,8 @@ https://tinyjs.app/changelog.
   in from a browser. `tiny.win.onDrop`, the page's own drop handlers,
   `<input type="file">` and dragging text work as before. An app that relied
   on a dropped picture taking over the window should show it from `onDrop`.
+  Still open on Linux: a file dropped on `<input type="file">` isn't chosen
+  (before, it opened over the app); `onDrop` gets its path.
 - **Fix (Windows): text can be dragged into text fields, and files dropped
   on `<input type="file">`.** The Windows launcher cancelled every drop the
   page didn't handle; it now follows the same rules as the other two.
