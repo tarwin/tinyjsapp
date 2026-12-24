@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.83.3 — 2026-12-23
 
 - **Fix (macOS, Linux): dropping a file on a window no longer replaces the
   app with it** ([#133](https://github.com/tarwin/tinyjsapp/issues/133)). A
