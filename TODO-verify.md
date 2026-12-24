@@ -6983,6 +6983,16 @@ the file drops.
   path. With: none do. The drag is synthetic and the launcher isn't involved.
 - [ ] **macOS, by hand** — a real Finder drag onto a running app, with `onDrop`.
 - [ ] **Linux** — also drop on a contenteditable.
+  - Rig run 2026-12-23 (Ubuntu 24.04 arm64, XWayland via `GDK_BACKEND=x11`): XDND
+    from a GTK3 source offering only `text/uri-list` (as Nautilus does), pointer
+    driven with XTest, branch vs main. WebKitGTK gives the page such a drop as
+    `text/uri-list` + `text/html` with NO `Files`, and `getData('text/uri-list')`
+    is `""` (file URLs hidden; a browser link gives its URL). The first cut let
+    the path through into textareas/contenteditables; tiny.js now treats an
+    empty/all-`file:` list at drop as files. After: empty page, textarea,
+    contenteditable all cancelled with `onDrop` firing; https link and plain text
+    still drop into fields; nothing navigates (main navigated). `<input type=file>`
+    got no file on either build — maybe the rig; a real Nautilus drag decides.
 - [ ] **Windows** — also check the picture on an iframe.
 
 ## app.paths() all backslashes (#132, branch fix/file-drop-navigation)

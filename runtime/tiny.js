@@ -1318,6 +1318,11 @@
   // page. A link or picture dragged in from a browser would navigate too, but
   // still drops into text fields. Windows: DROP_FORWARD_JS in launcher-win.cc
   // only forwards the paths and relies on this.
+  // WebKitGTK hands the page a file-manager drag as text/uri-list with no
+  // "Files", so it looks like a browser link. Only the drop can read the list,
+  // and WebKit hides file: URLs from it: the type is listed but getData gives
+  // "" (a browser link gives its URL). So an empty or all-file: list is a file
+  // drop. Measured 2026-12-23, XDND from a uri-list source under XWayland.
   let ownDrag = false;
   const ownDragEnd = () => { ownDrag = false; };
   window.addEventListener('dragstart', () => {
@@ -1327,6 +1332,12 @@
     window.addEventListener('mousemove', ownDragEnd, { capture: true, once: true });
   }, true);
   window.addEventListener('dragend', ownDragEnd, true);
+  const onlyFileUris = (dt) => {
+    let lines;
+    try { lines = dt.getData('text/uri-list').split(/\r?\n/); } catch { return false; }
+    lines = lines.map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    return lines.every((l) => /^file:/i.test(l));
+  };
   const guardDrop = (e) => {
     if (e.defaultPrevented || ownDrag || !e.dataTransfer) return;
     const types = Array.from(e.dataTransfer.types);
@@ -1335,7 +1346,8 @@
     if (types.includes('Files')) {
       if (field && field.matches('input[type=file]:enabled')) return;
     } else if (types.includes('text/uri-list')) {
-      if (field && (field.isContentEditable || field.matches('input, textarea'))) return;
+      if (field && (field.isContentEditable || field.matches('input, textarea'))
+          && !(e.type === 'drop' && onlyFileUris(e.dataTransfer))) return;
     } else return;
     e.preventDefault();
   };
