@@ -8,8 +8,9 @@ delimited lines over a Unix socket; `CMD@<winid>` targets a window, bare
 global app handle.
 
 Releases are git tags (`vX.Y.Z` on main); a tag push builds macOS + Windows
-+ linux-x86_64 + linux-arm64 in CI. Every branch push (not fork PRs — on
-purpose, see its header) runs .github/workflows/checks.yml: `test/run-headless.sh` on all three OSes plus
++ linux-x86_64 + linux-arm64 in CI. Every branch push except docs-only ones
+(see its `paths-ignore`; no fork PRs, on purpose, see its header) runs
+.github/workflows/checks.yml: `test/run-headless.sh` on all three OSes plus
 the macOS/Linux launcher builds through scripts/ci/verify-*.sh (shared with
 release.yml). A headless check joins CI with a `// ci: any` (or
 `macos,linux`, `windows`; args may follow) line in its first 15 lines. Update CHANGELOG.md before tagging
@@ -38,27 +39,28 @@ optionally-linked features before packaging; tjs needs gcc-12 + the
 Never "modernize" the runners or the cache key without re-reading those.
 App tarballs (amp etc.) are packaged separately in 22.04 containers —
 runbook in ../tinyjsapp-examples/CLAUDE.md. Linux burn-down + platform notes:
-TODO-linux.md. Native-filters-on-other-OSes plan: TODO-audio-filters.md.
+TODO-linux.md. `tiny.audio.filters` is native on Linux and macOS 14.2+, and
+deliberately off on Windows; the reasons are in TODO-audio-filters.md.
 Sampled-SFX mixer (`tiny.audio.sampler`, native on Linux / Web Audio
 elsewhere): TODO-audio-sampler.md — shipped 2026-07-31, verified on all
 three platforms same day (Linux instrumented, mac/win hand-tested;
 TODO-verify.md). PDF pagination + header/footer plan:
 TODO-pdf.md (macOS `printToPDF` emits ONE tall page today; Windows and
 Linux paginate).
-Multi-screen (#70 — Windows mixed-DPI coordinates are inconsistent today,
-screen-relative placement, stable screen ids, remembered placement):
-TODO-screens.md, planned 2026-10-19.
-Opening a window hidden (`win.open({ show: false })`, #102):
-TODO-win-open-hidden.md, planned 2026-11-01.
+Multi-screen (#70 — one DIP coordinate space on Windows, screen-relative
+placement, stable screen ids, `rememberWindows`): shipped; design notes in
+TODO-screens.md, open per-OS checks in TODO-verify.md.
+Opening a window hidden (`win.open({ show: false })`, #102): shipped in
+0.70.0; design notes in TODO-win-open-hidden.md.
 Background windows costing ~nothing (throttle / freeze / discard when
 hidden; WebView2 TrySuspend): TODO-background.md, planned 2026-12-17; parked after macOS measurements.
 Serving pages from `app://localhost/` instead of `file://` (#123,
 `"pageOrigin": "app"`, SPA fallback, security-sensitive trust paths):
-TODO-page-origin.md, planned 2026-11-30.
+shipped in 0.78.0; design notes in TODO-page-origin.md.
 Fast binary file I/O from the page (#128, `tiny.files`, PGlite/SQLite on
 disk; POSIX core native/tiny_files.h shared by macOS + Linux, Windows twin
-tiny_files_win.h — an op change lands in both): TODO-file-handles.md,
-branch feat/file-handles, all three platforms 2026-12-04.
+tiny_files_win.h — an op change lands in both): shipped in 0.80.0; design
+notes in TODO-file-handles.md.
 Site wrappers (a hosted third-party page as the app's main frame — JS
 dialogs, downloads, navigation policy, popups, find, and the tinyjs.json
 `"api"` capability gate): TODO-site-wrapper.md, shipped on all three
@@ -82,8 +84,9 @@ history 2026-07-25) — runbook in ../tinyjsapp-examples/CLAUDE.md.
 
 ## Linux specifics that cost real debugging — read before touching
 
-- `tinyjs dev` auto-rebuilds the launcher when launcher-linux.cc or
-  runtime/tiny.js is newer than the binary. Manual build: see setup.sh.
+- In a checkout, `tinyjs dev` and `tinyjs build` rebuild the launcher on every
+  OS when a source listed in `launcherStaleSources()` (cli.js) is newer than
+  the binary. Manual build: see setup.sh.
 - Web Audio reaching ctx.destination crackles under WebKitGTK (graph renders
   on a normal-priority thread; rtkit won't promote it). This is measured
   fact, not theory — don't retry latencyHint/buffering "fixes".
