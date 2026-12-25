@@ -2668,7 +2668,7 @@ async function launcherStaleSources() {
     ? ['native/launcher-win.cc', 'native/combo.h', 'native/tiny_files_win.h', 'runtime/tiny.js',
        'runtime/tiny-files.js', 'native/include/webview/detail/backends/win32_edge.hh']
     : IS_LINUX
-      ? ['native/launcher-linux.cc', 'native/combo.h', 'runtime/tiny.js', 'runtime/tiny-files.js']
+      ? ['native/launcher-linux.cc', 'native/combo.h', 'native/tiny_files.h', 'runtime/tiny.js', 'runtime/tiny-files.js']
       : ['native/launcher-macos.cc', 'native/combo.h', 'native/tiny_files.h', 'runtime/tiny.js', 'runtime/tiny-files.js'];
   const mtime = async (p) => {
     try { return (await tjs.stat(p)).mtim.getTime(); } catch { return null; }
