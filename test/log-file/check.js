@@ -9,6 +9,8 @@ const WIN = tjs.env.OS === 'Windows_NT';
 const here = (await tjs.realPath(tjs.args.at(-1))).replace(/[\\/][^\\/]*$/, '');
 const root = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-log-XXXXXX');
 const dec = new TextDecoder();
+// all backslashes on Windows: tjs resolves a script's imports wrongly from a mixed path
+const fixture = here + (WIN ? '\\fixture\\run.js' : '/fixture/run.js');
 const read = async (p) => dec.decode(await tjs.readFile(p));
 const count = (s, w) => s.split(w).length - 1;
 let fail = 0;
@@ -16,7 +18,7 @@ const check = (name, ok, detail = '') => { if (!ok) fail++; console.log(ok ? 'ok
 
 async function run(mode, what) {
   const dir = `${root}/${mode}-${what}/new/dir`;
-  const p = tjs.spawn([tjs.exePath, 'run', here + '/fixture/run.js', dir, mode, what],
+  const p = tjs.spawn([tjs.exePath, 'run', fixture, dir, mode, what],
                       { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
   const [out, err, st] = await Promise.all([p.stdout.text(), p.stderr.text(), p.wait()]);
   return { log: await read(dir + '/app.log').catch((e) => 'no log: ' + e + err), out, err, code: st.exit_status, dir };
@@ -48,7 +50,7 @@ check('missing: no throw', (await rotate(root + '/nope.log', 1)) === false);
 
 // a folder that can't be made: the app still starts, and says why
 await tjs.writeFile(root + '/file', new Uint8Array(0));
-const q = tjs.spawn([tjs.exePath, 'run', here + '/fixture/run.js', root + '/file/x', 'auto', 'plain'],
+const q = tjs.spawn([tjs.exePath, 'run', fixture, root + '/file/x', 'auto', 'plain'],
                     { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
 const [qo, qe] = await Promise.all([q.stdout.text(), q.stderr.text()]);
 check('unusable folder: runs, unlogged', qo.includes('out é') && qe.includes('"logFile" can\'t use'), qo + qe);

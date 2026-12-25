@@ -7045,7 +7045,10 @@ plus rotation. Below is what only a real built app shows.
   gets the start line, `console.log`, a `tiny.log` from the page, launcher messages, and
   a timer crash. Also with `"portable"` on, and a second launch while it's running (the
   first copy keeps logging).
-- [ ] **Windows** — the same from a double-clicked exe (no std handles):
-  `%LOCALAPPDATA%\<id>\Logs\app.log`, including the launcher's stderr, which goes
-  through a pipe there. Check that the app still quits cleanly and that a second launch
-  hands over.
+- [x] **Windows** (2026-12-25, Windows 11 arm64, x64 launcher): `test/log-file/win.py`
+  — a built exe started through `explorer.exe` (no std handles): console, `tiny.log` and
+  the launcher's stderr in `%LOCALAPPDATA%\<id>\Logs\app.log`; load, timer and rejection
+  crashes, no process left behind; a second launch hands over and rotates the file the
+  first copy has open, which keeps logging; closing the window quits and logs `onQuit`;
+  the 5 MB cap at start, portable folder, a named file, and the option off. Not tried:
+  an app installed from the zip/installer.
