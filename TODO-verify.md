@@ -7041,10 +7041,16 @@ plus rotation. Below is what only a real built app shows.
 - [x] **macOS** (2026-12-23, macOS 27.2, arm64, ad-hoc signed): `test/log-file/mac.py`
   — the `.app` and the bare binary, load and timer crashes, portable folder, the 5 MB
   cap, a named file, and the option off. Not tried: a notarized build.
-- [ ] **Linux** — a built app started from the app menu: `~/.local/state/<id>/app.log`
-  gets the start line, `console.log`, a `tiny.log` from the page, launcher messages, and
-  a timer crash. Also with `"portable"` on, and a second launch while it's running (the
-  first copy keeps logging).
+- [x] **Linux** (2026-12-25, Ubuntu 24.04 arm64, GNOME Wayland): `test/log-file/linux.py`
+  — a built app started from the systemd user manager, directly and through its own
+  `.desktop` entry (`gio launch`): start line, console, `tiny.log`, a child and the
+  launcher's stderr in `~/.local/state/<id>/app.log` (0600), nothing in the journal;
+  WebKit's processes have the log as stderr; load, timer and rejection crashes, no process
+  left behind; a second launch hands over and rotates the file the first copy has open,
+  which keeps logging; the 5 MB cap at start, portable folder, a named file, and the
+  option off. By hand: `GDK_BACKEND=x11`, `$XDG_STATE_HOME`, no display (logged), a logs
+  folder that can't be made (app runs, says so), `tinyjs dev` (terminal, no file). Not
+  tried: a click on the icon in GNOME's app grid, x86_64, a real X11 session.
 - [x] **Windows** (2026-12-25, Windows 11 arm64, x64 launcher): `test/log-file/win.py`
   — a built exe started through `explorer.exe` (no std handles): console, `tiny.log` and
   the launcher's stderr in `%LOCALAPPDATA%\<id>\Logs\app.log`; load, timer and rejection
