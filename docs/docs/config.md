@@ -245,6 +245,12 @@ Lets the app keep its data in a folder beside it instead of the user's profile. 
 
 Not everything moves with the folder. Logins may not survive a change of computer, [secrets](./secrets) never do, and on Windows and Linux a portable copy doesn't open `myapp://` links. Read [portable apps](./portable-apps) before you offer this to people.
 
+### `logFile` {#logFile}
+
+`true` or a file name · default: `false` · built apps
+
+Writes everything the backend prints, uncaught errors included, to `app.log` in the app's logs folder, or to the file you name. See [logging](./logging).
+
 ### `about` {#about}
 
 `"menu"` · macOS

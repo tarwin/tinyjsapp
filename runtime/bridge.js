@@ -1563,6 +1563,16 @@ function appDataDir(appId) {
   return tjs.homeDir + '/Library/Application Support/' + id;
 }
 
+// app.paths().logs, and where "logFile" writes (log.js, before createApp has
+// set portableDir). macOS: log_setup in launcher-macos.cc builds the same path.
+export function logsDir(appId, portable = portableDir) {
+  if (portable) return portable + '/Logs';
+  const id = appId || 'tinyjs-app';
+  if (IS_WIN) return (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + id + '/Logs';
+  if (IS_LINUX) return (tjs.env.XDG_STATE_HOME || tjs.homeDir + '/.local/state') + '/' + id;
+  return tjs.homeDir + '/Library/Logs/' + id;
+}
+
 // Only this user may read a portable app's folder, as with %APPDATA%: the
 // launcher checks whose it is and sets its permissions (private_dir in
 // launcher-win.cc). Returns why not, or null.
@@ -1815,7 +1825,7 @@ function withDeclaredSize(saved, declared) {
 }
 export const __screensForTest = { screenAtIn, screenForIn, matchScreenIn, layoutKey, placementFor, screenSnapshot, withDeclaredSize };
 
-export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null }) {
+export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null, logWrite = null }) {
   if (typeof mainWindow !== 'boolean') throw new Error('mainWindow must be a boolean');
   if (pageOrigin !== 'file' && pageOrigin !== 'app') throw new Error('pageOrigin must be "file" or "app"');
   if (!mainWindow && url) throw new Error('`url` needs a main window to load into — drop mainWindow: false');
@@ -2082,7 +2092,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // stdin stays explicit: a double-clicked Windows build has no std handles,
     // and txiki 26.11.0's spawn then throws UNKNOWN if all three streams are
     // inherited. The launcher never reads it, and it keeps stdout/stderr for dev.
-    const spawnOpts = { stdin: 'ignore', stderr: 'inherit', env: spawnEnv };
+    // logWrite ("logFile" on Windows): there's no stderr to inherit the log from.
+    const spawnOpts = { stdin: 'ignore', stderr: logWrite ? 'pipe' : 'inherit', env: spawnEnv };
     // macOS: a bare (non-bundled) binary takes its OS-facing app name — menu
     // bar, cmd-tab — from the executable's file name. In dev that reads
     // "launcher". Exec through a symlink named after the app instead, so the
@@ -2097,6 +2108,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       } catch { }                     // fall back to the plain launcher
     }
     proc = tjs.spawn([launcherExe, pagePath, sockPath, title, size, version], spawnOpts);
+    if (logWrite) (async () => {
+      const r = proc.stderr.getReader();
+      for (let c; !(c = await r.read()).done;) logWrite(c.value);
+    })().catch(() => {});
 
     cleanup = async () => {
       if (!IS_WIN) await tjs.remove(sockPath).catch(() => {}); // pipes aren't files
@@ -3534,8 +3549,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           data: appDataDir(id),
           cache: portableDir ? portableDir + '/Cache'
             : (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Cache',
-          logs: portableDir ? portableDir + '/Logs'
-            : (tjs.env.LOCALAPPDATA || tjs.homeDir + '/AppData/Local') + '/' + (id || 'tinyjs-app') + '/Logs',
+          logs: logsDir(id),
           temp: tjs.tmpDir,
           downloads: tjs.homeDir + '/Downloads',
           desktop: tjs.homeDir + '/Desktop',
@@ -3549,8 +3563,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           data: appDataDir(id),
           cache: portableDir ? portableDir + '/Cache'
             : (tjs.env.XDG_CACHE_HOME || tjs.homeDir + '/.cache') + '/' + (id || 'tinyjs-app'),
-          logs: portableDir ? portableDir + '/Logs'
-            : (tjs.env.XDG_STATE_HOME || tjs.homeDir + '/.local/state') + '/' + (id || 'tinyjs-app'),
+          logs: logsDir(id),
           temp: tjs.tmpDir,
           downloads: xdgDirs.DOWNLOAD,
           desktop: xdgDirs.DESKTOP,
@@ -3562,7 +3575,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           executables: executablesPath,
           data: appDataDir(id),
           cache: portableDir ? portableDir + '/Cache' : tjs.homeDir + '/Library/Caches/' + (id || 'tinyjs-app'),
-          logs: portableDir ? portableDir + '/Logs' : tjs.homeDir + '/Library/Logs/' + (id || 'tinyjs-app'),
+          logs: logsDir(id),
           temp: tjs.tmpDir,
           downloads: tjs.homeDir + '/Downloads',
           desktop: tjs.homeDir + '/Desktop',

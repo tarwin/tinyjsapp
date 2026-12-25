@@ -73,6 +73,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
       { text: 'site wrappers', link: '/docs/site-wrappers' },
       { text: 'deep links & files', link: '/docs/deep-links' },
       { text: 'portable apps', link: '/docs/portable-apps' },
+      { text: 'logging', link: '/docs/logging' },
       { text: 'auto-update', link: '/docs/auto-update' },
       { text: 'signed updates', link: '/docs/signed-updates' },
     ],

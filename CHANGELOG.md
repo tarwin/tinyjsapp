@@ -4,6 +4,20 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`"logFile"`: a built app can keep what its backend prints**
+  ([#134](https://github.com/tarwin/tinyjsapp/issues/134)). `true` writes
+  `console.*`, `tiny.log`, uncaught errors and failures while the backend
+  loads to `app.log` in `app.paths().logs`; a string names the file. It's
+  capped at 5 MB plus one older copy. On macOS and Linux it also catches the
+  launcher's messages and programs that inherit the app's output; Windows
+  catches less. Off by default, and `tinyjs dev` still prints to the
+  terminal. See [logging](https://tinyjs.app/docs/logging).
+- **Fix (macOS): a built app whose backend fails while it loads now quits.**
+  The launcher kept waiting for it, leaving a window that did nothing. Linux
+  and Windows never opened one.
+
 ## 0.83.3 — 2026-12-23
 
 - **Fix (macOS, Linux): dropping a file on a window no longer replaces the
