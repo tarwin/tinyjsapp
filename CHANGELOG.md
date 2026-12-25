@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.84.0 — 2026-12-25
 
 - **`"logFile"`: a built app can keep what its backend prints**
   ([#134](https://github.com/tarwin/tinyjsapp/issues/134)). `true` writes
