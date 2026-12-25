@@ -3,7 +3,8 @@
 Runtime + CLI for tiny native apps: txiki.js backend (`runtime/bridge.js`),
 webview client (`runtime/tiny.js`, compiled into each launcher via
 `native/gen-client.sh`), three native launchers. Wire protocol: newline-
-delimited lines over a Unix socket; `CMD@<winid>` targets a window, bare
+delimited lines over a Unix socket (a named pipe on Windows);
+`CMD@<winid>` targets a window, bare
 `CMD` means main — window-scoped ops must dispatch via `forWin(m)`, not the
 global app handle.
 
@@ -35,8 +36,10 @@ tjs and the launcher, and 24.04-built binaries refuse to load on Ubuntu
 22.04 / Debian 12 (shipped broken through v0.32.0). A verify step asserts
 the floor (GLIBC ≤ 2.35, GLIBCXX ≤ 3.4.30), the arch, and the
 optionally-linked features before packaging; tjs needs gcc-12 + the
-#pragma region strip in setup.sh (details in release.yml's comments).
-Never "modernize" the runners or the cache key without re-reading those.
+#pragma region strip in setup.sh (reasons in the comments of
+scripts/ci/linux-build-deps.sh and setup.sh). Never "modernize" the
+runners or the cache key without re-reading those and release.yml's
+comments.
 App tarballs (amp etc.) are packaged separately in 22.04 containers —
 runbook in ../tinyjsapp-examples/CLAUDE.md. Linux burn-down + platform notes:
 TODO-linux.md. `tiny.audio.filters` is native on Linux and macOS 14.2+, and
