@@ -7107,5 +7107,7 @@ also goes when the backend crashes, is SIGKILLed or calls `tjs.exit()` itself.
 - [ ] **macOS** — a built app whose `tiny.fetch` waits in curl: `app.quit()` and closing the
   window leave no `curl` process. A SIGKILLed or crashed backend still leaves it (no
   parent-death signal there).
-- [ ] **Windows** — `test/fetch/win.py` still all passed (curl already went with the app; now
-  the backend also kills it first).
+- [x] **Windows** (2026-12-26, Windows 11, b69f56e): `test/fetch/win.py`, a built app, all
+  passed: no curl.exe left after `app.quit()` or closing the window. A terminated backend
+  leaves none either (`launcher --run`'s job; a one-off variant of win.py, not in the repo).
+  check.js all ok, real hosts included, with curl run directly and through `launcher-win.exe --run`.
