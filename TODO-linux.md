@@ -413,6 +413,19 @@ Pause/Next/Previous/PlayPause all arrive as `media-key` events.
       ship it as `tjs-linux-<arch>.gz`, checksummed alongside the macOS and
       Windows assets.
 
+## Deadline: GitHub removes the ubuntu-22.04 runners on 2027-04-17
+
+[runner-images#14254](https://github.com/actions/runner-images/issues/14254),
+both CPUs. Jobs on those labels also fail on purpose on March 23 and 30 and
+April 6 and 13, 2027. release.yml (both Linux legs) and checks.yml use them, so
+after that date no Linux release can be built.
+
+The glibc floor still has to come from 22.04, so don't just move the label up.
+Keep the build image and change what hosts it: run the same steps in an
+`ubuntu:22.04` container on an `ubuntu-24.04` / `ubuntu-24.04-arm` runner. The
+floor check in `scripts/ci/verify-linux-binaries.sh` says whether it worked. Bump
+the tjs cache key in the same change. Not tried yet.
+
 ## Still open
 
 - [x] **Per-window menu bars — verified 2026-07-28, both sessions,** the same

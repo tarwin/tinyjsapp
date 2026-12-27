@@ -57,6 +57,9 @@ Opening a window hidden (`win.open({ show: false })`, #102): shipped in
 0.70.0; design notes in TODO-win-open-hidden.md.
 Background windows costing ~nothing (throttle / freeze / discard when
 hidden; WebView2 TrySuspend): TODO-background.md, planned 2026-12-17; parked after macOS measurements.
+What Tauri, Electron, Wails and others have that we don't, with a plan for
+each (installers, testing, error reports, PTY, phones): TODO-competitors.md,
+written 2026-12-27; the WebView2 message and docs/docs/ci.md came from it.
 Serving pages from `app://localhost/` instead of `file://` (#123,
 `"pageOrigin": "app"`, SPA fallback, security-sensitive trust paths):
 shipped in 0.78.0; design notes in TODO-page-origin.md.

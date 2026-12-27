@@ -8,6 +8,51 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## Windows: the "needs WebView2" message (2026-12-27)
+
+`report_webview2_missing()` in launcher-win.cc, plus a check in the vendored
+`loader.hh` that the runtime's DLL exists. Tried on Windows 11 ARM64 (26300)
+with an x64 mingw launcher. WebView2 was installed there, so "missing" was a
+launcher built to look for a runtime ID that doesn't exist, and "leftover" one
+built with a wrong DLL name.
+
+- [x] built app, missing: the box comes up in front. Close quits the app. Open
+  website opens Microsoft's download page and quits.
+- [x] leftover registry entry: the old launcher hung with no window for 20+
+  seconds, the new one shows the box.
+- [x] tray-only app opening two windows: one box, `onWindowClosed` for both,
+  the app keeps running.
+- [x] `tinyjs dev`: the message is printed, no box.
+- [x] WebView2 installed: main and tray apps open their windows as before.
+- [ ] a real PC without WebView2, and Windows 10.
+- [ ] the native arm64 launcher.
+- [ ] the second box, with the address, when the website can't be opened.
+
+## docs/docs/ci.md: the GitHub Actions workflow (2026-12-27)
+
+Run on GitHub the same day, in a private test repository, with tinyjs v0.84.1,
+a plain app, pinned update keys and no Apple secrets:
+
+- [x] the file parses as YAML and every bash step passes `bash -n`.
+- [x] `tinyjs publish --universal --dmg` on macOS, `publish` on Ubuntu 24.04
+  arm64 from a fresh v0.84.1 install, `publish` on Windows 11 from PowerShell.
+- [x] the merge step on five signed manifests: every sha256 matches its file.
+  After `--sign-manifest`, a 1.0.0 app with pinned keys sees 1.0.1. Without
+  signing again it refuses.
+- [x] the certificate commands with a throwaway certificate in a temporary
+  keychain, except `list-keychains`, `notarytool` and signing itself.
+- [x] all five runners build and the release job makes the draft: six archives
+  and one manifest. Every sha256 matches, the merged signature verifies, and
+  each build is for the right CPU. Jobs took 24 to 47 seconds.
+- [x] the signed-updates steps, on every runner (Git Bash on Windows too).
+- [x] a tag that doesn't match `version` fails and cancels the other builds.
+- [ ] opening the apps that run built.
+- [ ] an installed app updating from `releases/latest/download/manifest.json`
+  (needs a public repository).
+- [ ] an app with npm packages, and the "Run workflow" button.
+- [ ] a real Developer ID certificate: signing, `notarytool store-credentials`
+  into the temporary keychain, a stapled dmg.
+
 ## #130 — Windows: frameless windows keep `WS_CAPTION` (`feat/win-taskbar-animations`, 2026-12-17)
 
 Frameless used to mean "no `WS_CAPTION`"; it is now a flag
