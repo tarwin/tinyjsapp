@@ -15,7 +15,9 @@ https://tinyjs.app/changelog.
   named `tinyjs-fetch-*` in the system's temp folder and can be deleted.
 - **Fix: that `curl` no longer keeps running after the app quits** (macOS and
   Linux), waiting on a server that hasn't answered. On Linux it also goes when
-  the app crashes or is killed, if `setpriv` (util-linux) is installed.
+  the app crashes or is killed, if `setpriv` (util-linux) is installed. On
+  macOS a crash or a force quit can still leave it running until the server
+  answers or drops the connection.
 
 ## 0.84.0 — 2026-12-25
 

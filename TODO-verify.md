@@ -7079,7 +7079,7 @@ used a `tinyjs-fetch-*` temp dir that an exit before the response left behind.
 quotes, backslashes, an empty value and a 90 KB header arriving intact.
 
 - [x] **macOS** (2026-12-26, macOS 27.2, curl 8.7.1): check.js all ok, real hosts
-  included; the exit-while-waiting case fails on 0.84.0's bridge.js. Not tried: a built app.
+  included; the exit-while-waiting case fails on 0.84.0's bridge.js. A built app: next section.
 - [x] **Linux** (2026-12-26, Ubuntu 24.04 arm64, Wayland, curl 8.5.0): check.js all ok, real
   hosts included; the exit-while-waiting case fails on 0.84.0's bridge.js. A BUILT app started
   from the systemd user manager: a `tiny.fetch` with an `Authorization` header that falls back
@@ -7104,9 +7104,11 @@ also goes when the backend crashes, is SIGKILLed or calls `tjs.exit()` itself.
   left after `app.quit()`, `tiny.win.close()` or a SIGKILLed backend. With `--no-setpriv` the
   first two still pass and the SIGKILL leaves curl, as expected. check.js all ok, real hosts
   included; its new SIGKILL case fails without the change.
-- [ ] **macOS** — a built app whose `tiny.fetch` waits in curl: `app.quit()` and closing the
-  window leave no `curl` process. A SIGKILLed or crashed backend still leaves it (no
-  parent-death signal there).
+- [x] **macOS** (2026-12-26, macOS 27.2 arm64): `test/fetch/mac.py`, a built `.app` started
+  with `open`: the answer and headers arrive through curl; no curl and no temp files left
+  after `app.quit()` or closing the window. The same app with 0.84.0 leaves both, both ways.
+  A SIGKILLed backend leaves no files but its curl stays (no parent-death signal there),
+  until the server answers or drops it. check.js all ok, real hosts included.
 - [x] **Windows** (2026-12-26, Windows 11, b69f56e): `test/fetch/win.py`, a built app, all
   passed: no curl.exe left after `app.quit()` or closing the window. A terminated backend
   leaves none either (`launcher --run`'s job; a one-off variant of win.py, not in the repo).
