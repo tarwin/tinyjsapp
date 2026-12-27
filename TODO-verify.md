@@ -7080,10 +7080,32 @@ quotes, backslashes, an empty value and a 90 KB header arriving intact.
 
 - [x] **macOS** (2026-12-26, macOS 27.2, curl 8.7.1): check.js all ok, real hosts
   included; the exit-while-waiting case fails on 0.84.0's bridge.js. Not tried: a built app.
-- [ ] **Linux** — check.js all ok.
+- [x] **Linux** (2026-12-26, Ubuntu 24.04 arm64, Wayland, curl 8.5.0): check.js all ok, real
+  hosts included; the exit-while-waiting case fails on 0.84.0's bridge.js. A BUILT app started
+  from the systemd user manager: a `tiny.fetch` with an `Authorization` header that falls back
+  to curl gets its answer; `app.quit()`, `tiny.win.close()` and a SIGKILLed backend while curl
+  waits leave no `/tmp/tinyjs-fetch-*`. The same app with 0.84.0's bridge.js leaves `config`
+  and `headers` behind all three ways. `test/fetch/linux.py`. Not tried: x86_64.
+  curl itself outlived the app all three ways, on 0.84.0 too; fixed, next section.
 - [x] **Windows** (2026-12-26, Windows 11): check.js all ok, real hosts included, with curl
   run directly and through `launcher-win.exe --run`. A BUILT app started from Explorer, where
   curl.exe runs through `launcher.exe --run`: a `tiny.fetch` with an `Authorization` header
   that falls back to curl gets its answer; `app.quit()` and closing the window while curl
   waits leave no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash. The same app
   built with 0.84.0 leaves `config` and `headers` behind both ways. `test/fetch/win.py`.
+
+## curl fallback: curl goes with the app (2026-12-26)
+
+A curl waiting on a silent server outlived the app on Linux. `app.done` now kills any
+still running (every OS), and on Linux curl runs through `setpriv --pdeathsig TERM`, so it
+also goes when the backend crashes, is SIGKILLed or calls `tjs.exit()` itself.
+
+- [x] **Linux** (2026-12-26, Ubuntu 24.04 arm64): `test/fetch/linux.py`, a built app: no curl
+  left after `app.quit()`, `tiny.win.close()` or a SIGKILLed backend. With `--no-setpriv` the
+  first two still pass and the SIGKILL leaves curl, as expected. check.js all ok, real hosts
+  included; its new SIGKILL case fails without the change.
+- [ ] **macOS** — a built app whose `tiny.fetch` waits in curl: `app.quit()` and closing the
+  window leave no `curl` process. A SIGKILLed or crashed backend still leaves it (no
+  parent-death signal there).
+- [ ] **Windows** — `test/fetch/win.py` still all passed (curl already went with the app; now
+  the backend also kills it first).

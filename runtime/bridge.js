@@ -112,6 +112,18 @@ const CURL = IS_WIN
   : 'curl';
 let curlProbe = null;
 const haveCurl = () => (curlProbe ??= probeOk([CURL, '--version']));
+// A child outlives its parent on macOS and Linux, so a curl waiting on a silent
+// server would stay after the app, credentials in memory. app.done kills these on
+// every ordinary way out. A crash, a SIGKILL or a bare tjs.exit() runs nothing of
+// ours, so on Linux the kernel also signals curl when this process dies (setpriv is
+// util-linux; without it only app.done covers curl). On Windows `launcher --run`'s
+// job does that. macOS has no equivalent.
+const curls = new Set();
+const killCurls = () => { for (const p of curls) try { p.kill(); } catch {} };
+const DEATHSIG = ['setpriv', '--pdeathsig', 'TERM'];
+let deathsigProbe = null;
+const curlPrefix = async () => (IS_LINUX
+  && await (deathsigProbe ??= probeOk([...DEATHSIG, CURL, '--version'])) ? DEATHSIG : []);
 // More than any real server sends, and curl -i would otherwise have this buffer a
 // hostile server's endless "headers" without limit.
 const CURL_MAX_HEADERS = 512 * 1024;
@@ -161,7 +173,11 @@ async function curlFetch(url, { method, headers, signal }) {
   // hiddenArgv: curl.exe would otherwise flash a console window from a
   // GUI-subsystem app
   await readyHiddenArgv();
-  const p = tjs.spawn(hiddenArgv(args), { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+  const prefix = await curlPrefix();
+  const p = tjs.spawn(hiddenArgv([...prefix, ...args]), { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+  curls.add(p);
+  const ended = () => curls.delete(p);
+  p.wait().then(ended, ended);
   // Not awaited: a curl that dies early closes the pipe, and its exit is reported below.
   const stdin = p.stdin.getWriter();
   stdin.write(enc.encode(config.join('\n') + '\n')).then(() => stdin.close()).catch(() => {});
@@ -4981,6 +4997,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       ]);
       clearTimeout(timer);
     }
+    killCurls(); // after onQuit, which may still fetch
     return st;
   });
 

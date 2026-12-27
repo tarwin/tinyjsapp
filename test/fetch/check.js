@@ -69,7 +69,11 @@ function serve(info, other) {
     else if (path === '/stream') {
       await wr.write(enc.encode('HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\nconnection: close\r\n\r\n'));
       try { for (;;) { await wr.write(new Uint8Array(4096)); await new Promise((r) => setTimeout(r, 20)); } } catch {}
-    } else if (path === '/hold' || path === '/nativedrop/hold') return;
+    } else if (path === '/hold' || path === '/nativedrop/hold') {
+      while (await more()); // until the client goes
+      rec.gone = true;
+      return;
+    }
     else await reply('200 OK', '', `${line}|${body.length}`);
     await wr.close().catch(() => {});
   };
@@ -411,6 +415,20 @@ setTimeout(() => tjs.exit(0), 2500);
 `);
   return left || (reached() ? null : 'curl never got to the server');
 }, 15000);
+// Where the OS can tie curl to its parent (bridge.js, curlPrefix), no JS is needed.
+if (tjs.env.OS !== 'Windows_NT' && /linux/i.test(navigator.platform)) {
+  await check('a runtime that dies while curl waits takes curl with it', async () => {
+    const from = seen.length;
+    await leftBehind(`
+fetch('${A}/nativedrop/hold').catch(() => {});
+setTimeout(() => tjs.kill(tjs.pid, 'SIGKILL'), 2500);
+`);
+    const rec = seen.slice(from).find((r) => r.line.startsWith('GET /nativedrop/hold ') && !r.head.includes('pragma:'));
+    if (!rec) return 'curl never got to the server';
+    for (let i = 0; i < 40 && !rec.gone; i++) await new Promise((r) => setTimeout(r, 50));
+    return rec.gone ? null : 'curl is still connected';
+  }, 15000);
+}
 await check('POST is not sent a second time', async () => {
   const before = countOf('/dropall');
   const err = await fetch(A + '/dropall', { method: 'POST', body: 'x' }).then(() => null, (e) => e);
