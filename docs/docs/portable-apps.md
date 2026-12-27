@@ -131,7 +131,7 @@ A portable copy stays out of the way of an installed one:
 - It doesn't register [links or file types](./deep-links), since those would break when the folder moves. So `myapp://` links don't open a portable copy, **including sign-ins that return to the app through one**. If yours does that, offer another way to sign in, such as a code to paste.
 - It doesn't add a Start Menu shortcut at first run. Windows needs one to show [notifications](./notifications), so the first notification adds it if there isn't one already.
 
-The other computer needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it.
+The other computer needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it. Without it, the app says so and offers Microsoft's download page.
 
 ## macOS {#macos}
 

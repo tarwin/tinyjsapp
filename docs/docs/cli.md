@@ -101,7 +101,7 @@ tinyjs build --universal          # macOS: one app for both
 tinyjs build --cli                # also a command-line shim
 ```
 
-Builds the app for the OS you run it on into `dist/`, which is emptied first. A `frontend.build` command (Vite's build in the templates) runs first; its packages must be installed.
+Builds the app for the OS you run it on into `dist/`, which is emptied first. To build for the others without owning them, use [GitHub Actions](./ci). A `frontend.build` command (Vite's build in the templates) runs first; its packages must be installed.
 
 ::: tabs
 == macOS
@@ -115,6 +115,8 @@ Signing is ad-hoc unless `signIdentity` (or `TINYJS_SIGN_IDENTITY`) names a Deve
 - `dist/<name>.exe` — the app, with your icon.
 - `dist/launcher.exe`, `dist/resources/`, `dist/executables/` — ship the whole folder. The page is packed inside `<name>.exe`.
 - [Extras](./extras) are copied in beside them.
+
+The PC that runs the app needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it. Without it, the app says so and offers Microsoft's download page.
 
 If the build can't clear `dist/` because the app is still running, it says which file is in use — quit the app and build again.
 

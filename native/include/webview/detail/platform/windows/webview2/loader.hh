@@ -318,6 +318,12 @@ private:
     }
 
     auto client_dll_path = make_client_dll_path(ebwebview_value);
+    // tinyjs patch: a removed runtime can leave its registry entry behind.
+    // Without the DLL, creating an environment reports success and never
+    // calls back, so the app would wait forever with no window.
+    if (GetFileAttributesW(client_dll_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      return {};
+    }
     return {true, std::move(client_dll_path), std::move(client_version_string),
             webview2_runtime_type::installed};
   }

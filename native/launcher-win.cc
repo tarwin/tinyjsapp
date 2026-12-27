@@ -7918,6 +7918,56 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// -- WebView2 not installed --------------------------------------------------
+// Windows 11 includes the runtime, but some Windows 10 PCs don't have it. A
+// double-clicked app has no console, so stderr alone meant it just didn't
+// open. Built apps show a message box; dev keeps to the terminal, where a
+// modal box would also hang an unattended run.
+static const wchar_t *WEBVIEW2_DOWNLOAD_URL =
+    L"https://developer.microsoft.com/microsoft-edge/webview2/consumer/";
+
+static bool webview2_installed() {
+  static webview::detail::mswebview2::loader loader;
+  LPWSTR version = nullptr;
+  bool ok = SUCCEEDED(loader.get_available_browser_version_string(
+                nullptr, &version)) && version;
+  if (version)
+    CoTaskMemFree(version);
+  return ok;
+}
+
+// `then` is what to do once it's installed: the last words of the message.
+static void report_webview2_missing(const std::string &then) {
+  // One write: in dev the backend prints to the same terminal meanwhile.
+  std::fputs(("tinyjs: Microsoft Edge WebView2 isn't installed on this PC, so "
+              "no window can open.\ntinyjs: install it from " +
+              narrow(WEBVIEW2_DOWNLOAD_URL) + "\n").c_str(), stderr);
+  // One at a time: the box's own message loop still runs other win.open()s.
+  static bool showing = false;
+  if (app_exe_env().empty() || showing)
+    return;
+  showing = true;
+  std::wstring title = widen(g_app_name);
+  std::wstring text =
+      title +
+      L" needs Microsoft Edge WebView2, a free Windows component that isn't "
+      L"installed on this PC.\n\nInstall it from Microsoft's website, then " +
+      widen(then) + L".";
+  if (labelled_message_box(nullptr, text, title,
+                           MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND,
+                           "Open website", "Close") == IDOK &&
+      (INT_PTR)ShellExecuteW(nullptr, L"open", WEBVIEW2_DOWNLOAD_URL, nullptr,
+                             nullptr, SW_SHOWNORMAL) <= 32) {
+    // No browser to hand it to: leave the address where it can be copied from
+    // (Ctrl+C copies a message box's text).
+    MessageBoxW(nullptr,
+                (std::wstring(L"The website couldn't be opened. Its address is:"
+                              L"\n\n") + WEBVIEW2_DOWNLOAD_URL).c_str(),
+                title.c_str(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+  }
+  showing = false;
+}
+
 // -- the WebView2 environment named windows share ----------------------------
 // Normally every named window borrows the main webview's environment. A
 // windowless launcher has no main webview, so the first named window creates
@@ -8097,6 +8147,15 @@ static void do_winopen(webview_t, void *arg) {
     ShowWindow(ex->hwnd, SW_SHOW);
     SetForegroundWindow(ex->hwnd);
     delete wr;
+    return;
+  }
+  // With "mainWindow": false this is the first thing to need WebView2 (run()
+  // checks for everyone else). The app stays up: its tray works without. It
+  // hears the window close, so its own idea of what's open stays right.
+  if (g_windowless && !g_env && !webview2_installed()) {
+    pipe_write_line("WINCLOSED " + wr->id);
+    delete wr;
+    report_webview2_missing("try again");
     return;
   }
   ensure_secwin_class();
@@ -12037,6 +12096,20 @@ static int run(int argc, char **argv) {
           "tinyjs: the app code is likely fine; run from an interactive "
           "desktop session.\n");
       return 3;
+    }
+  }
+
+  // No WebView2 = no main window. Said before the pipe connect too: the bridge
+  // waits for us (no timeout) and then reports the exit. "mainWindow": false
+  // apps may never open a window, so they hear about it in do_winopen.
+  {
+    char v[4];
+    DWORD n = GetEnvironmentVariableA("TINYJS_NO_MAIN_WINDOW", v, sizeof(v));
+    bool windowless = n == 1 && v[0] == '1';
+    if (!windowless && !webview2_installed()) {
+      webview::detail::enable_dpi_awareness(); // or the box is stretched
+      report_webview2_missing("open " + g_app_name + " again");
+      return 4;
     }
   }
 

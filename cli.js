@@ -4029,7 +4029,7 @@ async function cmdDoctor() {
     }
     if (wv) ok('WebView2 Runtime ' + wv);
     else warn('WebView2 Runtime not found in the usual folders — if windows fail to open, ' +
-              'install the Microsoft Edge WebView2 Evergreen Runtime');
+              'install it from https://developer.microsoft.com/microsoft-edge/webview2/consumer/');
   } else if (IS_LINUX) {
     let ldCache = '';
     try { ldCache = dec.decode(await tjs.readFile('/etc/ld.so.cache')); } catch {}
