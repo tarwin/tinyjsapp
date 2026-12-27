@@ -7086,4 +7086,4 @@ quotes, backslashes, an empty value and a 90 KB header arriving intact.
   curl.exe runs through `launcher.exe --run`: a `tiny.fetch` with an `Authorization` header
   that falls back to curl gets its answer; `app.quit()` and closing the window while curl
   waits leave no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash. The same app
-  built with 0.84.0 leaves `config` and `headers` behind both ways.
+  built with 0.84.0 leaves `config` and `headers` behind both ways. `test/fetch/win.py`.
