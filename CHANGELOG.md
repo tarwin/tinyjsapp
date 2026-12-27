@@ -4,6 +4,18 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## 0.84.2 — 2026-12-27
+
+- **Fix (Windows): an app says so when the PC has no WebView2.** A built app
+  opened and closed again with nothing on screen, or waited forever if
+  WebView2 had been removed. It now shows a message with a button for
+  Microsoft's download page. `tinyjs dev` prints it instead. An app without a
+  main window says it when it opens one, and keeps running.
+- **Docs: [build in CI](https://tinyjs.app/docs/ci).** A GitHub Actions
+  workflow that builds an app for macOS, Windows and Linux, signs and
+  notarizes the Mac one, merges the update manifests and makes a draft
+  release.
+
 ## 0.84.1 — 2026-12-26
 
 - **Fix (security): quitting during a slow request no longer leaves its
