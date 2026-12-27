@@ -117,7 +117,12 @@ older installs read). Windows on ARM can run both installs.
 
 ## Linux — the glibc floor rule (learned the hard way)
 
-**Never package Linux tarballs on a newer distro than your support floor.**
+This is about binaries compiled on the build machine: a tinyjs SOURCE CHECKOUT
+(it compiles the launcher) and your own `executables/`. An installed tinyjs
+copies its released binaries (floor: glibc 2.35), so there `tinyjs publish` on
+Ubuntu 24.04 is fine.
+
+**Never package Linux tarballs from a checkout on a newer distro than your support floor.**
 The linker bakes the build machine's glibc symbol versions into the
 binaries; a tarball built on Ubuntu 24.04 demands GLIBC_2.38 and refuses to
 load on Ubuntu 22.04 / Debian 12 / Mint 21 with
@@ -155,6 +160,17 @@ the one-.app alternative (~6 MB bigger, needs the Command Line Tools for
 `lipo`; keeps the plain `<name>-<ver>` names). The bare `dist/<name>` is
 always host-CPU. Intel builds are Rosetta-tested; a check on real Intel
 hardware is still owed (tarwin/tinyjsapp TODO-verify.md).
+
+## Every OS from CI
+
+https://tinyjs.app/docs/ci has a complete `.github/workflows/release.yml`: five
+runners (`publish` on each), Mac signing + notarizing from secrets, the
+manifests merged with `jq`, a draft GitHub release. Start from it rather than
+writing one. With `update.publicKey`, every `publish` needs the private key AND
+the merged manifest must be signed again (`publish --sign-manifest`).
+
+Don't sign a Windows `<name>.exe` with signtool: the app is stored at the end
+of the file and a signature after it stops the app from starting.
 
 ## Auto-update — one manifest, three platforms
 

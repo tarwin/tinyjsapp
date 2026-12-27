@@ -74,6 +74,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
       { text: 'deep links & files', link: '/docs/deep-links' },
       { text: 'portable apps', link: '/docs/portable-apps' },
       { text: 'logging', link: '/docs/logging' },
+      { text: 'build in CI', link: '/docs/ci' },
       { text: 'auto-update', link: '/docs/auto-update' },
       { text: 'signed updates', link: '/docs/signed-updates' },
     ],

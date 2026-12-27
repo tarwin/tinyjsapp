@@ -60,7 +60,7 @@ A single string works for one key. The keys are built into the app.
 TINYJS_UPDATE_PRIVATE_KEY_FILE=/private/keys/update-private.der tinyjs publish --notes "Fixes the export bug"
 ```
 
-In PowerShell, set `$env:TINYJS_UPDATE_PRIVATE_KEY_FILE` first, then run `tinyjs publish`. The variable holds the file's path, not the key. In CI, point it at a secret file your CI provides.
+In PowerShell, set `$env:TINYJS_UPDATE_PRIVATE_KEY_FILE` first, then run `tinyjs publish`. The variable holds the file's path, not the key. In CI, point it at a secret file your CI provides ([GitHub Actions](./ci#signed-updates)).
 
 `publish` checks the key before it builds anything:
 

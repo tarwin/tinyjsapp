@@ -146,7 +146,7 @@ A plain `tinyjs publish` on a Mac builds only for that Mac's CPU and writes no `
 
 ### merging platforms by hand {#merging}
 
-`publish` adds to the manifest already in `dist/publish/` for a second Mac `--arch` or a second Windows CPU of the same version ([details](./cli#publish)). Builds made on different machines (Mac, Windows, Linux, and the two Linux CPUs) each write their own manifest; merge them into one before uploading: the top-level `url`/`sha256` and `mac` from the Mac, `win` from Windows, and each Linux arch into one `linux` block.
+`publish` adds to the manifest already in `dist/publish/` for a second Mac `--arch` or a second Windows CPU of the same version ([details](./cli#publish)). Builds made on different machines (Mac, Windows, Linux, and the two Linux CPUs) each write their own manifest; merge them into one before uploading: the top-level `url`/`sha256` and `mac` from the Mac, `win` from Windows, and each Linux arch into one `linux` block. The [GitHub Actions workflow](./ci) does this for you.
 
 When the platforms aren't on the same release, give the lagging entry its own `version`. Otherwise its apps compare against the top-level `version`, see an update, and install the build they already have, over and over:
 
