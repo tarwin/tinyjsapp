@@ -112,6 +112,18 @@ const CURL = IS_WIN
   : 'curl';
 let curlProbe = null;
 const haveCurl = () => (curlProbe ??= probeOk([CURL, '--version']));
+// A child outlives its parent on macOS and Linux, so a curl waiting on a silent
+// server would stay after the app, credentials in memory. app.done kills these on
+// every ordinary way out. A crash, a SIGKILL or a bare tjs.exit() runs nothing of
+// ours, so on Linux the kernel also signals curl when this process dies (setpriv is
+// util-linux; without it only app.done covers curl). On Windows `launcher --run`'s
+// job does that. macOS has no equivalent.
+const curls = new Set();
+const killCurls = () => { for (const p of curls) try { p.kill(); } catch {} };
+const DEATHSIG = ['setpriv', '--pdeathsig', 'TERM'];
+let deathsigProbe = null;
+const curlPrefix = async () => (IS_LINUX
+  && await (deathsigProbe ??= probeOk([...DEATHSIG, CURL, '--version'])) ? DEATHSIG : []);
 // More than any real server sends, and curl -i would otherwise have this buffer a
 // hostile server's endless "headers" without limit.
 const CURL_MAX_HEADERS = 512 * 1024;
@@ -136,17 +148,17 @@ async function curlFetch(url, { method, headers, signal }) {
   // or turn off TLS checks behind the rules here. --globoff keeps curl from
   // expanding [] and {} in a URL into other requests. --proto locks it to http(s).
   // --suppress-connect-headers keeps a CONNECT proxy's own reply out of -i's output,
-  // where it would be taken for the response. Needs curl 7.54, older than the 7.55
-  // required below.
+  // where it would be taken for the response. Needs curl 7.54 (2017; Windows 10
+  // 1803's curl.exe is 7.55.1).
   const args = [CURL, '-q', '--globoff', '-s', '-i', '--suppress-connect-headers',
     '--connect-timeout', '30', '--proto', '=http,https'];
   if (method === 'HEAD') args.push('--head');
-  // Headers and URL go through files in a 0700 temp dir, never argv: argv is
-  // readable by every local user via `ps`, and headers carry Authorization /
-  // Cookie (#27), and URLs can carry tokens. `headers` already passed new
-  // Headers(), which refuses CR/LF, and href has none. "Name;" is curl's spelling
-  // for sending a header empty. `-H @file` needs curl 7.55 (2017; Windows 10
-  // 1803's curl.exe is 7.55.1).
+  // Headers and URL go in as a config on curl's stdin. Never argv: every local
+  // user can read that via `ps`, and headers carry Authorization / Cookie (#27),
+  // and URLs can carry tokens. Never a file either: one is left behind when the
+  // app quits before the server answers. `headers` already passed new Headers(),
+  // which refuses CR/LF, and href has none, so a value can't start a config line
+  // of its own. "Name;" is curl's spelling for sending a header empty.
   const lines = [];
   let encoding = false;
   headers.forEach((v, k) => {
@@ -155,20 +167,20 @@ async function curlFetch(url, { method, headers, signal }) {
   });
   // curl won't decode what we don't tell the server to send
   if (!encoding) lines.push('accept-encoding: identity');
-  const ioDir = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-fetch-XXXXXX');
-  const dropIo = () => tjs.remove(ioDir, { recursive: true }).catch(() => {});
-  let p;
-  try {
-    const target = new URL(url).href.replace(/[\\"]/g, '\\$&');
-    await tjs.writeFile(ioDir + '/headers', enc.encode(lines.join('\n') + '\n'));
-    await tjs.writeFile(ioDir + '/config', enc.encode(`url = "${target}"\n`));
-    args.push('-H', '@' + ioDir + '/headers', '--config', ioDir + '/config');
-    // hiddenArgv: curl.exe would otherwise flash a console window from a
-    // GUI-subsystem app
-    await readyHiddenArgv();
-    p = tjs.spawn(hiddenArgv(args), { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' });
-  } catch (e) { await dropIo(); throw e; }
-  p.wait().then(dropIo, dropIo);
+  const quoted = (v) => '"' + v.replace(/[\\"]/g, '\\$&') + '"';
+  const config = [`url = ${quoted(new URL(url).href)}`, ...lines.map((l) => `header = ${quoted(l)}`)];
+  args.push('--config', '-');
+  // hiddenArgv: curl.exe would otherwise flash a console window from a
+  // GUI-subsystem app
+  await readyHiddenArgv();
+  const prefix = await curlPrefix();
+  const p = tjs.spawn(hiddenArgv([...prefix, ...args]), { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+  curls.add(p);
+  const ended = () => curls.delete(p);
+  p.wait().then(ended, ended);
+  // Not awaited: a curl that dies early closes the pipe, and its exit is reported below.
+  const stdin = p.stdin.getWriter();
+  stdin.write(enc.encode(config.join('\n') + '\n')).then(() => stdin.close()).catch(() => {});
   const kill = () => { try { p.kill(); } catch {} };
   // A server that accepts and never answers mustn't leave this pending for
   // good. Only until the headers: a stream has no end to time.
@@ -202,9 +214,6 @@ async function curlFetch(url, { method, headers, signal }) {
       const st = await p.wait();
       throw new TypeError('Network request failed (curl exit ' + (st.term_signal || st.exit_status) + ')');
     }
-    // curl has read both files by now, and they hold the caller's credentials.
-    // Awaited: a process that exits right after this must not leave them behind.
-    await dropIo();
     const out = [];
     for (const line of head.block.split(/\r?\n/).slice(1)) {
       const c = line.indexOf(':');
@@ -224,10 +233,8 @@ async function curlFetch(url, { method, headers, signal }) {
     Object.defineProperty(res, 'url', { get: () => url });
     return res;
   } catch (e) {
-    // a stream nobody will read would hold curl open for good. Awaited for the
-    // same reason as above: this is the failure path of the same files.
+    // a stream nobody will read would hold curl open for good
     kill();
-    await dropIo();
     throw e;
   } finally {
     clearTimeout(noHeaders);
@@ -4990,6 +4997,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       ]);
       clearTimeout(timer);
     }
+    killCurls(); // after onQuit, which may still fetch
     return st;
   });
 

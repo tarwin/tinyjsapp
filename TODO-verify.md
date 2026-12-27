@@ -6881,8 +6881,8 @@ build works and fetch still does without QUIC. It says nothing about the abort.
   server that has accepted and not answered, a process exit leaves the
   `tinyjs-fetch-*` dir, `authorization: Bearer ...` included: 5 of 5 in bare tjs, and a
   built app's `app.quit()` the same, though curl.exe itself goes. Nothing runs after
-  the exit to clean up. Passing headers and URL on curl's stdin (`--config -`) would mean
-  no file at all; not tried.
+  the exit to clean up. Not only Windows: 5 of 5 on macOS too (2026-12-26). Fixed by
+  passing headers and URL on curl's stdin; see "curl fallback: headers over stdin".
   **OPEN, runtime, slow or failing after a host advertises h3:** TODO-txiki.md. 4f4e8e2
   doesn't change it: google through bridge.js, median 2392 ms of 30.
 - [x] **Windows arm64** (2026-11-25, v0.75.2's native tjs, Windows 11 ARM64
@@ -7070,3 +7070,46 @@ plus rotation. Below is what only a real built app shows.
   first copy has open, which keeps logging; closing the window quits and logs `onQuit`;
   the 5 MB cap at start, portable folder, a named file, and the option off. Not tried:
   an app installed from the zip/installer.
+
+## curl fallback: headers over stdin, no temp files (2026-12-26)
+
+`curlFetch` (bridge.js) gives curl its headers and URL as `--config -` on stdin, where it
+used a `tinyjs-fetch-*` temp dir that an exit before the response left behind.
+`test/fetch/check.js` covers it on every OS under bare tjs: an exit while curl waits, and
+quotes, backslashes, an empty value and a 90 KB header arriving intact.
+
+- [x] **macOS** (2026-12-26, macOS 27.2, curl 8.7.1): check.js all ok, real hosts
+  included; the exit-while-waiting case fails on 0.84.0's bridge.js. A built app: next section.
+- [x] **Linux** (2026-12-26, Ubuntu 24.04 arm64, Wayland, curl 8.5.0): check.js all ok, real
+  hosts included; the exit-while-waiting case fails on 0.84.0's bridge.js. A BUILT app started
+  from the systemd user manager: a `tiny.fetch` with an `Authorization` header that falls back
+  to curl gets its answer; `app.quit()`, `tiny.win.close()` and a SIGKILLed backend while curl
+  waits leave no `/tmp/tinyjs-fetch-*`. The same app with 0.84.0's bridge.js leaves `config`
+  and `headers` behind all three ways. `test/fetch/linux.py`. Not tried: x86_64.
+  curl itself outlived the app all three ways, on 0.84.0 too; fixed, next section.
+- [x] **Windows** (2026-12-26, Windows 11): check.js all ok, real hosts included, with curl
+  run directly and through `launcher-win.exe --run`. A BUILT app started from Explorer, where
+  curl.exe runs through `launcher.exe --run`: a `tiny.fetch` with an `Authorization` header
+  that falls back to curl gets its answer; `app.quit()` and closing the window while curl
+  waits leave no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash. The same app
+  built with 0.84.0 leaves `config` and `headers` behind both ways. `test/fetch/win.py`.
+
+## curl fallback: curl goes with the app (2026-12-26)
+
+A curl waiting on a silent server outlived the app on Linux. `app.done` now kills any
+still running (every OS), and on Linux curl runs through `setpriv --pdeathsig TERM`, so it
+also goes when the backend crashes, is SIGKILLed or calls `tjs.exit()` itself.
+
+- [x] **Linux** (2026-12-26, Ubuntu 24.04 arm64): `test/fetch/linux.py`, a built app: no curl
+  left after `app.quit()`, `tiny.win.close()` or a SIGKILLed backend. With `--no-setpriv` the
+  first two still pass and the SIGKILL leaves curl, as expected. check.js all ok, real hosts
+  included; its new SIGKILL case fails without the change.
+- [x] **macOS** (2026-12-26, macOS 27.2 arm64): `test/fetch/mac.py`, a built `.app` started
+  with `open`: the answer and headers arrive through curl; no curl and no temp files left
+  after `app.quit()` or closing the window. The same app with 0.84.0 leaves both, both ways.
+  A SIGKILLed backend leaves no files but its curl stays (no parent-death signal there),
+  until the server answers or drops it. check.js all ok, real hosts included.
+- [x] **Windows** (2026-12-26, Windows 11, b69f56e): `test/fetch/win.py`, a built app, all
+  passed: no curl.exe left after `app.quit()` or closing the window. A terminated backend
+  leaves none either (`launcher --run`'s job; a one-off variant of win.py, not in the repo).
+  check.js all ok, real hosts included, with curl run directly and through `launcher-win.exe --run`.

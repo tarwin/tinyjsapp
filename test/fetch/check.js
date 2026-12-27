@@ -69,7 +69,11 @@ function serve(info, other) {
     else if (path === '/stream') {
       await wr.write(enc.encode('HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\nconnection: close\r\n\r\n'));
       try { for (;;) { await wr.write(new Uint8Array(4096)); await new Promise((r) => setTimeout(r, 20)); } } catch {}
-    } else if (path === '/hold') return;
+    } else if (path === '/hold' || path === '/nativedrop/hold') {
+      while (await more()); // until the client goes
+      rec.gone = true;
+      return;
+    }
     else await reply('200 OK', '', `${line}|${body.length}`);
     await wr.close().catch(() => {});
   };
@@ -319,6 +323,16 @@ await check('GET the runtime fails is answered by curl, headers kept', async () 
     || (last().head.includes('x-keep: 1') ? null : 'lost its header')
     || (last().head.includes('pragma:') ? 'the last attempt was not curl' : null);
 });
+await check('quotes, backslashes, empty and very long headers reach curl\'s request intact', async () => {
+  // Longer than a pipe holds, so curl gets it over several reads.
+  const long = 'z'.repeat(90000);
+  await (await fetch(A + '/nativedrop/ok?q="a\\b"', { headers: {
+    'x-q': 'a"b\\c\\\\d\\n', 'x-hash': '# not a comment', 'x-empty': '', 'x-long': long } })).text();
+  const h = last().head.split('\r\n');
+  for (const want of ['x-q: a"b\\c\\\\d\\n', 'x-hash: # not a comment', 'x-long: ' + long])
+    if (!h.includes(want)) return 'missing ' + want.slice(0, 40);
+  return h.some((l) => /^x-empty: *$/.test(l)) ? null : 'missing x-empty';
+});
 await check('HEAD falls back too', async () => {
   const r = await fetch(A + '/nativedrop/ok', { method: 'HEAD' });
   return expect(r.status, 200) || expect(last().line, 'HEAD /nativedrop/ok HTTP/1.1');
@@ -373,24 +387,48 @@ tjs.exit(0);
   return expect(last().line, 'GET /nativedrop/rc HTTP/1.1')
     || (last().head.includes('x-from-curlrc') ? 'read the file' : null);
 }, 15000);
-await check('both failing, then an exit at once, leaves no headers file behind', async () => {
+// The headers can hold a token, and nothing runs after an exit to clean up.
+async function leftBehind(script) {
   const tmp = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-fetch-leak-XXXXXX');
   const bridge = new URL('../../runtime/bridge.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
     .replace(/\//g, IS_WIN ? '\\' : '/');
-  await tjs.writeFile(tmp + '/l.js', enc.encode(`await import(${JSON.stringify(bridge)});
-await fetch('${A}/dropall', { headers: { authorization: 'Bearer x' } }).catch(() => {});
-tjs.exit(0);
-`));
+  await tjs.writeFile(tmp + '/l.js', enc.encode(`await import(${JSON.stringify(bridge)});\n${script}`));
   const p = tjs.spawn([tjs.exePath, 'run', tmp + '/l.js'], {
     env: { ...tjs.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
   });
   await p.wait();
   const left = [];
   const d = await tjs.readDir(tmp);
-  for await (const e of d) if (e.name.startsWith('tinyjs-fetch-')) left.push(e.name);
+  for await (const e of d) if (e.name !== 'l.js') left.push(e.name);
   await tjs.remove(tmp, { recursive: true }).catch(() => {});
   return left.length ? 'left ' + left : null;
+}
+await check('both failing, then an exit at once, leaves no file behind', () => leftBehind(`
+await fetch('${A}/dropall', { headers: { authorization: 'Bearer x' } }).catch(() => {});
+tjs.exit(0);
+`), 15000);
+await check('an exit while curl waits for an answer leaves no file behind', async () => {
+  const reached = () => seen.some((r) => r.line.startsWith('GET /nativedrop/hold ') && !r.head.includes('pragma:'));
+  const left = await leftBehind(`
+fetch('${A}/nativedrop/hold', { headers: { authorization: 'Bearer x' } }).catch(() => {});
+setTimeout(() => tjs.exit(0), 2500);
+`);
+  return left || (reached() ? null : 'curl never got to the server');
 }, 15000);
+// Where the OS can tie curl to its parent (bridge.js, curlPrefix), no JS is needed.
+if (tjs.env.OS !== 'Windows_NT' && /linux/i.test(navigator.platform)) {
+  await check('a runtime that dies while curl waits takes curl with it', async () => {
+    const from = seen.length;
+    await leftBehind(`
+fetch('${A}/nativedrop/hold').catch(() => {});
+setTimeout(() => tjs.kill(tjs.pid, 'SIGKILL'), 2500);
+`);
+    const rec = seen.slice(from).find((r) => r.line.startsWith('GET /nativedrop/hold ') && !r.head.includes('pragma:'));
+    if (!rec) return 'curl never got to the server';
+    for (let i = 0; i < 40 && !rec.gone; i++) await new Promise((r) => setTimeout(r, 50));
+    return rec.gone ? null : 'curl is still connected';
+  }, 15000);
+}
 await check('POST is not sent a second time', async () => {
   const before = countOf('/dropall');
   const err = await fetch(A + '/dropall', { method: 'POST', body: 'x' }).then(() => null, (e) => e);
