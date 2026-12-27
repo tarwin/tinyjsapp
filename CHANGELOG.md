@@ -4,6 +4,16 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Fix (security): quitting during a slow request no longer leaves its
+  headers in the temp folder.** A backend `fetch()` or `tiny.fetch` GET or
+  HEAD that the runtime can't make goes through the system `curl`, with its
+  headers and URL in temp files. An app that quit before the server answered
+  left them behind, any `Authorization` or `Cookie` included. They now go
+  over a pipe and are never written to disk. Folders already left behind are
+  named `tinyjs-fetch-*` in the system's temp folder and can be deleted.
+
 ## 0.84.0 — 2026-12-25
 
 - **`"logFile"`: a built app can keep what its backend prints**

@@ -6881,8 +6881,8 @@ build works and fetch still does without QUIC. It says nothing about the abort.
   server that has accepted and not answered, a process exit leaves the
   `tinyjs-fetch-*` dir, `authorization: Bearer ...` included: 5 of 5 in bare tjs, and a
   built app's `app.quit()` the same, though curl.exe itself goes. Nothing runs after
-  the exit to clean up. Passing headers and URL on curl's stdin (`--config -`) would mean
-  no file at all; not tried.
+  the exit to clean up. Not only Windows: 5 of 5 on macOS too (2026-12-26). Fixed by
+  passing headers and URL on curl's stdin; see "curl fallback: headers over stdin".
   **OPEN, runtime, slow or failing after a host advertises h3:** TODO-txiki.md. 4f4e8e2
   doesn't change it: google through bridge.js, median 2392 ms of 30.
 - [x] **Windows arm64** (2026-11-25, v0.75.2's native tjs, Windows 11 ARM64
@@ -7070,3 +7070,18 @@ plus rotation. Below is what only a real built app shows.
   first copy has open, which keeps logging; closing the window quits and logs `onQuit`;
   the 5 MB cap at start, portable folder, a named file, and the option off. Not tried:
   an app installed from the zip/installer.
+
+## curl fallback: headers over stdin, no temp files (2026-12-26)
+
+`curlFetch` (bridge.js) gives curl its headers and URL as `--config -` on stdin, where it
+used a `tinyjs-fetch-*` temp dir that an exit before the response left behind.
+`test/fetch/check.js` covers it on every OS under bare tjs: an exit while curl waits, and
+quotes, backslashes, an empty value and a 90 KB header arriving intact.
+
+- [x] **macOS** (2026-12-26, macOS 27.2, curl 8.7.1): check.js all ok, real hosts
+  included; the exit-while-waiting case fails on 0.84.0's bridge.js. Not tried: a built app.
+- [ ] **Linux** — check.js all ok.
+- [ ] **Windows** — check.js all ok, then a BUILT app, where curl.exe runs through
+  `launcher.exe --run` and has to get stdin through it: a `tiny.fetch` with an
+  `Authorization` header that falls back to curl gets its answer; `app.quit()` while
+  curl waits leaves no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash.
