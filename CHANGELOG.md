@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.84.1 — 2026-12-26
 
 - **Fix (security): quitting during a slow request no longer leaves its
   headers in the temp folder.** A backend `fetch()` or `tiny.fetch` GET or
