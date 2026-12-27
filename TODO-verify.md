@@ -7081,7 +7081,9 @@ quotes, backslashes, an empty value and a 90 KB header arriving intact.
 - [x] **macOS** (2026-12-26, macOS 27.2, curl 8.7.1): check.js all ok, real hosts
   included; the exit-while-waiting case fails on 0.84.0's bridge.js. Not tried: a built app.
 - [ ] **Linux** — check.js all ok.
-- [ ] **Windows** — check.js all ok, then a BUILT app, where curl.exe runs through
-  `launcher.exe --run` and has to get stdin through it: a `tiny.fetch` with an
-  `Authorization` header that falls back to curl gets its answer; `app.quit()` while
-  curl waits leaves no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash.
+- [x] **Windows** (2026-12-26, Windows 11): check.js all ok, real hosts included, with curl
+  run directly and through `launcher-win.exe --run`. A BUILT app started from Explorer, where
+  curl.exe runs through `launcher.exe --run`: a `tiny.fetch` with an `Authorization` header
+  that falls back to curl gets its answer; `app.quit()` and closing the window while curl
+  waits leave no `%TEMP%\tinyjs-fetch-*` and no curl.exe; no console flash. The same app
+  built with 0.84.0 leaves `config` and `headers` behind both ways.
