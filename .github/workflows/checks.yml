@@ -55,9 +55,13 @@ jobs:
         run: test/run-headless.sh
 
   linux:
-    # 22.04 ON PURPOSE, same as release.yml: the glibc floor is set by the
-    # build image. Read release.yml's comments before changing it.
-    runs-on: ubuntu-22.04
+    # A 22.04 container ON PURPOSE, same as release.yml: the glibc floor is set
+    # by the build image. Read release.yml's comments before changing it.
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash -e {0}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -86,8 +90,13 @@ jobs:
         run: ./setup.sh
       - name: Verify the binaries
         run: scripts/ci/verify-linux-binaries.sh x86_64
+      # As a normal user: the container is root, who can write anywhere, and
+      # some checks need a folder they can't write to.
       - name: Headless checks
-        run: test/run-headless.sh
+        run: |
+          useradd -m checks
+          chown -R checks .
+          runuser -u checks -- env HOME=/home/checks PATH="$PATH" test/run-headless.sh
 
   windows:
     # tjs.exe only: the launcher build needs MinGW from choco, which costs

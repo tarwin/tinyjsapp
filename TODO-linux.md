@@ -417,14 +417,24 @@ Pause/Next/Previous/PlayPause all arrive as `media-key` events.
 
 [runner-images#14254](https://github.com/actions/runner-images/issues/14254),
 both CPUs. Jobs on those labels also fail on purpose on March 23 and 30 and
-April 6 and 13, 2027. release.yml (both Linux legs) and checks.yml use them, so
-after that date no Linux release can be built.
+April 6 and 13, 2027.
 
-The glibc floor still has to come from 22.04, so don't just move the label up.
-Keep the build image and change what hosts it: run the same steps in an
-`ubuntu:22.04` container on an `ubuntu-24.04` / `ubuntu-24.04-arm` runner. The
-floor check in `scripts/ci/verify-linux-binaries.sh` says whether it worked. Bump
-the tjs cache key in the same change. Not tried yet.
+The glibc floor still has to come from 22.04, so release.yml (both Linux legs)
+and checks.yml now run their steps in an `ubuntu:22.04` container on
+`ubuntu-24.04` / `ubuntu-24.04-arm` runners. **Not run on GitHub yet.** Push a
+`release-test/…` branch before the next tag: it runs release.yml without
+publishing.
+
+What was run, 2026-12-27: the same steps in a clean 22.04.5 root (Ubuntu's own
+base archive, arm64, in the Parallels VM). The deps script, tjs from source, the
+floor check (tjs and the launcher need GLIBC 2.35 and GLIBCXX 3.4.29 at most) and
+the GUI smoke test under Xvfb all passed. The differences from GitHub's image:
+
+- No git, curl, python3, unzip or sudo. `linux-build-deps.sh` installs the first
+  four and does without sudo.
+- You're root. Two headless checks need a folder they can't write to, so
+  checks.yml runs them as a normal user.
+- The default shell is `sh`. Both files set `bash -e {0}`, without pipefail.
 
 ## Still open
 

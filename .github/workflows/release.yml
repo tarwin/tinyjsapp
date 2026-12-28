@@ -258,17 +258,24 @@ jobs:
     strategy:
       matrix:
         include:
-          # 22.04, NOT latest. The linker takes the newest symbol versions the
-          # build image offers, so building on 24.04 (glibc 2.39, gcc 13) put
+          # The container is 22.04, NOT latest (the runner under it doesn't
+          # matter: GitHub removes its own 22.04 runners on 2027-04-17). The
+          # linker takes the newest symbol versions the build image offers, so building on 24.04 (glibc 2.39, gcc 13) put
           # GLIBC_2.38 + GLIBCXX_3.4.32 in the shipped binaries and made them
           # refuse to load on Ubuntu 22.04 (glibc 2.35) and Debian 12 (2.36).
           # Nothing here needs a newer toolchain — jammy carries WebKitGTK 2.50,
           # same API surface as noble. See the ABI floor check below.
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             arch: x86_64
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    defaults:
+      run:
+        # A container's default is sh. Not plain `bash`: that adds pipefail,
+        # and `echo "$OUT" | grep -q` below then fails when grep stops early.
+        shell: bash -e {0}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -285,12 +292,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: bin/tjs
-          # v2: the key is version+arch only, so it does NOT notice the runner
+          # v2: the key is version+arch only, so it does NOT notice the build
           # image changing. Without this bump a 22.04 run restores the tjs built
           # on 24.04 and ships the exact binary this move exists to replace —
           # green build, same broken download. Bump on every toolchain change.
           # v3: setup.sh builds with HTTP/3 off, which the key can't notice either.
-          key: tjs-${{ env.TJS_VERSION }}-linux-${{ matrix.arch }}-v4-${{ hashFiles('setup.sh') }}
+          # v5: from GitHub's 22.04 runner image to the ubuntu:22.04 container.
+          key: tjs-${{ env.TJS_VERSION }}-linux-${{ matrix.arch }}-v5-${{ hashFiles('setup.sh') }}
 
       - name: Build (setup.sh — build tjs from source if uncached, compile launcher)
         # CC/CXX reach cmake's first configure for the tjs build (see the
