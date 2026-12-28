@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Notes</title>
+<style>body{font:15px sans-serif;margin:16px}.card{cursor:pointer;padding:4px;background:#eef}#cover{position:fixed;inset:0;background:#0003}[hidden]{display:none!important}</style>
+<h1>My <em>notes</em></h1>
+<form id="f"><label>New note <input id="t" name="t"></label> <button>Add</button></form>
+<ul id="list"></ul>
+<label><input type="checkbox" id="done"> Hide <b>done</b></label>
+<label for="sort">Sort</label> <select id="sort"><option value="a">By name</option><option value="b">By date</option></select>
+<input type="password" id="pw" placeholder="Password" value="hunter2"> <input type="number" id="num" aria-label="Count">
+<div class="card" id="card"><span>A card</span> to click</div>
+<div contenteditable id="rich" title="Body">rich text</div>
+<button id="late" disabled>Late</button> <button id="cov">Covered</button>
+<button id="ask">Ask</button> <button id="native">Native</button> <button id="pick">Pick</button> <button id="win">Window</button>
+<p id="out">nothing yet</p><p hidden>secret</p><p id="host"></p>
+<a href="other.html">Other page</a>
+<div id="cover" hidden><button id="uncover">Close</button></div>
+<script>
+const $ = (id) => document.getElementById(id), say = (s) => { $('out').textContent = s; };
+const draw = async () => { $('list').innerHTML = ''; for (const n of await tiny.api.call('notes')) { const li = document.createElement('li'); li.textContent = n.text; $('list').append(li); } };
+$('f').onsubmit = async (e) => { e.preventDefault(); await new Promise((r) => setTimeout(r, 300)); await tiny.api.call('add', { text: $('t').value }); $('t').value = ''; draw(); };
+$('card').addEventListener('click', () => say('card'));
+$('card').addEventListener('dblclick', () => say('double'));
+$('card').addEventListener('contextmenu', (e) => { e.preventDefault(); say('right'); });
+$('done').onchange = () => say('done ' + $('done').checked);
+$('sort').onchange = () => say('sort ' + $('sort').value);
+$('late').onclick = () => say('late');
+$('ask').onclick = () => say('page ' + JSON.stringify([confirm('Delete?'), prompt('Name?', 'preset'), confirm('Again?')]));
+$('native').onclick = async () => say('native ' + JSON.stringify([await tiny.dialog.confirm('Delete it?'), await tiny.dialog.prompt('Name?', { default: 'x' }), await tiny.dialog.openFile()]));
+$('pick').onclick = async () => say('backend ' + JSON.stringify([await tiny.api.call('ask', { what: 'file' }), await tiny.api.call('ask', {})]));
+$('win').onclick = () => setTimeout(() => tiny.win.open('two', { page: 'other.html', size: '300x200' }), 300);
+$('uncover').onclick = () => { $('cover').hidden = true; };
+addEventListener('keydown', (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); say('cmd k'); } });
+$('host').attachShadow({ mode: 'open' }).innerHTML = '<button id="inner">In a shadow</button>';
+$('host').shadowRoot.getElementById('inner').onclick = () => say('shadow');
+tiny.api.on('happened', say);
+tiny.win.onDrop((paths) => say('drop ' + paths));
+draw();
+</script></html>

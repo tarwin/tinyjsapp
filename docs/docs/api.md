@@ -65,6 +65,36 @@ Built-in calls win over your own: an `api` function named like one of them (`log
 
 For errors the page should handle in code, return `{ ok: false, reason }` instead of throwing — the stack and any custom fields on a thrown error stay in the backend.
 
+## types {#types}
+
+In TypeScript, `call` takes any name and returns `any` until you describe your api. Do it once, in a file both sides can see, such as `src/api.d.ts`:
+
+```ts
+export interface Api {
+  add(p: { a: number; b: number }): number;
+  notes(): { id: string; title: string }[];
+}
+declare global {
+  interface TinyApiRegistry extends Api {}
+  interface TinyEventRegistry { tick: { now: number } }
+}
+```
+
+Then `await tiny.api.call('add', { a: 1, b: 2 })` is a `number`, and a wrong name or parameter is an error in the editor. In the backend, `satisfies` checks that every function is there, and types its parameters:
+
+```ts
+import type { Api } from '../src/api';
+
+export const api = {
+  add: ({ a, b }) => a + b,
+  notes: async (_p, app) => db.all(),
+} satisfies TinyApiFor<Api>;
+```
+
+Events in `TinyEventRegistry` are typed in `tiny.api.on` and `app.push`; others stay untyped. In the Vite templates, add `"../src/api.d.ts"` to `include` in `backend/tsconfig.json`.
+
+Projects made with an older tinyjs need [`tinyjs update-project`](./cli#update-project) first. Types are only a check while you write: a [wrapped site](./site-wrappers) can still send anything.
+
 ## events from the backend {#events}
 
 The backend sends events with `app.push(name, data)` (every window), `app.win.push(name, data)` (the main window) or `app.window(id).push(name, data)` (one window). The page listens with `tiny.api.on`:
@@ -85,7 +115,7 @@ stop();
 - An event pushed before the page has subscribed is lost. A page that needs data at start should ask for it with `tiny.api.call` rather than wait for a push from [`init`](./backend#init).
 - A handler that throws is reported in the console like any uncaught error, and the other handlers still run.
 
-tinyjs sends its own events through the same channel, so you can listen to them by name too, and should avoid these names for your own: `menu`, `contextmenu`, `tray`, `trayclick`, `hotkey`, `theme`, `sleep`, `wake`, `locale`, `open-url`, `open-files`, `drop`, `notification-click`, `notification-action`, `media-key`, `window-state`, `window-closed`, `screens-changed`, `clipboard-change`, `audio-tap`, `update-available`, `navigate`, `download`, `popup`. The [backend hooks](./backend#hooks) table says what each one is.
+tinyjs sends its own events through the same channel, so you can listen to them by name too, and should avoid these names for your own: `menu`, `contextmenu`, `tray`, `trayclick`, `hotkey`, `hotkey-release`, `theme`, `sleep`, `wake`, `locale`, `open-url`, `open-files`, `second-launch`, `drop`, `notification-click`, `notification-action`, `media-key`, `window-state`, `window-closed`, `screens-changed`, `clipboard-change`, `audio-tap`, `update-available`, `navigate`, `download`, `popup`. The [backend hooks](./backend#hooks) table says what each one is.
 
 ## logging to the terminal {#log}
 

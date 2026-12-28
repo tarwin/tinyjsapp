@@ -31,7 +31,7 @@ await tiny.app.shell.reveal((await tiny.app.paths()).logs + '/app.log');
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | `console.*` in the backend, `tiny.log` in a page | yes | yes | yes |
-| uncaught errors and unhandled rejections | yes | yes | yes |
+| uncaught errors and unhandled rejections, in the backend and in your pages | yes | yes | yes |
 | errors while your backend's modules load | yes | yes | yes |
 | messages from the launcher and the webview | yes | yes | launcher only |
 | programs you start with inherited output | yes | yes | no |
@@ -39,12 +39,7 @@ await tiny.app.shell.reveal((await tiny.app.paths()).logs + '/app.log');
 
 Each start adds a line with the time, app version and process id. Lines aren't timestamped otherwise. The output goes to the file *instead of* the terminal, even when you start the built app from one; use `tail -f` to follow it.
 
-Errors in a page stay in the page. To log those too, add this to it:
-
-```js
-addEventListener('error', (e) => tiny.log(`${e.message} (${e.filename}:${e.lineno})`));
-addEventListener('unhandledrejection', (e) => tiny.log('unhandled: ' + (e.reason?.stack ?? e.reason)));
-```
+A page error's line starts with `tinyjs: page error` and the window's id. To do more with errors than log them, such as sending them to a server, export [`onError`](./backend#errors).
 
 ## size and privacy {#size}
 

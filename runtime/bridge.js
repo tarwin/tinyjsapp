@@ -143,14 +143,16 @@ function headerEnd(b, from) {
 // One GET or HEAD hop via curl, returned as a real Response with a streaming
 // body, so internet radio stays live. -i puts the header block on stdout ahead
 // of the body; no -L, since the wrapper follows redirects itself.
-async function curlFetch(url, { method, headers, signal }) {
+// upload: { lines, onPercent } sends a file instead (uploadFile, below).
+async function curlFetch(url, { method, headers, signal, upload = null }) {
   // -q has to come first: it skips ~/.curlrc, which could redirect, add headers
   // or turn off TLS checks behind the rules here. --globoff keeps curl from
   // expanding [] and {} in a URL into other requests. --proto locks it to http(s).
   // --suppress-connect-headers keeps a CONNECT proxy's own reply out of -i's output,
   // where it would be taken for the response. Needs curl 7.54 (2017; Windows 10
   // 1803's curl.exe is 7.55.1).
-  const args = [CURL, '-q', '--globoff', '-s', '-i', '--suppress-connect-headers',
+  // -#: curl's progress bar, on stderr, is where an upload's percentage comes from.
+  const args = [CURL, '-q', '--globoff', upload ? '-#' : '-s', '-i', '--suppress-connect-headers',
     '--connect-timeout', '30', '--proto', '=http,https'];
   if (method === 'HEAD') args.push('--head');
   // Headers and URL go in as a config on curl's stdin. Never argv: every local
@@ -167,15 +169,23 @@ async function curlFetch(url, { method, headers, signal }) {
   });
   // curl won't decode what we don't tell the server to send
   if (!encoding) lines.push('accept-encoding: identity');
-  const quoted = (v) => '"' + v.replace(/[\\"]/g, '\\$&') + '"';
-  const config = [`url = ${quoted(new URL(url).href)}`, ...lines.map((l) => `header = ${quoted(l)}`)];
+  const config = [`url = ${curlQuoted(new URL(url).href)}`,
+    ...lines.map((l) => `header = ${curlQuoted(l)}`), ...(upload?.lines ?? [])];
   args.push('--config', '-');
   // hiddenArgv: curl.exe would otherwise flash a console window from a
   // GUI-subsystem app
   await readyHiddenArgv();
   const prefix = await curlPrefix();
-  const p = tjs.spawn(hiddenArgv([...prefix, ...args]), { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+  const p = tjs.spawn(hiddenArgv([...prefix, ...args]), { stdin: 'pipe', stdout: 'pipe', stderr: upload ? 'pipe' : 'ignore' });
   curls.add(p);
+  if (upload) (async () => {
+    for (const rd = p.stderr.getReader(); ;) {
+      const { value, done } = await rd.read();
+      if (done) return;
+      const all = dec.decode(value).match(/\d{1,3}\.\d(?=%)/g);
+      if (all) upload.onPercent(+all.at(-1));
+    }
+  })().catch(() => {});
   const ended = () => curls.delete(p);
   p.wait().then(ended, ended);
   // Not awaited: a curl that dies early closes the pipe, and its exit is reported below.
@@ -183,8 +193,9 @@ async function curlFetch(url, { method, headers, signal }) {
   stdin.write(enc.encode(config.join('\n') + '\n')).then(() => stdin.close()).catch(() => {});
   const kill = () => { try { p.kill(); } catch {} };
   // A server that accepts and never answers mustn't leave this pending for
-  // good. Only until the headers: a stream has no end to time.
-  const noHeaders = setTimeout(kill, 30000);
+  // good. Only until the headers: a stream has no end to time. An upload can
+  // take hours to get there, so stopping one is up to its signal.
+  const noHeaders = upload ? null : setTimeout(kill, 30000);
   try {
     if (signal) signal.aborted ? kill() : signal.addEventListener('abort', kill);
     const reader = p.stdout.getReader();
@@ -212,7 +223,9 @@ async function curlFetch(url, { method, headers, signal }) {
     }
     if (!head) {
       const st = await p.wait();
-      throw new TypeError('Network request failed (curl exit ' + (st.term_signal || st.exit_status) + ')');
+      if (signal?.aborted) throw signal.reason;
+      const why = (upload && CURL_ERRORS[st.exit_status]) || 'curl exit ' + (st.term_signal || st.exit_status);
+      throw new TypeError(`Network request failed (${why})`);
     }
     const out = [];
     for (const line of head.block.split(/\r?\n/).slice(1)) {
@@ -239,6 +252,58 @@ async function curlFetch(url, { method, headers, signal }) {
   } finally {
     clearTimeout(noHeaders);
   }
+}
+
+const CURL_ERRORS = { 5: 'proxy not found', 6: 'host not found', 7: "couldn't connect", 26: "couldn't read the file",
+  28: 'timed out', 35: 'TLS handshake failed', 52: 'the server closed the connection', 55: 'the connection broke',
+  56: 'the connection broke', 60: "the server's certificate isn't trusted" };
+// A value in curl's config file. It reads one line at a time.
+const curlQuoted = (v) => {
+  if (v.includes('\0')) throw new TypeError('a NUL character is not allowed');
+  return '"' + v.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n').replace(/\r/g, '\\r') + '"';
+};
+
+// app.upload: a file straight from disk, through curl. fetch() can't do this
+// well: the runtime takes a whole body in memory and says nothing until it's
+// sent, and its streamed bodies are always chunked (which many servers refuse)
+// and framed wrongly on HTTP/2 (txiki 26.11.0, src/httpclient.c).
+export async function uploadFile(url, path, { method = 'POST', headers, field, fields, signal, onProgress } = {}) {
+  let u;
+  try { u = new URL(String(url ?? '').trim()); } catch { throw new TypeError('app.upload: invalid url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new TypeError('app.upload: only http(s) URLs are allowed');
+  if (!/^[A-Za-z]{1,32}$/.test(method)) throw new TypeError('app.upload: invalid method');
+  if (fields && field == null) throw new TypeError('app.upload: `fields` needs `field`, the name the file is sent under');
+  for (const n of [...(field == null ? [] : [field]), ...Object.keys(fields ?? {})])
+    if (!n || /[=\r\n"]/.test(n)) throw new TypeError('app.upload: invalid field name ' + JSON.stringify(n));
+  signal?.throwIfAborted();
+  let st;
+  try { st = await tjs.stat(path); } catch { throw new Error(`app.upload: can't read ${path}`); }
+  if (!st.isFile) throw new Error(`app.upload: ${path} is not a file`);
+  if (!(await haveCurl())) throw new Error('app.upload needs curl, which is not on this system');
+  const total = st.size;
+  let sent = -1;
+  const tell = (n) => {
+    if (n <= sent) return;   // the bar starts over for the response
+    sent = n;
+    try { onProgress?.({ sent, total }); } catch (e) { console.log('tinyjs app.upload onProgress failed:', e); }
+  };
+  const H = new Headers(headers ?? undefined);
+  const lines = [`request = ${curlQuoted(method.toUpperCase())}`,
+    // curl would wait up to a second for a "100 Continue" few servers send
+    'header = "Expect:"'];
+  if (field == null) {
+    lines.push(`upload-file = ${curlQuoted(path)}`);
+  } else {
+    H.delete('content-type');   // curl's, with the boundary in it
+    // a path with a , or ; needs the inner quotes
+    lines.push(`form = ${curlQuoted(`${field}=@"${path.replace(/[\\"]/g, '\\$&')}"`)}`);
+    for (const [k, v] of Object.entries(fields ?? {})) lines.push(`form-string = ${curlQuoted(`${k}=${v}`)}`);
+  }
+  tell(0);
+  const res = await curlFetch(u.href, { method: method.toUpperCase(), headers: H, signal,
+    upload: { lines, onPercent: (n) => tell(Math.min(total, Math.round(total * n / 100))) } });
+  if (res.ok) tell(total);
+  return res;
 }
 
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
@@ -827,6 +892,9 @@ async function systemCapabilities(query, aiStatus) {
     proxyURL: false, setAllSpaces: false,
   };
   const macos = { vibrancy: true, applescript: true, quickLook: true, share: true,
+    // `open` drops the arguments when the app is already running, and the bare
+    // executable starts a second copy: nothing here to report.
+    secondLaunch: false,
     // Browser affordances for wrapped sites (TODO-site-wrapper.md): JS
     // dialogs, downloads, navigation events + policy, window.open, find.
     jsDialogs: true, downloads: true, navigation: true, popups: true,
@@ -1295,7 +1363,7 @@ export async function systemMimeForExt(ext, dataDirs, skip = '') {
 const EVENT_GATE = {
   menu: 'menu.event', contextmenu: 'menu.event',
   tray: 'tray.event', trayclick: 'tray.event',
-  hotkey: 'hotkey.event',
+  hotkey: 'hotkey.event', 'hotkey-release': 'hotkey.event',
   theme: 'theme.get',
   locale: 'system.locale',
   'window-state': 'win.event', 'window-closed': 'win.event', 'screens-changed': 'win.event',
@@ -1364,6 +1432,7 @@ export const CAPABILITY_FEATURES = {
 };
 export const EVENT_FEATURES = {
   tray: 'tray', trayclick: 'tray', hotkey: 'globalHotkeys',
+  'hotkey-release': 'globalHotkeys', 'second-launch': 'secondLaunch',
   'notification-click': 'notifications', 'notification-action': 'notificationActions',
   'media-key': 'mediaKeys', 'audio-tap': 'audioTap', locale: 'locale',
 };
@@ -1832,7 +1901,7 @@ function withDeclaredSize(saved, declared) {
 }
 export const __screensForTest = { screenAtIn, screenForIn, matchScreenIn, layoutKey, placementFor, screenSnapshot, withDeclaredSize };
 
-export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null, logWrite = null }) {
+export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onHotkeyRelease, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onSecondLaunch, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, onError, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null, logWrite = null, control = null }) {
   if (typeof mainWindow !== 'boolean') throw new Error('mainWindow must be a boolean');
   if (pageOrigin !== 'file' && pageOrigin !== 'app') throw new Error('pageOrigin must be "file" or "app"');
   if (!mainWindow && url) throw new Error('`url` needs a main window to load into — drop mainWindow: false');
@@ -1879,7 +1948,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // exe is the shared tjs runtime), so it keeps the usual place. A packaged
   // .app's launcher drops inherited TINYJS_* before setting this one.
   portableDir = macAppAttach ? (tjs.env.TINYJS_PORTABLE_DIR || null)
-    : (IS_WIN || IS_LINUX) && built ? await portableDataDir(bp, portable, { title }) : null;
+    : (IS_WIN || IS_LINUX) && built ? await portableDataDir(bp, portable, { title })
+    : built ? null : control?.dataDir ?? null;   // `tinyjs test`: a folder of its own
   const attachPath = (built && !macAppAttach) ? null : tjs.env.TINYJS_SOCKET;
   let proc = null;
   let readable, writable;
@@ -2045,8 +2115,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // Linux: the launcher gives WebKit its own data manager in this folder
     // (cookies, localStorage, IndexedDB, cache) instead of ~/.local/share/<id>.
     // Dev keeps everything (see `built`), so drop an inherited one there too.
-    if (IS_LINUX) delete spawnEnv.TINYJS_PORTABLE_DIR;
-    if (IS_LINUX && portableDir) spawnEnv.TINYJS_PORTABLE_DIR = portableDir;
+    // macOS: only `tinyjs test` gets here with one; a built app is a .app.
+    delete spawnEnv.TINYJS_PORTABLE_DIR;
+    if (!IS_WIN && portableDir) spawnEnv.TINYJS_PORTABLE_DIR = portableDir;
     if (IS_WIN) spawnEnv.TINYJS_WEBVIEW2_DATA = (appDataDir(id) + '/WebView2').replace(/\//g, '\\');
     // Linux: the app id names the WM class (window ↔ .desktop matching) and
     // the notification identity. Dev sets it from the CLI; built apps here.
@@ -2140,6 +2211,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
 
     ({ readable, writable } = first.io);
   }
+  if (control) readable = control.attach(readable, (line) => send(line));   // dev only: runtime/testing.js
 
   const writer = writable.getWriter();
   // tiny.files.getDirectory()'s folder (the launcher grants it to pages)
@@ -2487,6 +2559,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // Hard framing invariant: the socket protocol is strictly newline-delimited,
     // so an embedded CR or LF would inject a second launcher command.
     if (/[\r\n]/.test(s)) throw new Error('tinyjs: refused wire line containing CR/LF');
+    if (control?.sent(s)) return;
     dbg('>>', s);
     // EPIPE is normal during shutdown (the launcher closes the socket the
     // moment the window goes away) — only unexpected errors are worth noise.
@@ -3593,8 +3666,12 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     debug: (what) => query(String(what)),
     // Persistent settings (see makeStore).
     store,
+    // -> a Response, like fetch(). Backend only: a page never gets to name a
+    // file it wasn't given.
+    upload: (url, path, opts) => uploadFile(url, path, opts),
     // System-wide hotkeys; combos like 'cmd+shift+k'. Presses arrive as a
-    // 'hotkey' page event and via the onHotkey option.
+    // 'hotkey' page event and via the onHotkey option, and letting go as
+    // 'hotkey-release' and onHotkeyRelease.
     hotkey: {
       // -> true once the OS took it; false when the combo isn't valid or
       // the OS refused it (taken by another app). The launcher logs why.
@@ -3821,6 +3898,17 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           if (!r?.ok) throw new Error(r?.error ?? 'pdf failed');
           return { path: r.path };
         },
+        // The page as it looks now, in a png -> { path, width, height } in
+        // real pixels. No path: a temp file, yours. Backend only: a page's
+        // iframes are in the picture too.
+        async snapshot(path = '') {
+          let timer;
+          const r = await Promise.race([ask(id === 'main' ? 'SNAP' : 'SNAP@' + id, esc(path)),
+            new Promise((done) => { timer = setTimeout(done, 10000); })]);
+          clearTimeout(timer);
+          if (!r?.ok) throw new Error('snapshot: ' + (r?.error ?? 'no answer from the window'));
+          return { path: r.path, width: r.width, height: r.height };
+        },
         // Native share sheet ({ text?, url?, paths? }) anchored at page
         // coordinates (pass the click's clientX/clientY; 0,0 otherwise).
         share({ text, url, paths, x, y } = {}) {
@@ -3898,6 +3986,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // let two windows' streams collide and one window pull (or cancel) another's
   // body (#30). Cancelled by fetch.cancel or when the owner window closes.
   const fetchStreams = new Map(); // '<win>\n<id>' -> { reader, win }
+  // Requests whose response hasn't arrived whole yet, so fetch.cancel (an abort)
+  // can stop them. Closing the window doesn't: a save sent on the way out
+  // should still go through.
+  const fetchPending = new Map(); // '<win>\n<id>' -> AbortController
   const streamKey = (m, id) => (m?.window || 'main') + '\n' + String(id);
   // tiny.audioTap: one native tap per app; `audioTapOwner` is the window that
   // started it, so closing that window tears the tap down (like fetchStreams).
@@ -3936,7 +4028,19 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     if (p.redirect) init.redirect = p.redirect;
     if (p.bodyText != null) init.body = p.bodyText;
     else if (p.bodyB64 != null) init.body = b64ToU8(p.bodyB64);
-    const res = await globalThis.fetch(parsedUrl.href, init);
+    const key = streamKey(m, p.id);
+    const ctl = new AbortController();
+    init.signal = ctl.signal;
+    fetchPending.set(key, ctl);
+    try {
+      return await runFetch(parsedUrl.href, init, p, m, key);
+    } finally {
+      // a reloaded page reuses ids, so this may be the newer request's by now
+      if (fetchPending.get(key) === ctl) fetchPending.delete(key);
+    }
+  }
+  async function runFetch(url, init, p, m, key) {
+    const res = await globalThis.fetch(url, init);
     const headers = {};
     res.headers.forEach((v, k) => { headers[k] = v; });
     const head = {
@@ -3947,7 +4051,6 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // The page pulls chunks on demand; keep the reader alive under its id.
     // A reloaded page reuses ids — drop the stream it left behind first.
     const win = m?.window || 'main';
-    const key = streamKey(m, p.id);
     cancelFetchStream(key);
     let winCount = 0;
     for (const s of fetchStreams.values()) if (s.win === win) winCount++;
@@ -4275,7 +4378,23 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   const builtins = {
     fetch: doFetch,
     'fetch.pull': pullFetchStream,
-    'fetch.cancel': async ({ id }, _a, m) => (cancelFetchStream(streamKey(m, id)), true),
+    'fetch.cancel': async ({ id }, _a, m) => {
+      fetchPending.get(streamKey(m, id))?.abort();
+      cancelFetchStream(streamKey(m, id));
+      return true;
+    },
+    // An uncaught error in a page (tiny.js reports them). Only the app's own
+    // pages count, unless an "api" block let another origin through the gate:
+    // a wrapped site's bugs aren't the app's.
+    'app.error': async (p, _a, m) => {
+      const own = m?.origin === undefined || ownPageOrigins.has(m.origin);
+      if (!own && !apiAccess) return false;
+      const n = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+      reportError({ source: 'page', window: m?.window || 'main', name: cut(p.name, 200),
+        message: cut(p.message, 4000), stack: cut(p.stack, 16000), url: cut(p.url, 2000) || null,
+        line: n(p.line), column: n(p.column) });
+      return true;
+    },
     ping: async () => 'pong',
     log: async ({ msg }) => (console.log('[web]', msg), true),
     quit: async ({ ask } = {}) => (ask ? app.quit({ ask: true }) : (app.quit(), true)),
@@ -4695,25 +4814,84 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // otherwise have been an unhandled rejection nobody sees either.
   function fire(name, fn, ...args) {
     if (!fn) return;
+    const failed = (e) => {
+      console.log(`tinyjs ${name} handler failed:`, e);
+      tellOnError(backendError(e));
+    };
     try {
       const r = fn(...args);
-      if (r && typeof r.then === 'function')
-        r.then(undefined, (e) => console.log(`tinyjs ${name} handler failed:`, e));
+      if (r && typeof r.then === 'function') r.then(undefined, failed);
     } catch (e) {
-      console.log(`tinyjs ${name} handler failed:`, e);
+      failed(e);
     }
+  }
+
+  // ── onError(err, app) ─────────────────────────────────────────────────────
+  // Page errors come in through 'app.error', a dead page through NAV crash,
+  // the backend's own from fire() above and the traps below.
+  function cut(v, max) { return v == null ? '' : String(v).slice(0, max); }
+  function backendError(e, fatal = false) {
+    const err = e !== null && typeof e === 'object';
+    return { source: 'backend', window: null, name: cut(err ? e.name ?? 'Error' : '', 200),
+      message: cut(err ? e.message ?? e : e, 4000), stack: cut(err ? e.stack : '', 16000),
+      url: null, line: null, column: null, fatal };
+  }
+  // -> what the hook returned. Its own failure is printed and goes no further.
+  async function tellOnError(info) {
+    if (!onError) return;
+    try {
+      await onError({ fatal: false, ...info, time: Date.now() }, app);
+    } catch (e) {
+      console.error('tinyjs onError handler failed:', e);
+    }
+  }
+  // Pages have no console anyone is watching, so their errors are printed too:
+  // in the terminal in dev, in "logFile" in a built app.
+  function reportError(info) {
+    const what = (info.name ? info.name + ': ' : '') + info.message;
+    const at = info.url && info.line ? `\n    at ${info.url}:${info.line}:${info.column ?? 0}` : '';
+    // V8's stack starts with the message, WebKit's doesn't
+    const text = !info.stack ? what + at : info.stack.includes(info.message) ? info.stack : what + '\n' + info.stack;
+    console.error(`tinyjs: ${info.source} error (${info.window}): ${text.trimEnd()}`);
+    tellOnError(info);
+  }
+  // An uncaught error ends the backend, and the app with it. With an onError
+  // that still happens, once the hook has had up to 2 s to save or send it.
+  // The runtime reports a throw in a timer without any event, so timers and
+  // microtasks are wrapped.
+  if (onError) {
+    const die = (e) => {
+      console.error('Uncaught', e);
+      Promise.race([tellOnError(backendError(e, true)), new Promise((r) => realTimeout(r, 2000))])
+        .then(() => { killCurls(); tjs.exit(1); });
+    };
+    const realTimeout = globalThis.setTimeout;
+    for (const name of ['setTimeout', 'setInterval', 'queueMicrotask']) {
+      const real = globalThis[name];
+      globalThis[name] = (fn, ...rest) => real(typeof fn !== 'function' ? fn : function (...args) {
+        try { return fn.apply(this, args); } catch (e) { die(e); }
+      }, ...rest);
+    }
+    globalThis.addEventListener('unhandledrejection', (e) => {
+      if (e.defaultPrevented) return;   // the app dealt with it
+      e.preventDefault();
+      die(e.reason);
+    });
   }
 
   (async () => {
     const reader = readable.getReader();
-    let buf = '';
+    // A big api.call comes in hundreds of chunks. Search each one once: joining
+    // and searching the whole line again every time took 5 s for 6 MB.
+    let parts = [];
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buf += dec.decode(value, { stream: true });
+      let buf = dec.decode(value, { stream: true });
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i);
+        const line = parts.join('') + buf.slice(0, i);
+        parts = [];
         buf = buf.slice(i + 1);
         dbg('<<', line);
         if (line.startsWith('CALL ')) handleCall(line);
@@ -4739,6 +4917,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           const id = line.slice(7);
           push('hotkey', { id });
           fire('onHotkey', onHotkey, id, app);
+        } else if (line.startsWith('HOTKEYUP ')) {
+          const id = line.slice(9);
+          push('hotkey-release', { id });
+          fire('onHotkeyRelease', onHotkeyRelease, id, app);
         } else if (line.startsWith('AUDIOTAP ')) {
           // A tap PCM chunk: AUDIOTAP <pcmB64>\t<sampleRate>\t<channels>\t<frames>\t<t>
           const [pcm, sr, ch, frames, t] = line.slice(9).split('\t');
@@ -4915,6 +5097,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           if (info) {
             push('navigate', info);
             fire('onNavigate', onNavigate, info, app);
+            if (info.kind === 'crash') tellOnError({ source: 'crash', window: info.window ?? 'main',
+              name: '', message: 'the page crashed' + (info.error ? ': ' + info.error : ''), stack: '',
+              url: info.url || null, line: null, column: null });
           }
         } else if (line.startsWith('DOWNLOAD ')) {
           // {id, url, filename, path, state: started|done|failed|denied|cancelled, error?}
@@ -4970,6 +5155,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           }
         }
       }
+      if (buf) parts.push(buf);
     }
     markEof();
   })().catch((e) => { console.log('tinyjs read loop error:', e); markEof(); });
@@ -5054,6 +5240,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   // the page an open-files event whose "document" is the entry module itself
   // — every dev launch, on every platform (#32).
   const cliPaths = (await bundlePath()) ? await argvPaths() : [];
+  const cliArgs = tjs.args.slice(1).filter((a) => a !== RELAUNCH_FLAG);
 
   // --- Windows/Linux: single instance + deep links / file associations -----
   // Built apps only (macOS gets all of this from LaunchServices + the plist).
@@ -5098,9 +5285,11 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       const { writable } = await conn.opened;
       // Carry the argv documents over: the running instance opens them, which
       // is what `myapp notes.md` should do whether or not the app is already
-      // up. The receiving end already understands `paths`.
-      const msg = JSON.stringify(
-        cliPaths.length ? { activate: true, paths: cliPaths } : { activate: true });
+      // up. The arguments go along as typed, for onSecondLaunch.
+      const note = { activate: true, ...(cliPaths.length ? { paths: cliPaths } : {}) };
+      let msg = JSON.stringify({ ...note, args: cliArgs, cwd: tjs.cwd });
+      // On Windows this is itself a command-line argument, 32767 at most
+      if (IS_WIN && msg.length > 30000) msg = JSON.stringify(note);
       if (IS_WIN) {
         // Something answers — hang up unsent (the owner ignores an empty
         // connection) and let the launcher deliver, since only it can ask
@@ -5153,7 +5342,20 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
               if (!line.trim()) continue;
               let msg = null;
               try { msg = JSON.parse(line); } catch { continue; }
-              app.show();
+              // Opened again directly, not through a link or Open With (the
+              // Linux app menu sends no args). onSecondLaunch can return false
+              // to stay in the background.
+              let show = true;
+              if (Array.isArray(msg.args) || (!msg.url && !msg.paths?.length)) {
+                const info = { args: (msg.args ?? []).map(String), cwd: msg.cwd ? String(msg.cwd) : null };
+                push('second-launch', info);
+                if (onSecondLaunch) try {
+                  show = await onSecondLaunch(info, app) !== false;
+                } catch (e) {
+                  fire('onSecondLaunch', () => { throw e; });
+                }
+              }
+              if (show) app.show();
               if (msg.url) {
                 push('open-url', { url: msg.url });
                 fire('onOpenUrl', onOpenUrl, msg.url, app);
@@ -5241,6 +5443,13 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
                     { stdout: 'ignore', stderr: 'ignore' }).wait().catch(() => {});
         }
       } catch {}
+    }
+
+    // Installed with a setup.exe: keep the version Windows Settings shows in
+    // step with updates (installed_version in launcher-win.cc).
+    if (IS_WIN && haveInstancePipe && version && id && (await exists(exeDir + 'uninstall.exe'))) {
+      tjs.spawn([exeDir + 'launcher.exe', '--installed-version', String(id), String(version)],
+                { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).wait().catch(() => {});
     }
 
     // Registration (idempotent HKCU writes; no admin). The handler command

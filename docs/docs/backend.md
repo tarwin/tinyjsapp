@@ -67,7 +67,7 @@ const off = tiny.api.on('tick', ({ now }) => { … });
 
 ## hooks {#hooks}
 
-Export any of these and tinyjs calls it. Each also reaches the page as an event, mostly with its own `tiny` listener. A hook that throws is reported in the console and the app carries on.
+Export any of these and tinyjs calls it. Each also reaches the page as an event, mostly with its own `tiny` listener. A hook that throws is reported in the console, and to [`onError`](#errors), and the app carries on.
 
 | export | called when | see |
 |---|---|---|
@@ -75,10 +75,12 @@ Export any of these and tinyjs calls it. Each also reaches the page as an event,
 | `onContextMenu(id, app)` | a custom right-click menu item is chosen | [menus](./menus) |
 | `onTray(id, app)` | a tray menu item is chosen; `id` is `null` for a click on the icon itself | [tray](./tray) |
 | `onHotkey(id, app)` | a global hotkey is pressed | [hotkeys](./hotkeys) |
+| `onHotkeyRelease(id, app)` | …and let go | [hotkeys](./hotkeys#release) |
 | `onSystem(kind, value, app)` | the theme changes, or the computer sleeps or wakes (`'theme'`, `'sleep'`, `'wake'`) | [system](./system) |
 | `onLocale(info, app)` | the OS language or region changes (macOS) | [system](./system#locale) |
 | `onOpenUrl(url, app)` | a `myapp://` link opens the app | [deep links](./deep-links) |
 | `onOpenFiles(paths, app)` | files or folders are opened with the app | [deep links](./deep-links) |
+| `onSecondLaunch(info, app)` | the app is started again while it's open (Windows, Linux) — return `false` to stay in the background | [deep links](./deep-links#second-launch) |
 | `onNotificationClick(id, app)` | a notification is clicked | [notifications](./notifications#clicks) |
 | `onNotificationAction(info, app)` | a notification's button is pressed, or it's replied to | [notifications](./notifications#actions) |
 | `onMediaKey(info, app)` | a media key (play/pause, next…) is pressed | [media](./media) |
@@ -92,6 +94,30 @@ Export any of these and tinyjs calls it. Each also reaches the page as an event,
 | `onWindowOpen(info, app)` | a page opens a popup — and the backend decides where it goes | [site wrappers](./site-wrappers) |
 | `onBeforeQuit(info, app)` | the user asks to quit — return `false` to cancel | [quitting](./api#quit) |
 | `onQuit(app)` | the app is ending, whatever the reason — awaited, up to 5 seconds | [quitting](./api#quit) |
+| `onError(err, app)` | something failed and nobody caught it, in a page or the backend | [below](#errors) |
+
+### errors nobody caught {#errors}
+
+`onError` hears about uncaught errors, so you can log them or send them to a server of yours. tinyjs sends nothing anywhere by itself.
+
+```js
+export async function onError(err, app) {
+  await fetch('https://example.com/errors', {
+    method: 'POST',
+    body: JSON.stringify({ ...err, version: (await app.info()).version }),
+  });
+}
+```
+
+`err` has `source`, `message`, `name`, `stack`, `window`, `url`, `line`, `column`, `time` and `fatal`. `source` says where it came from:
+
+- **`'page'`**: an uncaught error or unhandled rejection in one of your pages. A page reports at most 20 in 10 seconds, and not the same one twice in a row. A [wrapped site's](./site-wrappers) own errors aren't reported.
+- **`'crash'`**: a page's process died. See [below](#crash).
+- **`'backend'`**: a hook that threw, or, with `fatal: true`, an error nothing caught: a throw in a timer, or an unhandled rejection. That still ends the app, as it always has. With an `onError` it first waits for the promise you return, up to 2 seconds.
+
+Page errors are also printed: in the terminal in `tinyjs dev`, and in the [log file](./logging) of a built app that has one.
+
+Paths in `stack` and `url` often hold the user's name, and messages can hold what they typed. Tell people what you collect. An error while the backend's modules load, before the app has started, only reaches the log file.
 
 ### when a page crashes {#crash}
 
@@ -120,7 +146,7 @@ The `app` passed to `init`, hooks and `api` functions has the same calls the pag
 
 [`app.dialog`](./dialogs) has the same file pickers and message boxes as `tiny.dialog`. Use it from `init` or async hooks such as `onTray`; it also works with `"mainWindow": false`, without creating a WebView.
 
-The backend has one call of its own, `app.spawnHidden(args, opts)`: `tjs.spawn` that never flashes a console window on Windows. A console program spawned from a built Windows app otherwise opens a terminal window each time; on macOS and Linux it's the same as `tjs.spawn`.
+The backend has two calls of its own. [`app.upload(url, path, opts)`](./fetch#upload) sends a file from disk, with progress. `app.spawnHidden(args, opts)` is `tjs.spawn` that never flashes a console window on Windows. A console program spawned from a built Windows app otherwise opens a terminal window each time; on macOS and Linux it's the same as `tjs.spawn`.
 
 ## what the backend can use {#runtime}
 

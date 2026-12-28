@@ -41,4 +41,4 @@ Then build a real one: [your first app](./first-app) is a notebook that saves to
 
 ## with a coding agent {#agents}
 
-Every new project includes a tinyjs skill for coding agents, in `.claude/skills/tinyjs/` and `.agents/skills/tinyjs/`, along with the TypeScript types in `types/`. An agent working in the project picks them up on its own. To point any other AI tool at these docs, give it [`tinyjs.app/llms.txt`](/llms.txt){target="_self"} (an index linking a markdown copy of every page) or [`tinyjs.app/llms-full.txt`](/llms-full.txt){target="_self"} (all of them in one file).
+Every new project includes a tinyjs skill for coding agents, in `.claude/skills/tinyjs/` and `.agents/skills/tinyjs/`, along with the TypeScript types in `types/`. An agent working in the project picks them up on its own. With [`tinyjs mcp`](./agents) it can also start your app, click around in it and look at the result. To point any other AI tool at these docs, give it [`tinyjs.app/llms.txt`](/llms.txt){target="_self"} (an index linking a markdown copy of every page) or [`tinyjs.app/llms-full.txt`](/llms-full.txt){target="_self"} (all of them in one file).

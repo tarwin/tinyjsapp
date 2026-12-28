@@ -21,9 +21,18 @@ def unwrap(r):
     r=m.group(1) if m else r.strip()
     return 'ACK' if r in ('any','void','true','boolean','undefined') else r
 
+# Typed through TinyApiRegistry / TinyEventRegistry: the real signatures are
+# overloads nobody can read, so show what they come to without a registry.
+_push='(event: string, data?: unknown): void'
+PLAIN={
+  'tiny.api.call': '(method: string, params?: unknown): Promise<any>',
+  'tiny.api.on': '(event: string, fn: (data: any) => void): () => void',
+  'app.push': _push, 'app.win.push': _push,
+}
 entries={}
 for x in d:
     p=x['path']
+    if p in PLAIN: x['sig']=[PLAIN[p]]
     if p.startswith('app.window(id)'): continue
     if p.startswith('tiny.app.'): side,key='page',p[9:]
     elif p.startswith('tiny.'): side,key='page',p[5:]
@@ -120,10 +129,12 @@ EVENTS=[
  ('onContextMenu(id, app)','tiny.menu.onContext(fn)','custom right-click menu click'),
  ('onTray(id | null, app)','tiny.tray.on(fn) / tiny.tray.onClick(fn)','tray menu item / bare icon click (one hook on the backend, two on the page)'),
  ('onHotkey(id, app)','tiny.hotkey.on(fn)','global hotkey pressed'),
+ ('onHotkeyRelease(id, app)','tiny.hotkey.onRelease(fn)','global hotkey let go'),
  ('onSystem(kind, value, app)','tiny.theme.on(fn(dark))','theme / sleep / wake — the page has sugar for theme only; sleep/wake via tiny.api.on'),
  ('onLocale(info, app)','tiny.api.on(\'locale\', fn)','no page sugar; macOS only for now (no locale reader on Windows/Linux)'),
  ('onOpenUrl(url, app)','tiny.app.onOpenUrl(fn)',''),
  ('onOpenFiles(paths, app)','tiny.app.onOpenFiles(fn)',''),
+ ('onSecondLaunch(info, app)','tiny.app.onSecondLaunch(fn)','started again while open (Windows, Linux); only the backend can return false to stay in the background'),
  ('onNotificationClick(id, app)','tiny.app.onNotificationClick(fn)',''),
  ('onNotificationAction(info, app)','tiny.app.onNotificationAction(fn)',''),
  ('onMediaKey(info, app)','tiny.app.onMediaKey(fn)',''),
@@ -136,6 +147,7 @@ EVENTS=[
  ('onNavigate(info, app)','tiny.api.on(\'navigate\', fn)','pages hear the lifecycle (start/commit/finish/fail/crash); only the backend answers the policy ask'),
  ('onDownload(info, app)','tiny.api.on(\'download\', fn)','pages hear progress; only the backend answers the policy ask'),
  ('onWindowOpen(info, app)','tiny.api.on(\'popup\', fn)','backend decides; the page hears \'popup\' (no kind field)'),
+ ('onError(err, app)','—','uncaught errors in pages and the backend, and page crashes; pages use the DOM\'s own error events'),
 ]
 def ev_rows():
     r=[]

@@ -34,6 +34,7 @@ export function onHotkey(id, app) {
 await tiny.hotkey.register(id, combo)
 await tiny.hotkey.unregister(id)
 const off = tiny.hotkey.on((id) => { … })   // returns an unsubscribe function
+const off2 = tiny.hotkey.onRelease((id) => { … })
 ```
 
 `id` is your name for the hotkey; presses report it. `combo` is modifiers and one key joined with `+`, such as `'cmd+shift+k'` — see [combos](#combos).
@@ -50,6 +51,17 @@ if (!(await tiny.hotkey.register('summon', 'cmd+shift+space')))
 ```
 
 On Linux under Wayland, `true` means the hotkey was handed to the desktop, which then asks the user to approve it (see [platform notes](#platforms)).
+
+### hold to talk {#release}
+
+`tiny.hotkey.onRelease` runs when the key is let go, and so does the backend's `onHotkeyRelease(id, app)`. Together with the press, that makes a push-to-talk key:
+
+```js
+tiny.hotkey.on((id) => { if (id === 'talk') startRecording(); });
+tiny.hotkey.onRelease((id) => { if (id === 'talk') stopRecording(); });
+```
+
+Every press is followed by one release, even if the hotkey is unregistered while it's down. Holding the keys counts as one press. The release comes when the key itself goes up; letting go of the modifiers first doesn't end it. On Wayland the desktop decides that.
 
 ## combos {#combos}
 
@@ -82,7 +94,7 @@ Keys have the same names on every OS:
 ## platform notes {#platforms}
 
 - **macOS**: no permission is needed — registering a hotkey doesn't involve Accessibility. The combo is taken from every other app while registered.
-- **Windows**: a combo another app has already registered can't be taken; the console says so. Holding the keys down doesn't repeat the event.
+- **Windows**: a combo another app has already registered can't be taken; the console says so.
 - **Linux, X11**: the launcher grabs the key on the root window. An app that runs through XWayland (see [`windowPlacement`](./config#windowPlacement)) takes this route too, not the portal below.
 - **Linux, Wayland**: apps can't grab keys there, so tinyjs asks the desktop through the GlobalShortcuts portal. The desktop shows the user a dialog to approve the shortcuts — listed as "&lt;App&gt;: &lt;id&gt;", so give hotkeys readable ids — and may let them pick a different combo; your combo is only a suggestion. Desktops without the portal never fire the hotkey.
 

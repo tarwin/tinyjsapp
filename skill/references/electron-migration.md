@@ -35,6 +35,8 @@ architecture, not the code.
 | `Menu.setApplicationMenu` | `tiny.menu.set(spec)` — shows in EVERY window on all three OSes; `tiny.win.menu.*` for per-window |
 | `role: 'editMenu'` / `role: 'copy'` etc. | `{ role: 'edit', items: [{ role: 'standard' }, …] }` — stock items by role: `undo` `redo` `cut` `copy` `paste` `selectAll`, or `standard` for all six. macOS adds an Edit menu even if you don't; `standard: false` removes it (⌘C/⌘V keep working) |
 | `globalShortcut` | `tiny.hotkey.register(id, 'cmd+shift+k')` (`cmd` = Ctrl on win/linux) |
+| `second-instance` event | backend `onSecondLaunch({ args, cwd }, app)` (win/linux) |
+| `process.on('uncaughtException')`, `render-process-gone` | backend `onError(err, app)` |
 | `dialog.showOpenDialog` etc. | `tiny.dialog.openFile/openFiles/pickFolder/saveFile/alert/confirm/prompt` |
 | `shell.openExternal/showItemInFolder/trashItem` | `tiny.app.shell.open/reveal/trash` |
 | `app.getPath(name)` | `tiny.app.paths()` / backend `app.paths` (plain object) |

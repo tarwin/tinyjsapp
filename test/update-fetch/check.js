@@ -70,6 +70,7 @@ await tjs.writeFile(inst + '/cli.js', await tjs.readFile(root + 'cli.js'));
 // before the update check even starts.
 await tjs.makeDir(inst + '/runtime');
 await tjs.writeFile(inst + '/runtime/update-signing.js', await tjs.readFile(root + 'runtime/update-signing.js'));
+await tjs.writeFile(inst + '/runtime/win-installer.js', await tjs.readFile(root + 'runtime/win-installer.js'));
 await tjs.writeFile(inst + '/VERSION', enc.encode('v0.0.1\n'));
 const emptyBin = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-nocurl-XXXXXX');
 

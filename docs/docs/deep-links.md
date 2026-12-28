@@ -89,13 +89,13 @@ In a [site wrapper](./site-wrappers#securing) these events reach the wrapped sit
 
 ## single instance {#single-instance}
 
-A built app runs once per user. Opening it again, by its icon, a link, Open With or the command line, brings the running copy forward and hands it the link or files instead of starting a second copy. The hooks fire in the running copy, and on Windows and Linux its main window is shown.
+A built app runs once per user. Opening it again, by its icon, a link, Open With or the command line, brings the running copy forward and hands it the link or files instead of starting a second copy. The hooks fire in the running copy, and on Windows and Linux its main window is shown, unless [`onSecondLaunch`](#second-launch) says not to.
 
 | | how |
 |---|---|
 | **macOS** | LaunchServices does it for the `.app`. Starting the bare `dist/<name>` executable, or the [`--cli` shim](#command-line) that runs it, starts a second copy |
-| **Windows** | a named pipe, `tinyjs-app-<id>-<user>`, locked to this user. A second launch passes its files to the first and exits |
-| **Linux** | a socket, `tinyjs-app-<id>.sock` in `$XDG_RUNTIME_DIR` (or a private `tinyjs-<uid>` folder in the temp dir when that's unset). A second launch passes its files to the first and exits |
+| **Windows** | a named pipe, `tinyjs-app-<id>-<user>`, locked to this user. A second launch passes its files and options to the first and exits |
+| **Linux** | a socket, `tinyjs-app-<id>.sock` in `$XDG_RUNTIME_DIR` (or a private `tinyjs-<uid>` folder in the temp dir when that's unset). A second launch passes its files and options to the first and exits |
 
 The instance is keyed on [`id`](./config#id), so two apps with the same `id` would hand off to each other. Give every app its own. On Windows and Linux a [portable](./portable-apps#windows) copy is its own instance, and doesn't register links or file types.
 
@@ -110,9 +110,31 @@ dist/notes ~/todo.md ./ideas.txt --verbose
 # onOpenFiles(['/Users/me/todo.md', '/Users/me/project/ideas.txt'])
 ```
 
-Arguments starting with `-` are skipped, relative paths are resolved against the current folder, and anything that isn't an existing file or folder is dropped. A URL on the command line is dropped too. Links only arrive through the OS. If the app is already running (on Windows and Linux), the paths go to the running copy.
+Arguments starting with `-` aren't files, so `onOpenFiles` skips them (see [options](#second-launch)). Relative paths are resolved against the current folder, and anything that isn't an existing file or folder is dropped. A URL on the command line is dropped too. Links only arrive through the OS. If the app is already running (on Windows and Linux), the paths go to the running copy.
 
 [`tinyjs build --cli`](./cli#build) writes `dist/bin/<name>` (`<name>.cmd` on Windows), a small script that runs the built app with its arguments, for putting on your PATH. On macOS it runs the bare executable rather than the `.app`, so with the app already open it starts a second copy.
+
+### options {#second-launch}
+
+The first launch reads its arguments from `tjs.args`. When the app is already open, on Windows and Linux, `onSecondLaunch` gets the new ones:
+
+```js
+// backend
+const run = (args, app) => { if (args.includes('--new-note')) app.win.open('note', { url: 'note.html' }); };
+
+export function init(app) { run(tjs.args.slice(1), app); }
+
+export function onSecondLaunch({ args, cwd }, app) {
+  run(args, app);
+  if (args.includes('--toggle-recording')) return false;   // stay in the background
+}
+```
+
+`args` is everything after the program's name, as typed, files included. `cwd` is the folder it was typed in, or `null` from the Linux app menu. Return `false` and the window isn't brought forward, which suits a command bound to a key. The hook also runs when someone opens the app again by its icon, with no `args`; it doesn't run for links and Open With. Pages hear it with `tiny.app.onSecondLaunch(fn)`.
+
+macOS never calls it. `open -a Notes --args --new-note` drops the options when the app is running, so use a [link](#register) like `notes://new` there.
+
+Anything on the computer can start your app with any options. Treat them like [links](#untrusted).
 
 ## becoming the default app {#default-handler}
 

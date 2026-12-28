@@ -9,6 +9,7 @@
 // Runs on txiki.js itself (via the `tinyjs` wrapper script).
 
 import { pinnedKeys, signManifest, verifyManifest } from './runtime/update-signing.js';
+import { dataIsOurs, nsisScript } from './runtime/win-installer.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -1349,6 +1350,21 @@ function validatePortable(cfg) {
 
 // "logFile": true | "<name>": a file in the app's own logs folder, so a name
 // only. The rotated copy goes beside it (log.js).
+// "installer": the Windows setup.exe (build --installer).
+function validateInstaller(cfg) {
+  const i = cfg.installer;
+  if (i == null) return;
+  if (!isPlainObject(i)) fail('tinyjs.json "installer" must be an object, like { "publisher": "Your name" }');
+  for (const k of Object.keys(i)) {
+    if (!['license', 'publisher', 'desktopShortcut'].includes(k))
+      fail(`tinyjs.json "installer" has no "${k}" setting (it takes license, publisher and desktopShortcut)`);
+  }
+  assertProjectRelPath('installer.license', i.license);
+  if (i.license != null && !/\.(txt|md|rtf)$/i.test(i.license)) fail('tinyjs.json "installer.license" must be a .txt, .md or .rtf file');
+  if (i.publisher != null && typeof i.publisher !== 'string') fail('tinyjs.json "installer.publisher" must be text');
+  if (i.desktopShortcut != null && typeof i.desktopShortcut !== 'boolean') fail('tinyjs.json "installer.desktopShortcut" must be true or false');
+}
+
 function validateLogFile(cfg) {
   const v = cfg.logFile;
   if (v == null || typeof v === 'boolean') { cfg.logFile = v ? 'app.log' : null; return; }
@@ -1402,6 +1418,7 @@ async function loadConfig() {
     fail('tinyjs.json "pageOrigin" must be "file" or "app" (got ' + JSON.stringify(cfg.pageOrigin) + ')');
   }
   validatePortable(cfg);
+  validateInstaller(cfg);
   validateLogFile(cfg);
   if (cfg.mainWindow === false && cfg.url) fail('tinyjs.json "url" needs a main window to load into — drop "mainWindow": false');
   cfg.resources = await validateResources(cfg.resources);
@@ -1650,12 +1667,19 @@ const LOG = await startLog(${JSON.stringify({ file: logFile, id: cfg.id, title: 
     version: cfg.version || '0.0.0', tinyjsVersion: await toolVersion(), portable: cfg.portable ?? false })});
 const appMod = await import(${appSrc});`;
 
-  let entry = `import { createApp } from './bridge.js';
+  // Dev only. First, so its log has what the app's modules print as they load.
+  if (dev) await tjs.writeFile(B + '/testing.js', await tjs.readFile(TOOL_DIR + 'runtime/testing.js'));
+  let entry = `${dev ? `import { createControl } from './testing.js';\n` : ''}import { createApp } from './bridge.js';
 ${loadApp}
 
 ${frontendResolver}
 ${resourceResolver}
-
+${!dev ? '' : `
+const control = createControl({
+  file: tjs.env.TINYJS_CONTROL_FILE || ${JSON.stringify(tjs.cwd + '/.build/control.json')},
+  dataDir: tjs.env.TINYJS_TEST_DATA || null,
+  test: !!tjs.env.TINYJS_TEST_DATA,
+});`}
 const app = await createApp({
   isDev: ${JSON.stringify(dev)},
   htmlPath: ${devUrl ? 'FRONTEND' : "FRONTEND + '/index.html'"},
@@ -1670,10 +1694,12 @@ const app = await createApp({
   onMenu: appMod.onMenu,
   onTray: appMod.onTray,
   onHotkey: appMod.onHotkey,
+  onHotkeyRelease: appMod.onHotkeyRelease,
   onContextMenu: appMod.onContextMenu,
   onSystem: appMod.onSystem,
   onOpenUrl: appMod.onOpenUrl,
   onOpenFiles: appMod.onOpenFiles,
+  onSecondLaunch: appMod.onSecondLaunch,
   onNotificationClick: appMod.onNotificationClick,
   onNotificationAction: appMod.onNotificationAction,
   onMediaKey: appMod.onMediaKey,
@@ -1688,6 +1714,7 @@ const app = await createApp({
   onWindowOpen: appMod.onWindowOpen,
   onBeforeQuit: appMod.onBeforeQuit,
   onQuit: appMod.onQuit,
+  onError: appMod.onError,
   url: ${JSON.stringify(cfg.url ?? null)},
   downloads: ${JSON.stringify(cfg.downloads ?? null)},
   popups: ${JSON.stringify(cfg.popups ?? null)},
@@ -1713,10 +1740,10 @@ const app = await createApp({
   rememberWindows: ${JSON.stringify(cfg.rememberWindows ?? false)},
   embedHosts: ${JSON.stringify(cfg.embedHosts ?? null)},
   pageOrigin: ${JSON.stringify(cfg.pageOrigin ?? 'file')},
-  portable: ${JSON.stringify(cfg.portable ?? false)},${logFile ? '\n  logWrite: LOG.write,' : ''}
+  portable: ${JSON.stringify(cfg.portable ?? false)},${logFile ? '\n  logWrite: LOG.write,' : ''}${dev ? '\n  control,' : ''}
 });
 if (appMod.init) appMod.init(app);
-`;
+${dev ? `await control.start(app, appMod.api).catch((e) => console.error('tinyjs: tinyjs mcp and tests can\\'t connect:', e));\n` : ''}`;
 
   if (dev && !devUrl && !cfg.url && fe.reload !== false && await exists(frontendSrc)) {
     // Hot-reload: any frontend change re-renders the page from disk in place.
@@ -1746,7 +1773,7 @@ await watchTree(FRONTEND, () => {
   // error, and a flat exit(0) made that crash look like a normal quit.
   entry += `
 const launcherSt = await app.done;
-if (launcherSt?.term_signal || launcherSt?.exit_status) {
+${dev ? 'await control.stop();\n' : ''}if (launcherSt?.term_signal || launcherSt?.exit_status) {
   console.error('tinyjs: webview launcher ' + (launcherSt.term_signal
     ? 'killed by ' + launcherSt.term_signal
     : 'exited with status ' + launcherSt.exit_status));
@@ -2366,11 +2393,16 @@ function registrableDomain(host, psl) {
   return { reg, tenant: reg === host && priv };
 }
 
-async function loadPsl() {
+// Where the CLI keeps downloads it can fetch again.
+function cacheDir() {
   const home = tjs.env.HOME || tjs.env.USERPROFILE || '';
-  const base = IS_WIN ? (tjs.env.LOCALAPPDATA || home + '\\AppData\\Local') + '\\tinyjs'
+  return IS_WIN ? (tjs.env.LOCALAPPDATA || home + '\\AppData\\Local') + '\\tinyjs'
     : IS_LINUX ? (tjs.env.XDG_CACHE_HOME || home + '/.cache') + '/tinyjs'
     : home + '/Library/Caches/tinyjs';
+}
+
+async function loadPsl() {
+  const base = cacheDir();
   const path = base + '/public-suffix-list.dat';
   let dat = null;
   try {
@@ -2715,14 +2747,10 @@ async function ensureLauncherFresh() {
   }
 }
 
-async function cmdDev() {
-  const cfg = await loadConfig();
-  maybeNotifyUpdate(); // fire-and-forget; prints if a newer release exists
-  await ensureLauncherFresh();
-
-  // Frontend dev server (vite etc.): spawn it, wait until it responds, and
-  // point the window at it. HMR replaces tinyjs' own frontend watcher; the
-  // tiny.* bridge is injected into any origin, so it works over http too.
+// Frontend dev server (vite etc.): spawn it, wait until it responds, and
+// point the window at it. HMR replaces tinyjs' own frontend watcher; the
+// tiny.* bridge is injected into any origin, so it works over http too.
+async function startDevServer(cfg) {
   let devServer = null;
   const fe = cfg.frontend ?? {};
   if (fe.devUrl) {
@@ -2749,6 +2777,51 @@ async function cmdDev() {
       fail('frontend dev server did not respond at ' + fe.devUrl);
     }
   }
+  return devServer;
+}
+
+// What the generated dev app is started with (`tinyjs dev`, `tinyjs test`).
+async function devAppEnv(cfg) {
+  // An explicit TINYJS_LAUNCHER in the environment wins (matches the
+  // bridge's own precedence) — useful for testing a different build.
+  const devEnv = { ...tjs.env, TINYJS_LAUNCHER: tjs.env.TINYJS_LAUNCHER || (TOOL_DIR + 'native/' + (IS_WIN ? 'launcher-win.exe' : IS_LINUX ? 'launcher-linux' : 'launcher-macos')) };
+  // Show the project's own icon while developing, on every platform: the
+  // titlebar/taskbar on Windows and Linux, the Dock tile on macOS. Without
+  // it a dev run wears the terminal's icon, which makes it indistinguishable
+  // from every other dev run you have open.
+  const iconSrc = cfg.icon || 'icon.png';
+  if (await exists(iconSrc)) devEnv.TINYJS_ICON = tjs.cwd + '/' + iconSrc;
+  // About-panel credit line (see the TinyjsAttribution plist key).
+  if (cfg.attribution) devEnv.TINYJS_ATTRIBUTION = String(cfg.attribution);
+  // Linux: the app id names the WM class (window ↔ .desktop matching).
+  if (IS_LINUX) devEnv.TINYJS_APP_ID = cfg.id;
+  // Dev always has devtools (F12), whatever the manifest says — the
+  // launcher reads this env directly; the bridge only overrides it when
+  // the manifest raises debug to 'open'. Seeded as 'dev', NOT '1': every
+  // launcher treats any non-empty value as devtools-on, but the bridge's
+  // message trace fires only on an explicit user-set value ('1'/'open') —
+  // seeding '1' had every dev run spewing the full bridge log. Keep the
+  // sentinel short: launcher-win reads this into char[8].
+  if (!devEnv.TINYJS_DEBUG) devEnv.TINYJS_DEBUG = 'dev';
+  return devEnv;
+}
+
+// Absolute entry path with uniform native separators: txiki's Windows
+// relative-import resolution breaks on a relative main module and on
+// mixed / and \ in its path.
+const devEntryPath = (B) => (IS_WIN
+  ? tjs.cwd + '\\' + B.replace(/\//g, '\\') + '\\entry.js'
+  : tjs.cwd + '/' + B + '/entry.js');
+
+// A script of ours for tjs to run, for the same reason.
+const toolScript = (f) => (IS_WIN ? (TOOL_DIR + f).replace(/\//g, '\\') : TOOL_DIR + f);
+
+async function cmdDev() {
+  const cfg = await loadConfig();
+  maybeNotifyUpdate(); // fire-and-forget; prints if a newer release exists
+  await ensureLauncherFresh();
+  const devServer = await startDevServer(cfg);
+  const fe = cfg.frontend ?? {};
 
   // Backend changes need a fresh process, so we watch the backend's OWN
   // folder. The vanilla layout keeps backend and frontend side by side
@@ -2789,38 +2862,11 @@ async function cmdDev() {
   while (true) {
     const B = await generateBuild(cfg, true);
     restarting = false;
-    // Absolute entry path with uniform native separators: txiki's Windows
-    // relative-import resolution breaks on a relative main module and on
-    // mixed / and \ in its path.
-    const entryPath = IS_WIN
-      ? (tjs.cwd + '\\' + B.replace(/\//g, '\\') + '\\entry.js')
-      : tjs.cwd + '/' + B + '/entry.js';
-    // An explicit TINYJS_LAUNCHER in the environment wins (matches the
-    // bridge's own precedence) — useful for testing a different build.
-    const devEnv = { ...tjs.env, TINYJS_LAUNCHER: tjs.env.TINYJS_LAUNCHER || (TOOL_DIR + 'native/' + (IS_WIN ? 'launcher-win.exe' : IS_LINUX ? 'launcher-linux' : 'launcher-macos')) };
-    // Show the project's own icon while developing, on every platform: the
-    // titlebar/taskbar on Windows and Linux, the Dock tile on macOS. Without
-    // it a dev run wears the terminal's icon, which makes it indistinguishable
-    // from every other dev run you have open.
-    const iconSrc = cfg.icon || 'icon.png';
-    if (await exists(iconSrc)) devEnv.TINYJS_ICON = tjs.cwd + '/' + iconSrc;
-    // About-panel credit line (see the TinyjsAttribution plist key).
-    if (cfg.attribution) devEnv.TINYJS_ATTRIBUTION = String(cfg.attribution);
-    // Linux: the app id names the WM class (window ↔ .desktop matching).
-    if (IS_LINUX) devEnv.TINYJS_APP_ID = cfg.id;
-    // Dev always has devtools (F12), whatever the manifest says — the
-    // launcher reads this env directly; the bridge only overrides it when
-    // the manifest raises debug to 'open'. Seeded as 'dev', NOT '1': every
-    // launcher treats any non-empty value as devtools-on, but the bridge's
-    // message trace fires only on an explicit user-set value ('1'/'open') —
-    // seeding '1' had every dev run spewing the full bridge log. Keep the
-    // sentinel short: launcher-win reads this into char[8].
-    if (!devEnv.TINYJS_DEBUG) devEnv.TINYJS_DEBUG = 'dev';
-    child = tjs.spawn([tjs.exePath, 'run', entryPath], {
+    child = tjs.spawn([tjs.exePath, 'run', devEntryPath(B)], {
       stdin: 'inherit',
       stdout: 'inherit',
       stderr: 'inherit',
-      env: devEnv,
+      env: await devAppEnv(cfg),
     });
     const st = await child.wait();
     if (!restarting) {
@@ -2828,6 +2874,94 @@ async function cmdDev() {
       tjs.exit(st.exit_status ?? 0);
     }
   }
+}
+
+// `tinyjs mcp`: lets a coding agent start the app and use it (runtime/mcp.js).
+// stdout is the protocol's, so nothing else may print there.
+async function cmdMcp() {
+  console.log = console.info = console.error;
+  if (args[0]) tjs.chdir(args[0]);
+  await loadConfig();
+  const { serveMcp } = await import('./runtime/mcp.js');
+  await serveMcp({
+    file: tjs.cwd + '/.build/control.json',
+    version: (await toolVersion()).replace(/^v/, ''),
+    async start({ freshData }) {
+      const data = freshData ? await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-mcp-XXXXXX') : null;
+      let output = '';
+      const child = tjs.spawn([tjs.exePath, 'run', toolScript('cli.js'), 'dev'], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        env: { ...tjs.env, ...(data && { TINYJS_TEST_DATA: data }) } });
+      for (const s of [child.stdout, child.stderr]) (async () => {
+        for (const rd = s.getReader(); ;) {
+          const { value, done } = await rd.read();
+          if (done) return;
+          output = (output + dec.decode(value)).slice(-6000);
+        }
+      })().catch(() => {});
+      const me = { exited: false, output: () => output, kill: () => child.kill(),
+        cleanup: async () => { if (data) await rmTree(data).catch(() => {}); } };
+      me.done = child.wait().then(() => { me.exited = true; });
+      return me;
+    },
+  });
+  tjs.exit(0);
+}
+
+// `tinyjs test [file or folder…] [-t name]`: runs test/**/*.test.js and .ts,
+// one process per file (runtime/test-runner.js).
+async function cmdTest() {
+  const paths = [];
+  let grep = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-t') grep = args[++i] ?? fail('tinyjs test -t needs part of a test\'s name');
+    else if (args[i].startsWith('-')) fail('unknown option: ' + args[i]);
+    else paths.push(args[i].replace(/\\/g, '/').replace(/\/+$/, ''));
+  }
+  const cfg = await loadConfig();
+  const files = [];
+  for (const p of paths.length ? paths : ['test']) {
+    if (!(await exists(p))) fail(paths.length ? p + ' not found' : 'no test/ folder. Put tests in test/<name>.test.js, see https://tinyjs.app/docs/testing');
+    if ((await tjs.stat(p)).isDirectory) {
+      for (const [rel, bytes] of await filesUnder(p)) if (bytes !== IS_DIR && /\.test\.[jt]s$/.test(rel) && !/(^|\/)node_modules\//.test(rel)) files.push(p + '/' + rel);
+    } else files.push(p);
+  }
+  if (!files.length) fail('no tests: they are files named <name>.test.js or .ts');
+  files.sort();
+  await ensureLauncherFresh();
+  const devServer = await startDevServer(cfg);
+  // The build replaces .build/, and with it how `tinyjs mcp` finds a `tinyjs
+  // dev` that is running right now.
+  const running = await tjs.readFile('.build/control.json').catch(() => null);
+  const B = await generateBuild({ ...cfg, frontend: { ...cfg.frontend, reload: false } }, true);
+  if (running) {
+    await tjs.writeFile('.build/control.json', running);
+    if (!IS_WIN) await tjs.chmod('.build/control.json', 0o600);
+  }
+  const env = await devAppEnv(cfg);
+  const total = { passed: 0, failed: 0, skipped: 0 };
+  for (const [i, f] of files.entries()) {
+    console.log(f);
+    let path = (/^([A-Za-z]:)?\//.test(f) ? '' : tjs.cwd.replace(/\\/g, '/') + '/') + f;
+    if (f.endsWith('.ts')) {
+      const out = `.build/test/${i}-${f.split('/').pop().replace(/ts$/, 'js')}`;
+      await tjs.makeDir('.build/test', { recursive: true });
+      await runEsbuild(f, ['--bundle', '--format=esm', '--platform=neutral', '--main-fields=module,main', '--external:tjs:*', '--log-level=warning'], out);
+      path = tjs.cwd.replace(/\\/g, '/') + '/' + out;
+    }
+    const result = tjs.cwd + '/.build/test-result.json';
+    await tjs.remove(result).catch(() => {});
+    const p = tjs.spawn([tjs.exePath, 'run', toolScript('runtime/test-runner.js'), JSON.stringify({
+      url: IS_WIN ? 'file:///' + encodeURI(path) : path, name: path.split('/').pop(), dir: tjs.cwd.replace(/\\/g, '/'),
+      entry: devEntryPath(B), shots: tjs.cwd.replace(/\\/g, '/') + '/.build/test-failures', result, grep,
+    })], { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit', env });
+    await p.wait();
+    const r = await tjs.readFile(result).then((b) => JSON.parse(dec.decode(b)), () => null);
+    if (!r) { console.log('  FAIL  the test file itself failed'); total.failed++; }
+    for (const k in r ?? {}) total[k] += r[k];
+  }
+  devServer?.kill();
+  console.log(`\n${total.passed} passed, ${total.failed} failed` + (total.skipped ? `, ${total.skipped} skipped` : ''));
+  tjs.exit(total.failed ? 1 : 0);
 }
 
 // Installer disk image: the .app plus an /Applications shortcut. Kept as a
@@ -3040,6 +3174,8 @@ async function cmdBuild() {
     }
     await shipExtras(cfg, 'dist', 'dist/');
     await maybeWriteCliShim(cfg, null);
+    // Last: it packs the whole of dist/ as it is now.
+    if (args.includes('--installer')) await makeInstaller(cfg);
     console.log('==> done');
     console.log(`run it:  .\\dist\\${cfg.name}.exe`);
     return;
@@ -3452,14 +3588,17 @@ async function cmdBuild() {
 // tinyjs running them (an x64 tinyjs on Windows on ARM builds x64 apps).
 const MAC_ARCHS = ['arm64', 'x86_64'];
 const MAC_LABEL = { arm64: 'Apple Silicon', x86_64: 'Intel' };
+const WIN_ONLY_INSTALLER = 'tinyjs: --installer only applies to Windows builds — ignoring it here';
 const MAC_TARGET = (() => {
   if (!['build', 'publish', 'notarize'].includes(cmd)) return null;
   const ai = args.indexOf('--arch');
   if (IS_WIN || IS_LINUX) {
     if (ai >= 0 || args.includes('--universal'))
       console.log('tinyjs: --arch / --universal only apply to macOS builds — ignoring them here');
+    if (IS_LINUX && args.includes('--installer')) console.log(WIN_ONLY_INSTALLER);
     return null;
   }
+  if (args.includes('--installer')) console.log(WIN_ONLY_INSTALLER);
   const raw = String((ai >= 0 ? args[ai + 1] : tjs.env.TINYJS_ARCH) ?? '').toLowerCase();
   const universal = args.includes('--universal') || tjs.env.TINYJS_UNIVERSAL === '1';
   if (!raw) return universal ? 'universal' : null;
@@ -3615,6 +3754,102 @@ async function reportMacArchs(cfg, APP) {
     console.log(`note: won't open on Intel Macs — ${lacking} ${lacking.includes(' and ') ? 'have' : 'has'} no x86_64 slice.`);
     console.log('      Build an Intel copy with --arch x86_64, or one app for both with --universal.');
   }
+}
+
+// ---- Windows setup.exe -----------------------------------------------------
+// `build --installer` / `publish --installer`. The script is written by
+// runtime/win-installer.js; this fetches what it needs and runs NSIS.
+const NSIS_VERSION = '3.13';
+// sha256 of nsis-3.13.zip, checked 2026-12-27 against the one Homebrew's
+// makensis formula pins. Change it together with the version.
+const NSIS_SHA256 = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8';
+// Microsoft's small WebView2 installer. The link always gives the newest one,
+// so there's no hash to pin: its signature is checked instead.
+const WEBVIEW2_SETUP_URL = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+
+const system32 = (exe) => (tjs.env.SystemRoot || tjs.env.SYSTEMROOT || 'C:\\Windows') + '\\System32\\' + exe;
+
+// x86_64 has no suffix, as with the update zip.
+async function setupExeName(cfg) {
+  return `${cfg.name}-${cfg.version || '0.0.0'}` + ((await hostArch()) === 'arm64' ? '-arm64' : '') + '-setup.exe';
+}
+
+// A cached download that passes `check`, fetched again when it doesn't. The
+// cache is user-writable and this ends up in what the developer ships, so it's
+// checked on every use, like fetchTxiki's (#26).
+async function cachedDownload(file, url, what, check) {
+  const path = cacheDir() + '\\' + file;
+  if ((await exists(path)) && (await check(path))) return path;
+  console.log('==> downloading ' + what);
+  await tjs.makeDir(cacheDir(), { recursive: true });
+  const part = path + '.part';
+  if (!(await tryRun([system32('curl.exe'), '-fSsL', '--retry', '3', '--proto', '=https', '--proto-redir', '=https', '-o', part, url],
+                     { stderr: 'inherit' })))
+    fail(`couldn't download ${what} from ${url}`);
+  if (!(await check(part))) {
+    await tjs.remove(part).catch(() => {});
+    fail(`${what} from ${url} isn't the file it should be — refusing to use it`);
+  }
+  await tjs.remove(path).catch(() => {});
+  await tjs.rename(part, path);
+  return path;
+}
+
+async function signedByMicrosoft(path) {
+  return tryRun([system32('WindowsPowerShell\\v1.0\\powershell.exe'), '-NoProfile', '-NonInteractive', '-Command',
+    '$s = Get-AuthenticodeSignature -LiteralPath $env:TINYJS_CHECK_FILE; ' +
+    "if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }; exit 1"],
+    { env: { ...ps51Env(), TINYJS_CHECK_FILE: path } });
+}
+
+async function makeInstaller(cfg) {
+  const opts = cfg.installer ?? {};
+  if (opts.license && !(await exists(opts.license))) fail(`"installer.license": ${opts.license} doesn't exist`);
+  const nsisZip = await cachedDownload(`nsis-${NSIS_VERSION}.zip`,
+    `https://downloads.sourceforge.net/project/nsis/NSIS%203/${NSIS_VERSION}/nsis-${NSIS_VERSION}.zip`,
+    `NSIS ${NSIS_VERSION}`, async (p) => (await sha256Of(p)) === NSIS_SHA256);
+  const webview2 = await cachedDownload('MicrosoftEdgeWebview2Setup.exe', WEBVIEW2_SETUP_URL,
+    "Microsoft's WebView2 installer", signedByMicrosoft);
+
+  const name = await setupExeName(cfg);
+  console.log('==> building ' + name);
+  const dir = '.build/installer';
+  await rmTree(dir);
+  await tjs.makeDir(dir, { recursive: true });
+  await run([system32('tar.exe'), '-xf', nsisZip, '-C', dir]);
+  await copyFile(webview2, dir + '/webview2-setup.exe');
+  const png = cfg.icon || 'icon.png';
+  let icon = null, art = null;
+  if (await exists(png)) {
+    const draw = (mode, file) => tryRun([TOOL_DIR + 'native/launcher-win.exe', mode, tjs.cwd + '/' + png,
+                                         tjs.cwd + '/' + dir + '/' + file], { stderr: 'inherit' });
+    if (await draw('--write-ico', 'app.ico')) icon = 'app.ico';
+    if (await draw('--setup-art', 'art.bmp')) art = 'art.bmp';
+    if (!icon || !art) console.log(`    WARNING: could not use ${png} in the setup — it shows NSIS's own artwork.`);
+  }
+  let license = null;
+  if (opts.license) {
+    license = /\.rtf$/i.test(opts.license) ? 'license.rtf' : 'license.txt';
+    const bytes = await tjs.readFile(opts.license);
+    // The licence box wants CRLF, and a mark to tell UTF-8 from the PC's own
+    // code page.
+    await tjs.writeFile(dir + '/' + license, license.endsWith('.rtf') ? bytes
+      : enc.encode('\ufeff' + dec.decode(bytes).replace(/^\ufeff/, '').replace(/\r?\n/g, '\r\n')));
+  }
+  await tjs.writeFile(dir + '/setup.nsi', enc.encode('\ufeff' + nsisScript({
+    name: cfg.name, title: cfg.title, id: cfg.id, version: cfg.version || '0.0.0',
+    arch: await hostArch(), publisher: opts.publisher, desktopShortcut: !!opts.desktopShortcut,
+    portable: cfg.portable, icon, art, license, webview2: 'webview2-setup.exe', dist: '../../dist', out: name,
+  })));
+  // /V2: warnings and errors only.
+  await run([`${tjs.cwd}/${dir}/nsis-${NSIS_VERSION}/makensis.exe`.replace(/\//g, '\\'), '/V2', '/INPUTCHARSET', 'UTF8', 'setup.nsi'],
+            { cwd: tjs.cwd + '/' + dir });
+  await tjs.rename(dir + '/' + name, 'dist/' + name);
+  if (!dataIsOurs(cfg.id))
+    console.log(`note: the uninstaller won't offer to delete saved data: "id" (${cfg.id}) should look like com.example.app`);
+  if (!opts.publisher)
+    console.log('note: set "installer": { "publisher": "…" } to show who makes it in Windows Settings');
+  console.log('==> dist/' + name);
 }
 
 // Submit dist/<Title>.app to Apple notarization and staple the ticket.
@@ -3797,6 +4032,7 @@ async function cmdPublish() {
   const zipName = cfg.name + '-' + version +
     (IS_WIN ? (winArch === 'arm64' ? '-win-arm64.zip' : '-win.zip') : IS_LINUX ? '-linux-' + linuxArch + '.tar.gz' : MAC_SUFFIX + '.zip');
   if (!prev) await rmTree(PUB);
+  const setup = IS_WIN && args.includes('--installer') ? await setupExeName(cfg) : null;
   console.log('==> packing ' + zipName);
   if (IS_LINUX) {
     // Stage dist/ under a named folder so the tarball's one top-level entry
@@ -3821,8 +4057,13 @@ async function cmdPublish() {
     const stage = '.build/publish-stage';
     await rmTree(stage);
     await tjs.makeDir(stage + '/' + cfg.name, { recursive: true });
+    // The setup goes beside the zip, not in it.
+    if (setup) await tjs.rename('dist/' + setup, '.build/' + setup);
     await copyTree('dist', stage + '/' + cfg.name);
+    // An earlier publish of this version is back in dist/publish by now.
+    await rmTree(stage + '/' + cfg.name + '/publish');
     await tjs.makeDir(PUB, { recursive: true });
+    if (setup) await tjs.rename('.build/' + setup, PUB + '/' + setup);
     const tar = (tjs.env.SystemRoot || tjs.env.SYSTEMROOT || 'C:\\Windows') + '\\System32\\tar.exe';
     await run([tar, '-a', '-cf', PUB + '/' + zipName, '-C', stage, cfg.name]);
   } else {
@@ -3872,6 +4113,7 @@ async function cmdPublish() {
   for (const z of kept.filter(Boolean).map((m) => m.url.replace(/.*\//, '')).filter((z) => z !== zipName))
     console.log('    ' + z + '   (kept from an earlier publish of this version)');
   console.log('    ' + zipName);
+  if (setup) console.log('    ' + setup + '   (for your download page; updates use the zip)');
   if (MAC_SUFFIX && !manifest.mac.arm64) {
     console.log('note: no arm64 build in this manifest yet — apps built before per-arch');
     console.log('      manifests only read the top-level url; publish --arch arm64 too.');
@@ -3885,7 +4127,7 @@ async function cmdPublish() {
     console.log('note: no "update": { "url": … } in tinyjs.json — the manifest url is a');
     console.log('placeholder; set update.url so shipped apps know where to check.');
   }
-  console.log('upload both files to the directory update.url points at.');
+  console.log(`upload ${setup ? 'the zip and the manifest' : 'both files'} to the directory update.url points at.`);
 }
 
 async function cmdVersion() {
@@ -4158,6 +4400,8 @@ switch (cmd) {
   case 'new': await cmdNew(); break;
   case 'wrap': await cmdWrap(); break;
   case 'dev': await cmdDev(); break;
+  case 'test': await cmdTest(); break;
+  case 'mcp': await cmdMcp(); break;
   case 'doctor': await cmdDoctor(); break;
   case 'build': await cmdBuild(); break;
   case 'publish': await cmdPublish(); break;
@@ -4186,9 +4430,14 @@ usage:
                       --origins exact|subdomains|url,… (default: exact),
                       --yes (skip the origins prompt)
   tinyjs dev          run the app in the current directory
+  tinyjs test [file]  run test/**/*.test.js (or .ts): each test starts the app
+                      with empty data and uses it (-t name: only those)
+  tinyjs mcp [dir]    MCP server for coding agents: start the app, read its
+                      pages, click, type, take pictures
   tinyjs build        build dist/<name> and dist/<Name>.app (--dmg: also a disk image;
                       --arch arm64|x86_64: macOS .app for that CPU, from any Mac;
-                      --universal: one macOS .app for Apple Silicon + Intel)
+                      --universal: one macOS .app for Apple Silicon + Intel;
+                      --installer: Windows, also a setup.exe)
   tinyjs publish      build + zip the .app + auto-update manifest (takes --arch /
                       --universal; run once per --arch, the manifest merges both)
                       (--notes "text" | --notes-file FILE → manifest notes)
@@ -4198,6 +4447,7 @@ usage:
                       accepted after that; re-sign with --sign-manifest to extend)
                       (--signed-only: no plain fields, so apps without a key see
                       no update)
+                      (--installer: Windows, also a setup.exe for downloads)
   tinyjs notarize     submit dist/<Name>.app to Apple notarization + staple
                       (--dmg: also rebuild dist/<name>-<version>.dmg from the
                       stapled .app; auto-rebuilt if a dmg already exists;

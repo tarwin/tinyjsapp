@@ -31,8 +31,9 @@ const results = await r.json();
 | `body` | a string, `ArrayBuffer`, typed array, `Blob` or `URLSearchParams` |
 | `redirect` | `'follow'` (default), `'manual'` or `'error'` |
 | `stream` | `true` for a live body — see [streaming](#stream) |
+| `signal` | an `AbortSignal` that [stops the request](#abort) |
 
-Other `fetch` options (`signal`, `credentials`, `mode`, `cache`, …) are ignored.
+Other `fetch` options (`credentials`, `mode`, `cache`, …) are ignored.
 
 How it differs from `window.fetch`:
 
@@ -40,8 +41,19 @@ How it differs from `window.fetch`:
 - **It's a separate client.** The webview's cookies aren't sent and no `Origin` header is added. You may set headers a browser forbids, such as `Cookie`.
 - **Errors reject with a string**, like every `tiny` call: a network failure or an invalid header gives `catch (msg)` the message, not a `TypeError`. An HTTP error status (404, 500) is not an error: it resolves with `r.ok === false`.
 - **The whole body is read first.** Without `stream`, the backend downloads the full response before the promise resolves. For a large download or a response that never ends, use `stream: true`.
-- **No abort.** `signal` isn't supported. A streaming body can be stopped with `reader.cancel()`.
 - **`r.url` and `r.redirected`** report the address after redirects, as in a browser.
+
+### stopping a request {#abort}
+
+```js
+const c = new AbortController();
+cancelButton.onclick = () => c.abort();
+const r = await tiny.fetch(url, { signal: c.signal });
+
+await tiny.fetch(url, { signal: AbortSignal.timeout(10000) });   // give up after 10 s
+```
+
+The promise rejects with the signal's reason, an `AbortError` or `TimeoutError` unless you gave another, and the backend closes the connection. With `stream: true` the signal also stops the body.
 
 ### redirects {#redirects}
 
@@ -69,7 +81,44 @@ for (;;) {
 }
 ```
 
-`reader.cancel()` closes the upstream connection. So does closing the window or reloading the page that started it. A connection error while streaming makes `reader.read()` reject.
+`reader.cancel()` closes the upstream connection. So does a [`signal`](#abort), closing the window or reloading the page that started it. A connection error while streaming makes `reader.read()` reject.
+
+## sending a file {#upload}
+
+`app.upload(url, path, opts)`, in the backend, sends a file straight from disk. It never holds the whole file in memory, and it reports progress. `tiny.fetch` does neither: its body crosses from the page to the backend in one piece.
+
+```js
+// backend
+export const api = {
+  async sendVideo({ path }, app, meta) {
+    const r = await app.upload('https://example.com/videos', path, {
+      headers: { authorization: `Bearer ${token}` },
+      onProgress: ({ sent, total }) => app.window(meta.window).push('upload', { sent, total }),
+    });
+    return r.status;
+  },
+};
+
+// page
+tiny.api.on('upload', ({ sent, total }) => { bar.value = sent / total; });
+const path = await tiny.dialog.openFile({ types: ['mp4'] });
+if (path) await tiny.api.call('sendVideo', { path });
+```
+
+It resolves with the server's `Response`, whatever the status, and rejects if the file can't be read or the connection fails.
+
+| option | |
+|---|---|
+| `method` | `'POST'` by default |
+| `headers` | as in `fetch`. Set `content-type` yourself when the file is the body |
+| `field` | send a form, like a web page's file input, with the file under this name. Without it the file is the whole body |
+| `fields` | more form fields, with `field` |
+| `signal` | an `AbortSignal` that stops it |
+| `onProgress` | called with `{ sent, total }` in bytes, from 0 to the total |
+
+Redirects aren't followed. The file goes through the system's `curl`, which macOS, Windows 10 and later and most Linux systems have; without it the call rejects.
+
+It's a backend call on purpose. A page that could send any path to any server would let one injected script take the user's files. Only expose what your app needs: in the example, check that the path is one the user picked if the page shows content you didn't write.
 
 ## under an api gate {#gate}
 

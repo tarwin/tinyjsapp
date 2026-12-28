@@ -107,6 +107,14 @@ tinyjs notarize --dmg   # submit + staple + REBUILD the dmg from the stapled app
 tinyjs publish     # dist/publish/<name>-<ver>-win.zip (x64) or -win-arm64.zip + manifest fragment
 ```
 
+`tinyjs build --installer` (or `publish --installer`) also writes
+`<name>-<ver>[-arm64]-setup.exe`: the download for people, while the zip stays
+the updater payload. Per user, no admin prompt, `%LOCALAPPDATA%\Programs\<name>`.
+Installs WebView2 if missing. Optional `"installer": { "publisher", "license",
+"desktopShortcut" }`. `/S` = silent, exit 2 = app is open or the folder isn't
+ours. A signature may go on the setup, never on `<name>.exe` (the app is stored
+at its end).
+
 Portable folder in a zip: `<name>.exe` + `launcher.exe` + `frontend/`. No
 codesigning step — https + the manifest's sha256 is the update trust anchor
 (or a signed manifest: `update.publicKey`). Built and packaged ON Windows

@@ -141,6 +141,12 @@ Sidecars not listed keep the entitlements they were built with. See [executables
 
 Files for the person downloading the app — a README, a licence — placed beside it: in the Windows and Linux folder and archive, and at the root of the macOS dmg (never inside the app). `[]` ships none. See [extras](./extras).
 
+### `installer` {#installer}
+
+`object` · Windows
+
+Settings for the [setup.exe](./windows-setup) that `tinyjs build --installer` makes: `publisher`, `license` and `desktopShortcut`. All optional.
+
 ### `helpBook` {#helpBook}
 
 `string` · macOS

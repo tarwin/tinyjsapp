@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 env:
-  TINYJS_VERSION: v0.84.2 # the tinyjs release to build with
+  TINYJS_VERSION: v0.85.0 # the tinyjs release to build with
 
 jobs:
   build:
@@ -39,8 +39,8 @@ jobs:
       matrix:
         include:
           - { name: macos, runner: macos-26, flags: --universal --dmg }
-          - { name: windows-x64, runner: windows-latest }
-          - { name: windows-arm64, runner: windows-11-arm }
+          - { name: windows-x64, runner: windows-latest, flags: --installer }
+          - { name: windows-arm64, runner: windows-11-arm, flags: --installer }
           - { name: linux-x64, runner: ubuntu-24.04 }
           - { name: linux-arm64, runner: ubuntu-24.04-arm }
     defaults:
@@ -179,7 +179,8 @@ Things to change:
 | file | for |
 |---|---|
 | `myapp-1.2.0.dmg` | Mac downloads, Apple silicon and Intel |
-| `myapp-1.2.0-win.zip`, `-win-arm64.zip` | Windows downloads and updates |
+| `myapp-1.2.0-setup.exe`, `-arm64-setup.exe` | Windows downloads: a [setup](./windows-setup) |
+| `myapp-1.2.0-win.zip`, `-win-arm64.zip` | Windows [updates](./auto-update), and people who'd rather not install |
 | `myapp-1.2.0-linux-x86_64.tar.gz`, `-linux-arm64.tar.gz` | Linux downloads and updates |
 | `myapp-1.2.0.zip` | Mac [updates](./auto-update#macos) only. Give people the dmg |
 | `manifest.json` | what installed apps check |
@@ -263,7 +264,7 @@ Anyone who can push to the repository can change the workflow and use its secret
 
 ## Windows {#windows}
 
-tinyjs doesn't sign Windows builds, so Windows can warn people the first time they open a download.
+tinyjs doesn't sign Windows builds, so Windows can warn people the first time they open a download. You can [sign the setup](./windows-setup#signing) with your own certificate.
 
 **Don't sign `<name>.exe` yourself.** The app is stored at the end of that file, and a signature added after it stops the app from starting.
 

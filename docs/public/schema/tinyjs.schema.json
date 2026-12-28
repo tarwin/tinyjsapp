@@ -36,6 +36,16 @@
         "resources": { "$ref": "#/$defs/strings", "description": "Paths inside resources/. Omit to ship the whole folder; [] ships none." },
         "executables": { "$ref": "#/$defs/strings", "description": "Paths inside executables/. Omit for automatic platform selection; [] ships none." },
         "extras": { "$ref": "#/$defs/strings", "description": "Paths inside extras/: files for the person downloading (README, licence), shipped beside the app in the Windows/Linux folder and at the macOS dmg root, never inside the app. Omit to ship the folder's top level plus extras/<os>/; [] ships none." },
+        "installer": {
+          "type": ["object", "null"],
+          "description": "Windows: settings for the setup.exe that tinyjs build --installer makes.",
+          "properties": {
+            "publisher": { "$ref": "#/$defs/optionalString", "description": "Who makes the app, as shown in Windows Settings." },
+            "license": { "$ref": "#/$defs/optionalString", "description": "A .txt, .md or .rtf file people must accept before installing, relative to the project." },
+            "desktopShortcut": { "type": ["boolean", "null"], "description": "Also put a shortcut on the desktop. Default false." }
+          },
+          "additionalProperties": false
+        },
         "executableEntitlements": {
           "type": "object",
           "description": "macOS sidecar filename to codesign entitlement keys. The CLI verifies filenames against shipped executables.",

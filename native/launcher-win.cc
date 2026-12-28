@@ -53,6 +53,7 @@
 #include <aclapi.h>       // instance-pipe DACL (#29.2)
 #include <sddl.h>
 #include <winioctl.h>     // a portable app's drive: USB or built in
+#include <tlhelp32.h>     // what's running from a folder (--running)
 #include <gdiplus.h>
 #include <d2d1.h>         // colour emoji menu icons (loaded at runtime)
 #include <dwrite.h>
@@ -188,6 +189,7 @@ static DWORD g_clip_last_seq = 0;
 static DWORD g_clip_self_seq = 0;
 static std::map<int, std::string> g_hotkeys; // atom id -> string id
 static int g_next_hotkey = 1;
+static std::map<int, WORD> g_hotkeys_down;   // atom id -> its key, while held
 static bool g_theme_dark = false;
 static bool g_asleep = false;
 
@@ -195,6 +197,7 @@ static bool g_asleep = false;
 #define WM_TINY_DISPATCH (WM_APP + 3) // windowless: posted UI work, see below
 #define TIMER_CLIPWATCH 0x7101
 #define TIMER_SCREENS 0x7102   // one `SYS screens` per settled display change
+#define TIMER_HOTKEY 0x7104     // is a held hotkey still down?
 #define TIMER_DEFERSHOW 0x7103 // rememberWindows: show main if the bridge never does
 
 // Hop to the UI thread. webview_dispatch needs the library's instance, which
@@ -4216,12 +4219,30 @@ struct HotkeyReq {
 };
 static void got(const std::string &qid, const std::string &json);  // below
 
+// Every HOTKEY is followed by one HOTKEYUP: when the key is let go, or when the
+// hotkey is removed while it's down. Windows only reports the press, so
+// TIMER_HOTKEY asks about the key for as long as one is held.
+static void hotkey_up(int id) {
+  if (!g_hotkeys_down.erase(id)) return;
+  auto it = g_hotkeys.find(id);
+  if (it != g_hotkeys.end()) pipe_write_line("HOTKEYUP " + it->second);
+}
+
+static void hotkey_poll() {
+  std::vector<int> up;
+  for (auto &h : g_hotkeys_down)
+    if (!(GetAsyncKeyState(h.second) & 0x8000)) up.push_back(h.first);
+  for (int id : up) hotkey_up(id);
+  if (g_hotkeys_down.empty()) KillTimer(g_host, TIMER_HOTKEY);
+}
+
 static void do_hotkey(webview_t, void *arg) {
   HotkeyReq *req = static_cast<HotkeyReq *>(arg);
   // unregister an existing binding for this id either way
   for (auto it = g_hotkeys.begin(); it != g_hotkeys.end();) {
     if (it->second == req->id) {
       UnregisterHotKey(g_host, it->first);
+      hotkey_up(it->first);
       it = g_hotkeys.erase(it);
     } else {
       ++it;
@@ -4558,6 +4579,109 @@ struct PdfHandler : public ICoreWebView2PrintToPdfCompletedHandler {
     return S_OK;
   }
 };
+
+// SNAP: the page as it looks now, as a png in real pixels.
+// WebView2 draws nothing while its controller is invisible or 0x0, and
+// CapturePreview then waits for ever. So a hidden or minimized window is
+// visible and full size to WebView2, not on screen, until the picture is taken.
+static ICoreWebView2Controller *ctrl_for_win(const std::string &id);
+static void wv_sync_visible(HWND hwnd, ICoreWebView2Controller *ctrl);
+static void snap_wake(ICoreWebView2Controller *ctrl);
+static void snap_rest(ICoreWebView2Controller *ctrl);
+struct SnapHandler : public ICoreWebView2CapturePreviewCompletedHandler {
+  ULONG refs = 1;
+  std::string qid, path;
+  IStream *stream = nullptr;                  // in memory
+  ICoreWebView2Controller *woken = nullptr;   // to put back when done
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    if (refs > 1) return --refs;
+    if (stream) stream->Release();
+    if (woken) {
+      snap_rest(woken);
+      woken->Release();
+    }
+    delete this;
+    return 0;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == IID_ICoreWebView2CapturePreviewCompletedHandler) {
+      *ppv = this;
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  std::string save(UINT &w, UINT &h) {
+    HGLOBAL mem = nullptr;
+    STATSTG st = {};
+    if (FAILED(GetHGlobalFromStream(stream, &mem)) ||
+        FAILED(stream->Stat(&st, STATFLAG_NONAME)) || st.cbSize.QuadPart < 24)
+      return "snapshot failed";
+    const unsigned char *b = (const unsigned char *)GlobalLock(mem);
+    if (!b)
+      return "snapshot failed";
+    // a png's size is the first thing in it
+    auto be = [b](int i) { return (UINT)b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]; };
+    w = be(16);
+    h = be(20);
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD n = 0, want = (DWORD)st.cbSize.QuadPart;
+    bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, b, want, &n, nullptr) && n == want;
+    if (f != INVALID_HANDLE_VALUE)
+      CloseHandle(f);
+    GlobalUnlock(mem);
+    return ok ? "" : "could not write " + path;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr) override {
+    UINT w = 0, h = 0;
+    std::string why = SUCCEEDED(hr) ? save(w, h) : "snapshot failed";
+    if (why.empty())
+      got(qid, "{\"ok\":true,\"path\":" + json_escape(path) +
+                   ",\"width\":" + std::to_string(w) +
+                   ",\"height\":" + std::to_string(h) + "}");
+    else
+      got(qid, "{\"ok\":false,\"error\":" + json_escape(why) + "}");
+    return S_OK;
+  }
+};
+
+static void do_snap(webview_t, void *arg) {
+  QReq *req = static_cast<QReq *>(arg);
+  std::string path = wire_unescape(req->rest);
+  if (path.empty()) {
+    wchar_t tmp[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    GetTempFileNameW(tmp, L"tjp", 0, file);
+    DeleteFileW(file);   // the name is what we want; the png goes beside it
+    path = narrow(std::wstring(file) + L".png");
+  }
+  ICoreWebView2 *wv2 = wv2_for_id(req->win);
+  ICoreWebView2Controller *ctrl = ctrl_for_win(req->win);
+  SnapHandler *h = new SnapHandler();
+  h->qid = req->qid;
+  h->path = path;
+  BOOL vis = TRUE;
+  if (!wv2 || !ctrl) {
+    got(req->qid, "{\"ok\":false,\"error\":\"no such window\"}");
+  } else {
+    if (SUCCEEDED(ctrl->get_IsVisible(&vis)) && !vis) {
+      snap_wake(ctrl);
+      ctrl->AddRef();
+      h->woken = ctrl;
+    }
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &h->stream)) ||
+        FAILED(wv2->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                                   h->stream, h)))
+      got(req->qid, "{\"ok\":false,\"error\":\"snapshot failed to start\"}");
+  }
+  h->Release();
+  delete req;
+}
 
 static void do_pdf(webview_t, void *arg) {
   QReq *req = static_cast<QReq *>(arg);
@@ -7143,15 +7267,40 @@ static std::map<HWND, bool> g_wv_visible;
 // BrowserProcessExited seen (see watch_browser_exit); a new controller means a
 // browser is running again, so it clears.
 static bool g_browser_exited = false;
+// Each page's last real size: minimizing makes it 0x0 (do_snap needs it).
+static std::map<HWND, RECT> g_wv_size;
 static void wv_sync_visible(HWND hwnd, ICoreWebView2Controller *ctrl) {
   if (!ctrl || !hwnd)
     return;
+  RECT rc;
+  if (GetClientRect(hwnd, &rc) && !IsRectEmpty(&rc))
+    g_wv_size[hwnd] = rc;
   bool vis = IsWindowVisible(hwnd) && !IsIconic(hwnd);
   auto it = g_wv_visible.find(hwnd);
   if (it != g_wv_visible.end() && it->second == vis)
     return;
   g_wv_visible[hwnd] = vis;
   ctrl->put_IsVisible(vis ? TRUE : FALSE);
+}
+
+static HWND top_of(ICoreWebView2Controller *ctrl) {   // main's sits in a child window
+  HWND hwnd = nullptr;
+  ctrl->get_ParentWindow(&hwnd);
+  return hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+}
+static void snap_wake(ICoreWebView2Controller *ctrl) {
+  RECT rc = {};
+  ctrl->get_Bounds(&rc);
+  auto it = g_wv_size.find(top_of(ctrl));
+  if (IsRectEmpty(&rc) && it != g_wv_size.end())
+    ctrl->put_Bounds(it->second);
+  ctrl->put_IsVisible(TRUE);
+}
+static void snap_rest(ICoreWebView2Controller *ctrl) {
+  HWND hwnd = top_of(ctrl);
+  // whatever the window is now: it may have been shown, or closed, since
+  g_wv_visible.erase(hwnd);
+  wv_sync_visible(hwnd, ctrl);
 }
 
 static TinyWin *win_for_id(const std::string &id) {
@@ -7887,6 +8036,7 @@ static LRESULT CALLBACK secwin_proc(HWND hwnd, UINT msg, WPARAM wp,
   case WM_DESTROY: {
     cap_forget(hwnd);
     g_wv_visible.erase(hwnd);
+    g_wv_size.erase(hwnd);
     std::string id = id_for_hwnd(hwnd);
     if (!id.empty()) {
       TinyWin *tw = g_windows[id];
@@ -10118,11 +10268,19 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     return 0;
   case WM_HOTKEY: {
     auto it = g_hotkeys.find((int)wp);
-    if (it != g_hotkeys.end())
+    if (it != g_hotkeys.end()) {
+      hotkey_up(it->first);   // pressed again before the timer saw the release
       pipe_write_line("HOTKEY " + it->second);
+      g_hotkeys_down[it->first] = HIWORD(lp);
+      SetTimer(hwnd, TIMER_HOTKEY, 15, nullptr);
+    }
     return 0;
   }
   case WM_TIMER:
+    if (wp == TIMER_HOTKEY) {
+      hotkey_poll();
+      return 0;
+    }
     if (wp == TIMER_SCREENS) {
       KillTimer(hwnd, TIMER_SCREENS);
       pipe_write_line("SYS screens");
@@ -11181,6 +11339,21 @@ static void pipe_read_loop() {
           continue;
         tiny_dispatch(do_say,
                          new QReq{line.substr(4, sp - 4), line.substr(sp + 1)});
+      } else if (line.rfind("SNAP ", 0) == 0) {
+        size_t sp = line.find(' ', 5);
+        if (sp == std::string::npos)
+          continue;
+        tiny_dispatch(do_snap,
+                         new QReq{line.substr(5, sp - 5), line.substr(sp + 1), ""});
+      } else if (line.rfind("SNAP@", 0) == 0) {
+        // SNAP@<winid> <qid> <path>
+        size_t sp0 = line.find(' ', 5);
+        size_t sp = sp0 == std::string::npos ? sp0 : line.find(' ', sp0 + 1);
+        if (sp == std::string::npos)
+          continue;
+        tiny_dispatch(do_snap,
+                         new QReq{line.substr(sp0 + 1, sp - sp0 - 1),
+                                  line.substr(sp + 1), line.substr(5, sp0 - 5)});
       } else if (line.rfind("PDF ", 0) == 0) {
         size_t sp = line.find(' ', 4);
         if (sp == std::string::npos)
@@ -11355,6 +11528,8 @@ static void pipe_read_loop() {
 // icon embedding — `launcher-win.exe --embed-icon <exe> <png>` is the build
 // step that stamps dist exes with the app icon (the launcher already links
 // GDI+, so the CLI shells out to it instead of needing windres).
+// `--write-ico <png> <ico>` writes the same frames as a file, for the setup
+// (NSIS takes its icon as an .ico).
 
 #pragma pack(push, 2)
 struct GrpIconDirEntry {
@@ -11390,21 +11565,93 @@ static std::vector<BYTE> icon_frame_png(Gdiplus::Bitmap *src, int size) {
   return out;
 }
 
-static int embed_icon(const std::string &exe, const std::string &png) {
+static const int ICON_SIZES[] = {16, 24, 32, 48, 64, 128, 256};
+
+// One png blob per ICON_SIZES entry (PNG-compressed icon frames are valid from
+// Vista on for every size); empty when the source can't be read.
+static std::vector<std::vector<BYTE>> icon_frames(const char *mode,
+                                                  const std::string &png) {
+  std::vector<std::vector<BYTE>> frames;
   if (!ensure_gdiplus() || !png_encoder_clsid())
-    return 1;
+    return frames;
   Gdiplus::Bitmap *src = Gdiplus::Bitmap::FromFile(widen(png).c_str());
   if (!src || src->GetLastStatus() != Gdiplus::Ok) {
-    std::fprintf(stderr, "embed-icon: cannot read %s\n", png.c_str());
+    std::fprintf(stderr, "%s: cannot read %s\n", mode, png.c_str());
     delete src;
-    return 1;
+    return frames;
   }
-  // PNG-compressed icon frames are valid from Vista on for every size.
-  const int sizes[] = {16, 24, 32, 48, 64, 128, 256};
-  std::vector<std::vector<BYTE>> frames;
-  for (int s : sizes)
+  for (int s : ICON_SIZES)
     frames.push_back(icon_frame_png(src, s));
   delete src;
+  return frames;
+}
+
+static int write_ico(const std::string &png, const std::string &ico) {
+  std::vector<std::vector<BYTE>> frames = icon_frames("write-ico", png);
+  if (frames.empty())
+    return 1;
+  // On disk an entry ends in a 4-byte file offset where the resource form has
+  // a 2-byte id, so this writes the fields itself.
+  std::vector<BYTE> out;
+  auto put = [&](DWORD v, int n) {
+    for (int i = 0; i < n; i++)
+      out.push_back((BYTE)(v >> (8 * i)));
+  };
+  put(0, 2), put(1, 2), put((DWORD)frames.size(), 2);
+  DWORD at = 6 + 16 * (DWORD)frames.size();
+  for (size_t i = 0; i < frames.size(); i++) {
+    int s = ICON_SIZES[i] == 256 ? 0 : ICON_SIZES[i];
+    put(s, 1), put(s, 1), put(0, 2), put(1, 2), put(32, 2);
+    put((DWORD)frames[i].size(), 4), put(at, 4);
+    at += (DWORD)frames[i].size();
+  }
+  for (const std::vector<BYTE> &f : frames)
+    out.insert(out.end(), f.begin(), f.end());
+  HANDLE h = CreateFileW(widen(ico).c_str(), GENERIC_WRITE, 0, nullptr,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  DWORD n = 0;
+  bool ok = h != INVALID_HANDLE_VALUE &&
+            WriteFile(h, out.data(), (DWORD)out.size(), &n, nullptr) &&
+            n == out.size();
+  if (h != INVALID_HANDLE_VALUE)
+    CloseHandle(h);
+  if (!ok)
+    std::fprintf(stderr, "write-ico: cannot write %s\n", ico.c_str());
+  return ok ? 0 : 1;
+}
+
+// The panel on the left of the setup's first and last pages (164x314 there,
+// drawn at three times that for high-DPI screens): the app's icon on light
+// grey, instead of NSIS's own artwork.
+static int write_setup_art(const std::string &png, const std::string &bmp) {
+  if (!ensure_gdiplus() || !png_encoder_clsid())
+    return 1;
+  Gdiplus::Bitmap src(widen(png).c_str());
+  if (src.GetLastStatus() != Gdiplus::Ok) {
+    std::fprintf(stderr, "setup-art: cannot read %s\n", png.c_str());
+    return 1;
+  }
+  const int W = 492, H = 942, ICON = 240;
+  Gdiplus::Bitmap out(W, H, PixelFormat24bppRGB);
+  Gdiplus::Graphics g(&out);
+  g.Clear(Gdiplus::Color(255, 243, 243, 243));
+  g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+  g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+  g.DrawImage(&src, (W - ICON) / 2, (H - ICON) / 2, ICON, ICON);
+  // GDI+'s built-in BMP encoder
+  static const CLSID bmp_clsid = {
+      0x557cf400, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+  if (out.Save(widen(bmp).c_str(), &bmp_clsid, nullptr) != Gdiplus::Ok) {
+    std::fprintf(stderr, "setup-art: cannot write %s\n", bmp.c_str());
+    return 1;
+  }
+  return 0;
+}
+
+static int embed_icon(const std::string &exe, const std::string &png) {
+  std::vector<std::vector<BYTE>> frames = icon_frames("embed-icon", png);
+  if (frames.empty())
+    return 1;
 
   HANDLE upd = BeginUpdateResourceW(widen(exe).c_str(), FALSE);
   if (!upd) {
@@ -11422,7 +11669,7 @@ static int embed_icon(const std::string &exe, const std::string &png) {
     GrpIconDirEntry *e =
         (GrpIconDirEntry *)(group.data() + sizeof(GrpIconDir) +
                             i * sizeof(GrpIconDirEntry));
-    int s = sizes[i];
+    int s = ICON_SIZES[i];
     e->w = (BYTE)(s == 256 ? 0 : s);
     e->h = (BYTE)(s == 256 ? 0 : s);
     e->colors = 0;
@@ -12019,9 +12266,88 @@ static int run_windowless() {
   ExitProcess(0);
 }
 
+// `launcher.exe --installed-version <id> <version>`: Windows Settings shows the
+// version the setup wrote (win-installer.js), so after an update it would show
+// the old one forever. The bridge runs this at start when there's an
+// uninstall.exe beside us. Only for the copy that entry is about: someone may
+// have copied the folder, uninstaller and all.
+static int installed_version(const std::string &id, const std::string &ver) {
+  wchar_t self[MAX_PATH] = {0}, dir[MAX_PATH] = {0}, cur[128] = {0};
+  DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH)
+    return 1;
+  std::wstring here(self);
+  here.resize(here.find_last_of(L"\\/"));
+  std::wstring key =
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + widen(id);
+  DWORD len = sizeof(dir);
+  if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"InstallLocation",
+                   RRF_RT_REG_SZ, nullptr, dir, &len) != ERROR_SUCCESS ||
+      _wcsicmp(dir, here.c_str()) != 0)
+    return 1;
+  std::wstring v = widen(ver);
+  len = sizeof(cur);
+  if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"DisplayVersion",
+                   RRF_RT_REG_SZ, nullptr, cur, &len) == ERROR_SUCCESS && v == cur)
+    return 0;
+  return RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"DisplayVersion", REG_SZ,
+                         v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS
+             ? 0 : 1;
+}
+
+// `launcher.exe --running <folder>`: 10 when a program in that folder is
+// running, 0 when none is. The setup and the uninstaller ask it before they
+// touch the files. Seeing whether the exe can be opened for writing isn't
+// enough: for some seconds after an install, Windows itself has it open.
+static int folder_running(const std::string &folder) {
+  auto full = [](const std::wstring &p) {
+    wchar_t buf[32768];
+    DWORD n = GetLongPathNameW(p.c_str(), buf, 32768); // C:\PROGRA~1
+    return n > 0 && n < 32768 ? std::wstring(buf, n) : p;
+  };
+  std::wstring dir = full(widen(folder));
+  while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+    dir.pop_back();
+  dir += L'\\';
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    return 0;
+  int found = 0;
+  PROCESSENTRY32W pe = {sizeof(pe)};
+  for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe)) {
+    // Us, and an uninstaller told to run in place (_?=).
+    if (pe.th32ProcessID == GetCurrentProcessId() ||
+        _wcsicmp(pe.szExeFile, L"uninstall.exe") == 0)
+      continue;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+    if (!h)
+      continue; // another user's
+    std::vector<wchar_t> path(32768);
+    DWORD n = (DWORD)path.size();
+    if (QueryFullProcessImageNameW(h, 0, path.data(), &n) &&
+        _wcsnicmp(full(std::wstring(path.data(), n)).c_str(), dir.c_str(), dir.size()) == 0)
+      found = 10;
+    CloseHandle(h);
+  }
+  CloseHandle(snap);
+  return found;
+}
+
 static int run(int argc, char **argv) {
   if (argc == 4 && strcmp(argv[1], "--embed-icon") == 0)
     return embed_icon(argv[2], argv[3]);
+  if (argc == 4 && strcmp(argv[1], "--write-ico") == 0)
+    return write_ico(argv[2], argv[3]);
+  if (argc == 4 && strcmp(argv[1], "--setup-art") == 0)
+    return write_setup_art(argv[2], argv[3]);
+  // The setup asks this before it installs the runtime (win-installer.js):
+  // 0 = a window can open, 1 = WebView2 is missing.
+  if (argc == 2 && strcmp(argv[1], "--webview2") == 0)
+    return webview2_installed() ? 0 : 1;
+  if (argc == 3 && strcmp(argv[1], "--running") == 0)
+    return folder_running(argv[2]);
+  if (argc == 4 && strcmp(argv[1], "--installed-version") == 0)
+    return installed_version(argv[2], argv[3]);
   if (argc >= 3 && strcmp(argv[1], "--spawn") == 0)
     return spawn_detached();
   if (argc >= 3 && strcmp(argv[1], "--run") == 0)

@@ -30,8 +30,8 @@ Docs pages can use
 docs/.vitepress/markdown.ts. If a tinyjs.json key was
 added, add it to docs/public/schema/tinyjs.schema.json; `python3
 test/config-schema/coverage.py` catches a missed top-level key (not nested
-ones). Linux legs build on ubuntu-22.04
-runners ON PURPOSE — the linker bakes the build image's glibc floor into
+ones). Linux legs build in an ubuntu:22.04
+container ON PURPOSE — the linker bakes the build image's glibc floor into
 tjs and the launcher, and 24.04-built binaries refuse to load on Ubuntu
 22.04 / Debian 12 (shipped broken through v0.32.0). A verify step asserts
 the floor (GLIBC ≤ 2.35, GLIBCXX ≤ 3.4.30), the arch, and the
@@ -67,6 +67,11 @@ Fast binary file I/O from the page (#128, `tiny.files`, PGlite/SQLite on
 disk; POSIX core native/tiny_files.h shared by macOS + Linux, Windows twin
 tiny_files_win.h — an op change lands in both): shipped in 0.80.0; design
 notes in TODO-file-handles.md.
+`tinyjs test` and `tinyjs mcp` (drive a dev app: click, type, screenshot, call
+the backend) share `runtime/testing.js`, which only the DEV entry imports. A
+built app must never contain it (`test/control/built.js`). Use them to check
+your own work: write a `test/<name>.test.js` in a test app and run `tinyjs test`
+there, as in `test/control/app`.
 Site wrappers (a hosted third-party page as the app's main frame — JS
 dialogs, downloads, navigation policy, popups, find, and the tinyjs.json
 `"api"` capability gate): TODO-site-wrapper.md, shipped on all three

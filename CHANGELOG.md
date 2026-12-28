@@ -4,6 +4,65 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`tinyjs build --installer`: a setup.exe for Windows.** One file to
+  download instead of a zip
+  ([#86](https://github.com/tarwin/tinyjsapp/issues/86) in part: it's one
+  file to hand out, and still a folder once installed). It installs for the
+  current account with no administrator prompt, installs WebView2 if the PC
+  doesn't have it, and adds the app to the Start menu and to Windows Settings.
+  The uninstaller also removes the links, file types and login item the app
+  registered, and asks before touching saved data. `tinyjs publish
+  --installer` puts it beside the update zip. Settings go under `"installer"`
+  in tinyjs.json. See [Windows setup](https://tinyjs.app/docs/windows-setup).
+- **`tinyjs test`: tests that start your app and use it.** A test clicks, types
+  and waits in the real window, calls the backend, picks menu items and answers
+  dialogs. Each one starts with an empty data folder, so your own data stays
+  out of it. A failed test leaves a picture of the window. Nothing to install.
+  See [testing](https://tinyjs.app/docs/testing).
+- **`tinyjs mcp`: coding agents can run your app.** An agent can start it, read
+  its pages, click, type, take pictures and read errors, to check its own work.
+  See [coding agents](https://tinyjs.app/docs/agents). Neither command puts
+  anything in a built app.
+- **`app.win.snapshot(path?)`** saves a picture of a window's page as a png, also
+  when the window is hidden, minimized or behind others, and on Wayland. It needs
+  no screen recording permission. Backend only. See
+  [a picture of the page](https://tinyjs.app/docs/window#snapshot).
+- **Hold-to-talk hotkeys.** `tiny.hotkey.onRelease` and the backend's
+  `onHotkeyRelease` run when the key is let go. Every press gets one release,
+  on every OS. See [hold to talk](https://tinyjs.app/docs/hotkeys#release).
+- **`onError(err, app)`: hear about errors nobody caught.** It gets uncaught
+  errors in your pages, pages that crash, hooks that throw, and, for up to 2
+  seconds before the app ends, uncaught errors in the backend. Page errors are
+  now also printed, in the terminal in `tinyjs dev` and in the `"logFile"` of a
+  built app. See [errors](https://tinyjs.app/docs/backend#errors).
+- **Launch options reach the running app** (Windows and Linux). `myapp
+  --new-note` used to bring an open app forward and drop the option.
+  `onSecondLaunch({ args, cwd }, app)` now gets it, and can return `false` to
+  stay in the background. See
+  [options](https://tinyjs.app/docs/deep-links#second-launch).
+- **`tiny.fetch` takes a `signal`,** so a page can stop a request or give up
+  after a time. See [stopping a request](https://tinyjs.app/docs/fetch#abort).
+- **`app.upload(url, path, opts)`** sends a file from the backend straight from
+  disk, with progress, as the request's body or as a form. See
+  [sending a file](https://tinyjs.app/docs/fetch#upload).
+- **Typed `tiny.api.call`.** Describe your api once and TypeScript checks the
+  page and the backend against it. Projects that don't are unchanged. See
+  [types](https://tinyjs.app/docs/api#types).
+- **Fix: big `tiny.api.call` parameters are fast.** The time grew with the
+  square of the size: 6 MB took 5 seconds, and 30 MB over 100. They now take
+  0.2 and 0.8. For files, [`tiny.files`](https://tinyjs.app/docs/files)
+  is still the better way.
+- **Fix (Linux, Wayland): global hotkeys work.** The desktop's signal wasn't
+  read correctly, so a registered hotkey never fired. Keys such as `pageup`,
+  `enter` and `f9` are now also suggested to the desktop by the names it knows.
+- **Fix (Linux, X11): holding a hotkey no longer fires it over and over,** as on
+  macOS and Windows.
+- **Fix (Windows): publishing the same version twice no longer puts the first
+  zip inside the second.** `dist/publish/` was packed along with the app, so
+  the update grew each time.
+
 ## 0.84.2 — 2026-12-27
 
 - **Fix (Windows): an app says so when the PC has no WebView2.** A built app

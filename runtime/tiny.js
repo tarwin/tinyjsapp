@@ -72,25 +72,48 @@
     if (typeof Blob !== 'undefined' && body instanceof Blob) return { bodyB64: u8ToB64(new Uint8Array(await body.arrayBuffer())) };
     return { bodyText: String(body) };
   };
+  // Settles like promise, or rejects with the signal's reason once it aborts,
+  // calling stop() to end the work behind it.
+  const abortable = (promise, signal, stop) => {
+    if (!signal) return promise;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { stop(); reject(signal.reason); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const off = () => signal.removeEventListener('abort', onAbort);
+      promise.then((v) => { off(); resolve(v); }, (e) => { off(); reject(e); });
+    });
+  };
   const tinyFetch = async (url, init = {}) => {
     const id = 'f' + (++fetchSeq[0]);
     const streaming = !!init.stream;
+    const signal = init.signal;
     const { bodyText, bodyB64 } = await normalizeBody(init.body);
-    const head = await call('fetch', {
+    signal?.throwIfAborted();
+    const cancel = () => call('fetch.cancel', { id }).catch(() => {});
+    const head = await abortable(call('fetch', {
       url: String(url), id, stream: streaming,
       method: init.method, headers: headersToObject(init.headers),
       redirect: init.redirect, bodyText, bodyB64,
-    });
+    }), signal, cancel);
     const respInit = { status: head.status, statusText: head.statusText, headers: head.headers };
     let resp;
     if (streaming) {
+      let off = () => {};
       const stream = new ReadableStream({
+        start(controller) {
+          if (!signal) return;
+          const onAbort = () => { off(); cancel(); controller.error(signal.reason); };
+          signal.addEventListener('abort', onAbort, { once: true });
+          off = () => signal.removeEventListener('abort', onAbort);
+        },
         async pull(controller) {
-          const r = await call('fetch.pull', { id });
-          if (r.done) { controller.close(); return; }
+          let r;
+          try { r = await call('fetch.pull', { id }); } catch (e) { off(); throw e; }
+          if (signal?.aborted) return;
+          if (r.done) { off(); controller.close(); return; }
           controller.enqueue(b64ToU8(r.bodyB64));
         },
-        cancel() { return call('fetch.cancel', { id }); },
+        cancel() { off(); return call('fetch.cancel', { id }); },
       });
       // 204/205/304 are null-body per spec — a Response body would throw.
       const nullBody = head.status === 204 || head.status === 205 || head.status === 304;
@@ -106,6 +129,25 @@
     } catch {}
     return resp;
   };
+
+  // Uncaught errors go to the backend, for onError and the log. Not the same one
+  // twice in a row, and 20 in 10 s at most: an animation loop that throws would
+  // otherwise report 60 a second.
+  let errLast = '', errCount = 0;
+  const sendError = (e, at) => {
+    const isErr = e !== null && typeof e === 'object';
+    const message = String((isErr ? e.message ?? e : e) ?? at.message ?? '');
+    // Browsers report this harmless one as an error too.
+    if (message.startsWith('ResizeObserver loop')) return;
+    const stack = isErr && e.stack ? String(e.stack) : '';
+    if (message + stack === errLast || errCount >= 20) return;
+    errLast = message + stack;
+    if (!errCount++) setTimeout(() => { errCount = 0; errLast = ''; }, 10000);
+    call('app.error', { name: isErr && e.name ? String(e.name) : '', message, stack,
+      url: at.filename || location.href, line: at.lineno, column: at.colno }).catch(() => {});
+  };
+  window.addEventListener('error', (e) => sendError(e.error, e));
+  window.addEventListener('unhandledrejection', (e) => sendError(e.reason, {}));
 
   window.tiny = {
     api: {
@@ -505,6 +547,7 @@
       register: (id, combo) => call('hotkey.register', { id, combo }),
       unregister: (id) => call('hotkey.unregister', { id }),
       on(fn) { return window.tiny.api.on('hotkey', ({ id }) => fn(id)); },
+      onRelease(fn) { return window.tiny.api.on('hotkey-release', ({ id }) => fn(id)); },
     },
 
     // Read the app's (or system's) rendered audio output as PCM — for VU
@@ -870,6 +913,7 @@
       // "urlScheme" and "fileExtensions"). Cold-start events are buffered.
       onOpenUrl(fn) { return window.tiny.api.on('open-url', ({ url }) => fn(url)); },
       onOpenFiles(fn) { return window.tiny.api.on('open-files', ({ paths }) => fn(paths)); },
+      onSecondLaunch(fn) { return window.tiny.api.on('second-launch', (info) => fn(info)); },
       // fn(id): a notification banner was clicked (packaged apps).
       onNotificationClick(fn) { return window.tiny.api.on('notification-click', ({ id }) => fn(id)); },
       // fn({ id, action, reply }): a notification action button / reply field

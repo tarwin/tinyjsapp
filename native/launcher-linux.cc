@@ -6247,14 +6247,34 @@ static bool do_keystroke(const std::string& combo) {
 // global hotkeys via XGrabKey on the root window (X11/XWayland sessions)
 struct Hotkey { KeyCode code; unsigned mods; };
 static std::map<std::string, Hotkey> g_hotkeys;
+static std::set<std::string> g_hotkeys_down;
+
+// Every HOTKEY is followed by one HOTKEYUP: when the key is let go, or when the
+// hotkey is removed while it's down.
+static void x11_hotkey_up(const std::string& id) {
+  if (g_hotkeys_down.erase(id)) pipe_write_line("HOTKEYUP " + id);
+}
 
 static GdkFilterReturn hotkey_filter(GdkXEvent* xev, GdkEvent*, gpointer) {
   XEvent* e = (XEvent*)xev;
+  if (e->type == KeyRelease) {
+    // By key alone: the modifiers may already be up.
+    for (auto& kv : g_hotkeys) {
+      if (kv.second.code == e->xkey.keycode && g_hotkeys_down.count(kv.first)) {
+        x11_hotkey_up(kv.first);
+        return GDK_FILTER_REMOVE;
+      }
+    }
+    return GDK_FILTER_CONTINUE;
+  }
   if (e->type != KeyPress) return GDK_FILTER_CONTINUE;
   unsigned mods = e->xkey.state & (ControlMask | Mod1Mask | ShiftMask | Mod4Mask);
   for (auto& kv : g_hotkeys) {
     if (kv.second.code == e->xkey.keycode && kv.second.mods == mods) {
-      pipe_write_line("HOTKEY " + kv.first);
+      // X repeats the press while the key is held (without releases between:
+      // GDK asks for detectable auto-repeat). One hold is one press, as on
+      // the other systems.
+      if (g_hotkeys_down.insert(kv.first).second) pipe_write_line("HOTKEY " + kv.first);
       return GDK_FILTER_REMOVE;
     }
   }
@@ -6300,6 +6320,7 @@ static std::string x11_hotkey_register(const std::string& id, const std::string&
   if (it != g_hotkeys.end()) {
     grab_key(dpy, root, it->second.code, it->second.mods, false);
     g_hotkeys.erase(it);
+    x11_hotkey_up(id);
   }
   // XGrabKey fails asynchronously (BadAccess when another client holds the
   // combo); the trap syncs and hands back the error instead of crashing.
@@ -6337,6 +6358,7 @@ static void x11_hotkey_unregister(const std::string& id) {
   grab_key(dpy, DefaultRootWindow(dpy), it->second.code, it->second.mods, false);
   XFlush(dpy);
   g_hotkeys.erase(it);
+  x11_hotkey_up(id);
 #endif
 }
 #else
@@ -6352,56 +6374,61 @@ static void x11_hotkey_unregister(const std::string&) {}
 // The portal is dialog-driven (the user approves/rebinds shortcuts once, by
 // Wayland's design), and binds the whole set at once — so we accumulate the
 // app's shortcuts and (re)bind after the session is ready. Presses arrive as
-// Activated signals → HOTKEY <id>.
+// Activated signals → HOTKEY <id>, releases as Deactivated → HOTKEYUP <id>.
 
 static std::map<std::string, std::string> g_portal_shortcuts;  // id -> combo
 static std::string g_gs_session;      // portal session handle (empty until ready)
 static bool g_gs_creating = false;
 static bool g_gs_activated_wired = false;
 
-// "cmd+shift+k" -> the portal trigger syntax "CTRL+SHIFT+k"
+// "cmd+shift+f9" -> "CTRL+SHIFT+F9", as the XDG shortcuts spec wants it: the
+// key goes by its xkbcommon name ("Page_Up", "Return"), case included.
 static std::string portal_trigger(const std::string& combo) {
-  std::string out, key;
-  size_t start = 0;
-  std::vector<std::string> parts;
-  for (;;) {
-    size_t i = combo.find('+', start);
-    if (i == std::string::npos) { parts.push_back(combo.substr(start)); break; }
-    parts.push_back(combo.substr(start, i - start));
-    start = i + 1;
-  }
-  for (auto& raw : parts) {
-    std::string p;
-    for (char c : raw) p += g_ascii_tolower(c);
-    const char* mod = nullptr;
-    if (p == "cmd" || p == "command" || p == "meta" || p == "ctrl" || p == "control") mod = "CTRL";
-    else if (p == "alt" || p == "opt" || p == "option") mod = "ALT";
-    else if (p == "shift") mod = "SHIFT";
-    else if (p == "win" || p == "super") mod = "LOGO";
-    if (mod) { out += out.empty() ? "" : "+"; out += mod; }
-    else key = raw;  // keep the key's original case
-  }
-  if (!key.empty()) { out += out.empty() ? "" : "+"; out += key; }
-  return out;
+  Combo c = read_combo(combo);
+  std::string out;
+  if (c.primary || c.ctrl) out += "CTRL+";
+  if (c.alt) out += "ALT+";
+  if (c.shift) out += "SHIFT+";
+  if (c.os_key) out += "LOGO+";
+  const char* name = nullptr;
+#ifdef TINYJS_X11
+  name = gdk_keyval_name((guint)parse_combo(combo).keysym);
+#endif
+  return out + (name ? name : c.key.c_str());
 }
 
 static void gs_bind_shortcuts();
 
-static void gs_on_activated(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                            const gchar*, GVariant* params, gpointer) {
+static std::set<std::string> g_gs_down;
+
+static void gs_hotkey_up(const std::string& id) {
+  if (g_gs_down.erase(id)) pipe_write_line("HOTKEYUP " + id);
+}
+
+// (session o, shortcut s, timestamp t, options a{sv}), for both signals.
+// Reading them as (os a{sv}) failed, so hotkeys never fired on Wayland
+// (through 0.84.2).
+static void gs_on_signal(GDBusConnection*, const gchar*, const gchar*, const gchar*,
+                         const gchar* signal, GVariant* params, gpointer) {
+  if (!g_variant_is_of_type(params, G_VARIANT_TYPE("(osta{sv})"))) return;
   const gchar* session = nullptr;
   const gchar* shortcut_id = nullptr;
-  g_variant_get(params, "(&o&s@a{sv})", &session, &shortcut_id, nullptr);
-  if (shortcut_id) pipe_write_line(std::string("HOTKEY ") + shortcut_id);
+  g_variant_get_child(params, 0, "&o", &session);
+  g_variant_get_child(params, 1, "&s", &shortcut_id);
+  if (g_gs_session != session || !g_portal_shortcuts.count(shortcut_id)) return;
+  std::string id = shortcut_id;
+  if (!strcmp(signal, "Deactivated")) { gs_hotkey_up(id); return; }
+  if (g_gs_down.insert(id).second) pipe_write_line("HOTKEY " + id);
 }
 
 static void gs_wire_activated(GDBusConnection* bus) {
   if (g_gs_activated_wired) return;
   g_gs_activated_wired = true;
-  g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop",
-      "org.freedesktop.portal.GlobalShortcuts", "Activated",
-      "/org/freedesktop/portal/desktop", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-      gs_on_activated, nullptr, nullptr);
+  for (const char* signal : {"Activated", "Deactivated"})
+    g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop",
+        "org.freedesktop.portal.GlobalShortcuts", signal,
+        "/org/freedesktop/portal/desktop", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        gs_on_signal, nullptr, nullptr);
 }
 
 // subscribe to a portal Request's Response, invoking cb(results) once (then
@@ -6517,6 +6544,7 @@ static std::string hotkey_register(const std::string& id, const std::string& com
 
 static void hotkey_unregister(const std::string& id) {
   if (on_x11()) { x11_hotkey_unregister(id); return; }
+  gs_hotkey_up(id);
   g_portal_shortcuts.erase(id);
   if (!g_gs_session.empty()) gs_bind_shortcuts();
 }
@@ -7099,6 +7127,50 @@ static void do_capture(const std::string& qid, const std::string&) {
   send_got(qid, "{\"ok\":true,\"path\":" + json_escape(path) +
                 ",\"width\":" + std::to_string(pw) +
                 ",\"height\":" + std::to_string(ph) + "}");
+}
+
+// SNAP: the page as it looks now. WebKit draws it, so this works on Wayland.
+static void do_snap(const std::string& qid, const std::string& rest,
+                    const std::string& winid) {
+  WebKitWebView* target = wv_for(winid);
+  if (!target) { send_got(qid, "{\"ok\":false,\"error\":\"no such window\"}"); return; }
+  // WebKitGTK has no size to draw at before the window's first show
+  if (!gtk_widget_get_realized(GTK_WIDGET(target))) {
+    send_got(qid, "{\"ok\":false,\"error\":\"the window hasn't been shown yet\"}");
+    return;
+  }
+  std::string path = wire_unescape(rest);
+  bool temp = path.empty();
+  if (temp) {
+    std::string td = private_tmp_dir();
+    if (td.empty()) { send_got(qid, "{\"ok\":false,\"error\":\"no temp folder\"}"); return; }
+    path = td + "/snap-" + std::to_string(g_get_monotonic_time()) + "-" + tf::rand_hex(4) + ".png";
+  }
+  struct Ctx { std::string qid, path; bool temp; };
+  webkit_web_view_get_snapshot(target, WEBKIT_SNAPSHOT_REGION_VISIBLE,
+    WEBKIT_SNAPSHOT_OPTIONS_NONE, nullptr,
+    +[](GObject* src, GAsyncResult* res, gpointer data) {
+      Ctx* c = (Ctx*)data;
+      GError* err = nullptr;
+      cairo_surface_t* s = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(src), res, &err);
+      std::string why = err ? err->message : "snapshot failed";
+      g_clear_error(&err);
+      int w = s ? cairo_image_surface_get_width(s) : 0;
+      int h = s ? cairo_image_surface_get_height(s) : 0;
+      bool ok = false;
+      if (w > 0 && h > 0) {
+        cairo_status_t st = cairo_surface_write_to_png(s, c->path.c_str());
+        ok = st == CAIRO_STATUS_SUCCESS;
+        if (!ok) why = "could not write " + c->path;
+        else if (c->temp) chmod(c->path.c_str(), 0600);
+      }
+      if (s) cairo_surface_destroy(s);
+      send_got(c->qid, ok ? "{\"ok\":true,\"path\":" + json_escape(c->path) +
+                              ",\"width\":" + std::to_string(w) +
+                              ",\"height\":" + std::to_string(h) + "}"
+                          : "{\"ok\":false,\"error\":" + json_escape(why) + "}");
+      delete c;
+    }, new Ctx{qid, path, temp});
 }
 
 // winid empty = the main window; a secondary window prints ITS page (a
@@ -9175,6 +9247,15 @@ static void handle_line(const std::string& line) {
       do_pdf(line.substr(sp0 + 1, sp1 - sp0 - 1), line.substr(sp1 + 1),
              line.substr(4, sp0 - 4));
     }
+    return;
+  }
+  if (qid_op("SNAP", qid, body)) { do_snap(qid, body, ""); return; }
+  if (line.rfind("SNAP@", 0) == 0) {                 // SNAP@<winid> <qid> <path>
+    size_t sp0 = line.find(' ', 5);
+    size_t sp1 = sp0 == std::string::npos ? sp0 : line.find(' ', sp0 + 1);
+    if (sp1 != std::string::npos)
+      do_snap(line.substr(sp0 + 1, sp1 - sp0 - 1), line.substr(sp1 + 1),
+              line.substr(5, sp0 - 5));
     return;
   }
   if (qid_op("THUMB", qid, body)) { do_thumb(qid, body); return; }

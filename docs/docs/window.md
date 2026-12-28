@@ -302,6 +302,23 @@ const { path } = await tiny.win.printToPDF('/tmp/invoice.pdf');
 - **`print()`** opens the print dialog for this window's page.
 - **`printToPDF(path)`** renders this window's page to a vector PDF and resolves to `{ path }`, the file written; it rejects with the reason if that fails. From your own pages any path works. From a wrapped site, only the Downloads folder (a bare file name lands there), the app's data folder and the temp folder are written directly; any other path opens a save dialog with the name filled in, and cancelling rejects. On macOS the PDF is one tall page today; Windows and Linux split it into pages.
 
+## a picture of the page {#snapshot}
+
+From the backend, `app.win.snapshot(path?)` saves the main window's page as a png, and `app.window(id).snapshot(path?)` another window's:
+
+```js
+const { path, width, height } = await app.win.snapshot();
+```
+
+`width` and `height` are the picture's pixels, so twice the window's points on a 2x screen. Without a `path` it goes in the temp folder, and deleting it is up to you.
+
+It takes what the page shows now, without the title bar and menus. The window can be behind others, minimized or hidden, and no screen recording permission is needed. For the whole screen there's [`captureScreen`](./services).
+
+- **Linux:** a window opened with `show: false` has nothing to show until it's shown once, so `snapshot` rejects.
+- **Windows:** a hidden page is told it's visible while the picture is taken, so `visibilitychange` fires.
+
+A page can't take one itself, because the picture includes what other sites show in its iframes. Give the page a function in [`api`](./backend#api) if it needs one.
+
 ## share {#share}
 
 ```js

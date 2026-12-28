@@ -8,6 +8,83 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## `tinyjs test`, `tinyjs mcp`, `app.win.snapshot` (2026-12-27)
+
+`test/control/app` is an app with its own tests: `cd test/control/app && tinyjs
+test`. `test/control/mcp.js` uses the MCP server from the outside, and
+`test/control/built.js` (headless, in CI) checks that a built app has none of it.
+`test/snapshot/app` takes pictures of windows in every state.
+
+- [x] macOS 27.2, Windows 11 ARM64 (x64 build), Ubuntu 24.04 arm64 on X11 (Xvfb)
+  and Wayland (headless GNOME 46): all of the above. Two copies at once, and next
+  to a running `tinyjs dev`, each keep their own data.
+- [x] Pictures of a visible, second, hidden and minimized window on the same four,
+  checked by the colour of their corners. The window keeps its size and
+  visibility. Never shown: works on macOS and Windows, a clear error on Linux.
+- [x] macOS: a built app with every `TINYJS_TEST*` and `TINYJS_CONTROL_FILE` set
+  opens no socket and uses its normal data folder.
+- [x] macOS: a React app on Vite's dev server with a `.ts` test, and a wrapped
+  site with a strict CSP and the API off.
+- [x] MCP's official TypeScript client 1.32.3 (macOS), and 2026-07-28 messages by
+  hand (all three).
+- [ ] In a real coding agent, on each OS. On Windows with `cmd /c tinyjs mcp`.
+- [ ] `tinyjs test` on GitHub's machines, Linux under `xvfb-run`.
+- [ ] A snapshot on a 2x screen under Windows and Linux.
+
+## Hotkey releases, `onSecondLaunch`, `onError`, fetch `signal`, `app.upload` (2026-12-27)
+
+`test/app-events/app` is the self-driving page, `test/app-events/README.md` says
+how. `test/app-events/check.js` and `test/fetch/upload.js` are the headless
+halves, passing on all three OSes.
+
+- [x] macOS 27.2: press and release, also with the modifiers let go first, and
+  with the hotkey removed while held. Page errors, aborts.
+- [x] Windows 11 ARM64, x64 build: the same, plus options passed to the running
+  app, with accents and quotes.
+- [x] Ubuntu 24.04 arm64, X11 (Xvfb): the same. X repeated the held key for 1.5
+  s and the app heard one press.
+- [x] Wayland, headless GNOME 46 with a stand-in for the GlobalShortcuts portal
+  that sends the signals as the official XML defines them. 0.84.2's launcher logs
+  "the GVariant format string … has a type of '(osa{sv})'" and never fires.
+- [ ] **Wayland with a real portal**, KDE or GNOME 48+: press, release, and
+  whether the desktop offers the suggested keys now that they have xkb names.
+- [ ] Windows: a hotkey held while an administrator's window is in front.
+  `GetAsyncKeyState` may see nothing there and report the release at once.
+- [ ] Windows: `onSecondLaunch` returning false leaves the window where it is
+  (the hook ran; nobody looked at the window).
+- [ ] `source: 'crash'` from a page that really died.
+
+## Windows: `tinyjs build --installer` (2026-12-27)
+
+On Windows 11 ARM64 (26300), with an x64 build and then a native arm64 one.
+`test/win-installer/run.ps1` repeats the silent half.
+
+- [x] silent install, run, uninstall. The registry and shortcuts listed the
+  same before and after, for both CPUs.
+- [x] setup and uninstall while the app is open: silent exits 2 and changes
+  nothing, the window asks and Retry carries on.
+- [x] the pages: welcome, licence, finish with "Open now", uninstall with and
+  without the saved-data box.
+- [x] an update inside an installed copy, 1.0.0 to 1.1.0. Settings shows 1.1.0.
+- [x] a folder link inside the install folder: the link goes, the files behind
+  it stay.
+- [x] another copy of the app owns the links and file types: uninstalling this
+  one leaves them.
+- [x] WebView2 missing: Microsoft's installer is started. Seen with a stand-in
+  for it and a launcher that looks for a runtime that doesn't exist.
+- [x] opened with Mark of the Web set by hand: SmartScreen's "Windows protected
+  your PC", as expected for an unsigned file.
+- [x] signed with a throwaway certificate: still installs and uninstalls.
+- [ ] **Defender called a test launcher `Trojan:Win32/Bearfoos.A!ml`**, 15 times
+  between 18:46 and 18:49, always `launcher.exe` as the setup or uninstaller
+  handled it in a test folder under `%TEMP%`. `!ml` is a guess by a model, not a
+  match. On-demand scans of the released 0.84.2 launchers and the new ones came
+  back clean. That isn't proof: the blocked file itself was never scanned
+  again. Try a real download on another PC, and report it to Microsoft if it
+  comes back.
+- [ ] a real PC without WebView2, and Windows 10.
+- [ ] a real browser download, all the way through "Run anyway".
+
 ## Windows: the "needs WebView2" message (2026-12-27)
 
 `report_webview2_missing()` in launcher-win.cc, plus a check in the vendored
@@ -25,7 +102,8 @@ built with a wrong DLL name.
 - [x] `tinyjs dev`: the message is printed, no box.
 - [x] WebView2 installed: main and tray apps open their windows as before.
 - [ ] a real PC without WebView2, and Windows 10.
-- [ ] the native arm64 launcher.
+- [x] the native arm64 launcher opens its window (cross-compiled, WebView2
+  installed). The missing case wasn't tried there.
 - [ ] the second box, with the address, when the website can't be opened.
 
 ## docs/docs/ci.md: the GitHub Actions workflow (2026-12-27)

@@ -241,6 +241,8 @@
 //                                                    <qid> {ok, path (png),
 //                                                    width, height, error}
 //                         PRINT                      native print panel
+//                         SNAP <qid> [path]          the page as a png ('' = a
+//                         temp file); SNAP@<id> for another window
 //                         PDF <qid> <path>           render the page to a PDF;
 //                                                    GOT {ok, path, error}
 //                         APPICON <path>             set the app icon from a
@@ -267,6 +269,7 @@
 //                         CTX <id>                   a context menu item was
 //                                                    clicked
 //                         HOTKEY <id>                a global hotkey fired
+//                         HOTKEYUP <id>              ...and was let go
 //                         AUDIOTAP <b64>\t<sr>\t<ch>\t<frames>\t<t>
 //                                                    a tap PCM chunk
 //                         SYSLOCALE <json>           language/region changed.
@@ -2466,6 +2469,8 @@ static void install_accessory_mode() {
 // --- global hotkeys (macOS) ----------------------------------------------------
 // HKREG <id>\t<combo> registers a system-wide hotkey (combo like
 // "cmd+shift+k"); presses arrive as `HOTKEY <id>`. HKUNREG <id> removes it.
+// Every HOTKEY is followed by one HOTKEYUP <id>: when the key is let go, or
+// when the hotkey is removed while it's down.
 
 struct HotkeyReq {
   std::string id, combo; // combo empty = unregister
@@ -2476,6 +2481,12 @@ struct HotkeyReq {
 static std::map<std::string, EventHotKeyRef> g_hotkeys;
 static std::map<UInt32, std::string> g_hotkey_ids;
 static UInt32 g_hotkey_seq = 1;
+static std::set<std::string> g_hotkeys_down;
+
+static void hotkey_up(const std::string &id) {
+  if (g_hotkeys_down.erase(id))
+    sock_write_line("HOTKEYUP " + id);
+}
 
 static int keycode_for(const std::string &k) {
   static const std::map<std::string, int> m = {
@@ -2505,8 +2516,13 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *) {
   GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
                     sizeof(hkid), NULL, &hkid);
   auto it = g_hotkey_ids.find(hkid.id);
-  if (it != g_hotkey_ids.end())
+  if (it == g_hotkey_ids.end())
+    return noErr;
+  hotkey_up(it->second); // before a press too, in case its release never came
+  if (GetEventKind(event) == kEventHotKeyPressed) {
+    g_hotkeys_down.insert(it->second);
     sock_write_line("HOTKEY " + it->second);
+  }
   return noErr;
 }
 
@@ -2515,8 +2531,9 @@ static void ensure_hotkey_handler() {
   if (installed)
     return;
   installed = true;
-  EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
-  InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 1, &spec,
+  EventTypeSpec spec[] = {{kEventClassKeyboard, kEventHotKeyPressed},
+                          {kEventClassKeyboard, kEventHotKeyReleased}};
+  InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 2, spec,
                       NULL, NULL);
 }
 
@@ -2527,6 +2544,7 @@ static void do_hotkey(webview_t, void *arg) {
   if (existing != g_hotkeys.end()) {
     UnregisterEventHotKey(existing->second);
     g_hotkeys.erase(existing);
+    hotkey_up(req->id);
   }
   std::string why;  // set when a registration fails; empty = ok
   if (!req->combo.empty()) {
@@ -9556,6 +9574,47 @@ static void do_pdf(webview_t w, void *arg) {
                }];
 }
 
+// SNAP: the page as it looks now, as a png in real pixels. WebKit draws it, so
+// no screen-recording permission, and nothing in front of the window shows.
+static void do_snap(webview_t w, void *arg) {
+  PdfReq *req = static_cast<PdfReq *>(arg);
+  std::string qid = req->qid, path = req->path, id = req->win;
+  delete req;
+  WKWebView *wv = webview_for_id(w, id);
+  if (!wv) {
+    capture_fail(qid, "no such window");
+    return;
+  }
+  if (path.empty())
+    path = std::string([NSTemporaryDirectory() UTF8String]) + "tinyjs-snap-" +
+           std::to_string(getpid()) + "-" + safe_qid_token(qid) + ".png";
+  [wv takeSnapshotWithConfiguration:nil
+                  completionHandler:^(NSImage *img, NSError *err) {
+                    CGImageRef cg = [img CGImageForProposedRect:nil
+                                                        context:nil
+                                                          hints:nil];
+                    if (!cg) {
+                      capture_fail(qid, err ? [err.localizedDescription UTF8String]
+                                            : "snapshot failed");
+                      return;
+                    }
+                    NSBitmapImageRep *rep =
+                        [[[NSBitmapImageRep alloc] initWithCGImage:cg] autorelease];
+                    NSData *png =
+                        [rep representationUsingType:NSBitmapImageFileTypePNG
+                                          properties:@{}];
+                    if (!png || ![png writeToFile:ns(path) atomically:YES]) {
+                      capture_fail(qid, "could not write " + path);
+                      return;
+                    }
+                    sock_write_line(
+                        "GOT " + qid + " {\"ok\":true,\"path\":" +
+                        json_escape(path) +
+                        ",\"width\":" + std::to_string((long)rep.pixelsWide) +
+                        ",\"height\":" + std::to_string((long)rep.pixelsHigh) + "}");
+                  }];
+}
+
 // --- dock tile: the app icon and the progress bar share one surface ---------
 // badgeLabel is drawn by the system over whatever the tile renders, so badge()
 // composes for free. A custom contentView is different: it REPLACES the tile's
@@ -10877,6 +10936,21 @@ static void sock_read_loop() {
         launcher_dispatch(g_w, do_pdf,
                          new PdfReq{line.substr(head, sp - head),
                                     wire_unescape(line.substr(sp + 1)), win});
+      } else if (line.rfind("SNAP ", 0) == 0 || line.rfind("SNAP@", 0) == 0) {
+        // SNAP <qid> <path> | SNAP@<winid> <qid> <path>; no path = a temp file
+        std::string win;
+        size_t head = 5;
+        if (line[4] == '@') {
+          size_t sp0 = line.find(' ', 5);
+          if (sp0 == std::string::npos) continue;
+          win = line.substr(5, sp0 - 5);
+          head = sp0 + 1;
+        }
+        size_t sp = line.find(' ', head);
+        if (sp == std::string::npos) continue;
+        launcher_dispatch(g_w, do_snap,
+                         new PdfReq{line.substr(head, sp - head),
+                                    wire_unescape(line.substr(sp + 1)), win});
       } else if (line == "APPICON" || line.rfind("APPICON ", 0) == 0) {
         launcher_dispatch(g_w, do_appicon,
                          new std::string(line.size() > 8
@@ -11131,6 +11205,7 @@ static TinyWindowlessDelegate *g_windowless_delegate = nil;
 // the bundle. WebKit only takes a folder through SPI, so without the SPI the
 // app isn't portable at all, rather than leaving its logins in ~/Library.
 // Returns the folder, with g_data_store set, or "".
+static const char *use_data_dir(const std::string &dir);
 static std::string portable_setup(NSBundle *mb) {
   NSString *name = [mb objectForInfoDictionaryKey:@"TinyjsPortable"];
   if (![name isKindOfClass:[NSString class]] || !name.length)
@@ -11156,13 +11231,18 @@ static std::string portable_setup(NSBundle *mb) {
     return refuse(std::strerror(errno));
   close(fd);
   unlink(probe.c_str());
+  const char *why = use_data_dir(dir);
+  return why ? refuse(why) : dir;
+}
 
+// Keep WebKit's storage in dir/WebKit. Returns why not, or null.
+static const char *use_data_dir(const std::string &dir) {
   Class conf = NSClassFromString(@"_WKWebsiteDataStoreConfiguration");
   SEL with_dir = sel_registerName("initWithDirectory:");
   SEL with_conf = sel_registerName("_initWithConfiguration:");
   if (![conf instancesRespondToSelector:with_dir] ||
       ![WKWebsiteDataStore instancesRespondToSelector:with_conf])
-    return refuse("this macOS can't move WebKit's storage");
+    return "this macOS can't move WebKit's storage";
   @try {
     NSURL *url = [NSURL fileURLWithPath:[ns(dir) stringByAppendingPathComponent:@"WebKit"]
                             isDirectory:YES];
@@ -11173,12 +11253,12 @@ static std::string portable_setup(NSBundle *mb) {
     g_data_store = nil;
   }
   if (!g_data_store)
-    return refuse("WebKit refused the folder");
+    return "WebKit refused the folder";
   chmod(dir.c_str(), 0700); // it holds cookies; Finder makes folders 0755
   webview::detail::cocoa_webkit::WKWebView_config_hook() = [](id cfg) {
     ((WKWebViewConfiguration *)cfg).websiteDataStore = g_data_store;
   };
-  return dir;
+  return nullptr;
 }
 
 // tinyjs.json "logFile" (TinyjsLogFile = a file name, #134): send our stdout
@@ -11527,6 +11607,14 @@ int main(int argc, char *argv[]) {
   g_bundle_mode = bundle_mode;
 
 #ifdef __APPLE__
+  // `tinyjs test` runs each app with data of its own. Refusing beats running:
+  // the test would then use the developer's real logins and storage.
+  const char *data_dir = bundle_mode ? nullptr : getenv("TINYJS_PORTABLE_DIR");
+  if (data_dir && *data_dir)
+    if (const char *why = use_data_dir(data_dir)) {
+      std::fprintf(stderr, "launcher: can't use %s: %s\n", data_dir, why);
+      return 1;
+    }
   // Must precede webview_create: launch Apple Events (cold-start deep links /
   // file opens) can be dispatched during its internal event pumping, and the
   // notification-center delegate must exist before launch to receive the

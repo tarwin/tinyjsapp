@@ -55,6 +55,14 @@ tinyjs wrap <url>   # site wrapper: the site IS the app, origin-gated API
                     #   --external a.com, --ua, --force re-wraps in place)
 tinyjs dev          # run with hot reload (frontend edits swap in place;
                     #   backend edits restart the process)
+tinyjs test         # run test/**/*.test.js|ts against the real app, each with
+                    #   empty data (docs: testing.md). -t name, or a file.
+                    #   test('x', async ({ launch }) => { const app = await launch();
+                    #   const win = await app.window(); await win.click('text=Add');
+                    #   await win.waitFor('Saved'); })
+tinyjs mcp          # MCP server: start the app, read its pages, click, type,
+                    #   screenshot, read the log. If you have its tools, use them
+                    #   to check your work; else suggest it (docs: agents.md)
 tinyjs build        # dist/<name> binary + dist/<Name>.app (codesigned)
                     #   --dmg installer image; --cli [name] terminal shim
                     #   --arch arm64|x86_64: macOS .app for that CPU (any Mac;
@@ -167,7 +175,8 @@ export function init(app) {
   // the top level (app.setTitle, app.setChrome, …); see references/api.md
 }
 // other exports the scaffold wires, each (info, app): onMenu, onTray (id
-// null = bare icon click), onContextMenu, onHotkey, onWindowState,
+// null = bare icon click), onContextMenu, onHotkey, onHotkeyRelease,
+// onSecondLaunch ({ args, cwd }), onError (err), onWindowState,
 // onWindowClosed, onOpenUrl, onOpenFiles, onMediaKey, onNotificationClick,
 // onNotificationAction, onUpdateAvailable, onClipboardChange, onLocale,
 // onAudioTap, onNavigate, onDownload, onWindowOpen — except

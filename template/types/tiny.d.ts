@@ -1025,14 +1025,90 @@ declare interface TinyFetchInit {
    *  for endless sources like internet radio, where a buffered fetch would
    *  never resolve. */
   stream?: boolean;
+  /** Stops the request, or the stream it opened. The promise rejects with
+   *  signal.reason, as with window.fetch. */
+  signal?: AbortSignal | null;
+}
+
+/** Your backend's methods, for typed tiny.api.call. Empty until you add to it:
+ *
+ *    interface Api { add(p: { a: number; b: number }): number }
+ *    declare global { interface TinyApiRegistry extends Api {} }
+ *
+ *  Once it has a member, calling a method that isn't in it is an error. */
+declare interface TinyApiRegistry {}
+/** The events your backend pushes and their data, for typed tiny.api.on and
+ *  app.push: interface TinyEventRegistry { tick: { time: string } }.
+ *  An event that isn't listed keeps working, untyped. */
+declare interface TinyEventRegistry {}
+/** Options for app.upload. */
+declare interface TinyUploadOptions {
+  /** default 'POST' */
+  method?: string;
+  headers?: HeadersInit;
+  /** Send a multipart form, as a web page's file input does, with the file
+   *  under this name. Without it the file is the whole body. */
+  field?: string;
+  /** more form fields; needs `field` */
+  fields?: Record<string, string | number | boolean>;
+  signal?: AbortSignal;
+  /** bytes sent so far; the first call is 0, the last is the total */
+  onProgress?(p: { sent: number; total: number }): void;
+}
+
+/** What the backend's `api` must look like to match T:
+ *  export const api = { … } satisfies TinyApiFor<Api>; */
+declare type TinyApiFor<T> = {
+  [K in keyof T]: T[K] extends (...a: infer A) => infer R
+    ? (params: A extends [] ? unknown : A[0], app: TinyApp, meta: TinyApiMeta) => R | Promise<Awaited<R>>
+    : never;
+};
+/** tiny.api.call. Untyped while TinyApiRegistry is empty. */
+declare interface TinyCall {
+  <K extends keyof TinyApiRegistry>(
+    method: K,
+    ...params: TinyApiRegistry[K] extends (...a: infer A) => any ? A : never
+  ): Promise<TinyApiRegistry[K] extends (...a: any[]) => infer R ? Awaited<R> : never>;
+  (method: keyof TinyApiRegistry extends never ? string : 'ping' | 'log' | 'quit', params?: unknown): Promise<any>;
+}
+
+/** An uncaught error, given to the backend's `onError(err, app)`.
+ *  'page': an error or unhandled rejection in one of the app's own pages.
+ *  'crash': the engine's process for a page died; the window is blank.
+ *  'backend': a hook that threw (fatal false), or an error nobody caught
+ *  (fatal true: the app ends once onError is done, 2 seconds at most). */
+declare interface TinyErrorInfo {
+  source: 'page' | 'crash' | 'backend';
+  fatal: boolean;
+  /** the page's window; null for the backend */
+  window: string | null;
+  /** 'TypeError', or '' when what was thrown isn't an Error */
+  name: string;
+  message: string;
+  stack: string;
+  url: string | null;
+  line: number | null;
+  column: number | null;
+  /** ms since 1970 */
+  time: number;
+}
+
+/** onSecondLaunch backend hook / tiny.app.onSecondLaunch (Windows, Linux):
+ *  the app was started again while it was already open. */
+declare interface TinySecondLaunch {
+  /** what came after the program's name, as typed */
+  args: string[];
+  /** the folder it was started in; null from the Linux app menu */
+  cwd: string | null;
 }
 
 declare interface Tiny {
   api: {
     /** Call a backend api method; resolves with its return value. */
-    call(method: string, params?: unknown): Promise<any>;
+    call: TinyCall;
     /** Subscribe to backend push events (app.push / broadcasts). */
-    on(event: string, fn: (data: any) => void): () => void;
+    on<K extends keyof TinyEventRegistry>(event: K, fn: (data: TinyEventRegistry[K]) => void): () => void;
+    on<E extends string>(event: E extends keyof TinyEventRegistry ? never : E, fn: (data: any) => void): () => void;
     /** unhook a handler passed to on() by reference (the tiny.*.on sugar
      *  wraps yours, so keep the function those return instead) */
     off(event: string, fn: (data: any) => void): void;
@@ -1234,7 +1310,11 @@ declare interface Tiny {
      *  means it was handed to the desktop, which asks the user. */
     register(id: string, combo: string): Promise<boolean>;
     unregister(id: string): Promise<void>;
+    /** the hotkey was pressed; holding it down reports it once */
     on(fn: (id: string) => void): () => void;
+    /** ...and let go. Every press is followed by one release, also when the
+     *  hotkey is unregistered while it's held. */
+    onRelease(fn: (id: string) => void): () => void;
   };
 
   /**
@@ -1465,6 +1545,9 @@ declare interface Tiny {
     presence(mode: 'normal' | 'menubar'): Promise<void>;
     onOpenUrl(fn: (url: string) => void): () => void;
     onOpenFiles(fn: (paths: string[]) => void): () => void;
+    /** the app was started again while open, with these arguments
+     *  (Windows and Linux; macOS starts no second copy to report) */
+    onSecondLaunch(fn: (info: TinySecondLaunch) => void): () => void;
     onNotificationClick(fn: (id: string) => void): () => void;
     /** fn runs before a quit the USER asked for, or tiny.quit({ ask: true })
      *  (not plain tiny.quit()); return
@@ -1630,7 +1713,8 @@ interface Window {
 declare interface TinyWindowHandle {
   readonly id: string;
   eval(js: string): void;
-  push(event: string, data?: unknown): void;
+  push<K extends keyof TinyEventRegistry>(event: K, data: TinyEventRegistry[K]): void;
+  push<E extends string>(event: E extends keyof TinyEventRegistry ? never : E, data?: unknown): void;
   /** on 'main', quits the app (as tiny.win.close() does from main's page) */
   close(): void;
   setTitle(title: string): void;
@@ -1664,6 +1748,12 @@ declare interface TinyWindowHandle {
   setAllSpaces(enabled: boolean): void;
   setChrome(opts: TinyChromeOptions): void;
   getState(): Promise<TinyWinState | null>;
+  /** The page as it looks now, in a png at path (default: a temp file, yours
+   *  to delete). Sizes are real pixels. The page only, without title bar and
+   *  menus, also while the window is hidden, minimized or behind others.
+   *  Needs no screen recording permission. Backend only. Rejects on Linux for
+   *  a window that was never shown. */
+  snapshot(path?: string): Promise<TinyCapture>;
   /** This window's OWN menu bar, overriding the app menu for it alone.
    *  Clicks arrive the same way either bar sent them, so a handler doesn't
    *  have to care which. macOS shows it while the window is key. */
@@ -1694,7 +1784,8 @@ declare interface TinyWindowHandle {
 /** The backend `app` handle (passed to init, api handlers, and events). */
 declare interface TinyApp {
   /** push an event to every window (tiny.api.on) */
-  push(event: string, data?: unknown): void;
+  push<K extends keyof TinyEventRegistry>(event: K, data: TinyEventRegistry[K]): void;
+  push<E extends string>(event: E extends keyof TinyEventRegistry ? never : E, data?: unknown): void;
   setTitle(title: string): void;
   setSize(width: number, height: number, opts?: TinySizeOptions): void;
   /** Same names as tiny.menu.* in a page. */
@@ -1831,6 +1922,9 @@ declare interface TinyApp {
     delete(key: string): Promise<boolean>;
     all(): Promise<Record<string, any>>;
   };
+  /** Send a file from disk, without reading it into memory. Resolves with the
+   *  server's Response once it answers. Redirects aren't followed. */
+  upload(url: string, path: string, opts?: TinyUploadOptions): Promise<Response>;
   hotkey: {
     /** see tiny.hotkey.register */
     register(id: string, combo: string): Promise<boolean>;
@@ -2073,4 +2167,99 @@ declare interface TinyPopupEvent {
   /** the configured "popups" mode (policy asks only) */
   mode?: string;
   action?: 'window' | 'external' | 'deny';
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+/** `tinyjs test` gives every test file a global `test`. In a .ts file, tell
+ *  TypeScript about it with a line at the top:
+ *
+ *    declare const test: TinyTest;
+ *
+ *  https://tinyjs.app/docs/testing */
+declare interface TinyTest {
+  (name: string, fn: (t: TinyTestContext) => unknown): void;
+  /** timeout: ms before the test fails (default 30000) */
+  (name: string, opts: { timeout?: number }, fn: (t: TinyTestContext) => unknown): void;
+  /** don't run it */
+  skip(name: string, ...rest: unknown[]): void;
+  /** run only this one, and others marked `only`, in this file */
+  only(name: string, fn: (t: TinyTestContext) => unknown): void;
+  only(name: string, opts: { timeout?: number }, fn: (t: TinyTestContext) => unknown): void;
+}
+
+declare interface TinyTestContext {
+  /** Starts the app, with an empty data folder of its own. Quit for you when
+   *  the test ends. */
+  launch(opts?: TinyTestLaunchOptions): Promise<TinyTestApp>;
+}
+
+declare interface TinyTestLaunchOptions {
+  /** use this data folder and keep it: launch twice with the same one to test
+   *  what survives a restart */
+  data?: string;
+  /** command-line arguments for the app */
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+/** What to act on: a CSS selector ('#save'), 'text=Save' (what it says or is
+ *  labelled), or a ref from outline() ('e12') */
+type TinyTestTarget = string;
+
+declare interface TinyTestApp {
+  /** the data folder this run uses */
+  readonly data: string;
+  /** a window (default 'main'), once it's open and its page has loaded */
+  window(id?: string): Promise<TinyTestWindow>;
+  windows(): Promise<{ id: string; title: string | null; url: string | null; width?: number; height?: number; visible?: boolean; focused?: boolean; minimized?: boolean }[]>;
+  /** call a function of the backend's `api`, as a page would */
+  call<T = any>(method: string, params?: unknown): Promise<T>;
+  /** How to answer the next dialog: true = OK, false = Cancel, or the path(s)
+   *  or text to give. One without an answer is cancelled. */
+  answerDialog(answer: boolean | string | string[]): Promise<unknown>;
+  /** choose a menu item, by its id */
+  menu(id: string): Promise<unknown>;
+  /** choose a tray menu item, or without an id click the tray icon */
+  tray(id?: string): Promise<unknown>;
+  /** press and let go of a global hotkey, by its id */
+  hotkey(id: string): Promise<unknown>;
+  /** open a link of the app's urlScheme */
+  openUrl(url: string): Promise<unknown>;
+  /** open files with the app */
+  openFiles(paths: string | string[]): Promise<unknown>;
+  /** drop files on the main window */
+  dropFiles(paths: string | string[]): Promise<unknown>;
+  /** what the backend printed, page errors and dialogs */
+  log(): Promise<{ n: number; time: number; level: string; text: string }[]>;
+  quit(): Promise<void>;
+}
+
+declare interface TinyTestWindow {
+  readonly id: string;
+  /** Waits (5 s, or timeout) until it's there, visible, enabled and not
+   *  covered. Then sends the page the events a click makes. */
+  click(target: TinyTestTarget, opts?: { double?: boolean; button?: 'left' | 'right'; timeout?: number }): Promise<string>;
+  /** replace a field's text. submit: press Enter afterwards */
+  type(target: TinyTestTarget, text: string, opts?: { append?: boolean; submit?: boolean; timeout?: number }): Promise<string>;
+  /** choose an option of a <select>, by label or value */
+  select(target: TinyTestTarget, value: string | string[], opts?: { timeout?: number }): Promise<string>;
+  /** 'Enter', 'Escape', 'cmd+k' (Ctrl on Windows and Linux)… in the focused
+   *  element, or in target */
+  press(key: string, target?: TinyTestTarget): Promise<string>;
+  /** wait until the page shows a text, or something is there or gone */
+  waitFor(text: string, opts?: { gone?: boolean; timeout?: number }): Promise<true>;
+  waitFor(what: { selector: TinyTestTarget; gone?: boolean; timeout?: number }): Promise<true>;
+  /** the visible text of an element (a field's value), or of the page */
+  text(target?: TinyTestTarget): Promise<string>;
+  /** how many visible elements match a CSS selector */
+  count(selector: string): Promise<number>;
+  /** the page as text, with a ref for each thing that can be used */
+  outline(selector?: string): Promise<string>;
+  /** Run code in the page: a function with its arguments (sent as JSON, so it
+   *  can't use variables from outside), or a string. Gives back the result. */
+  eval<T, A extends unknown[]>(fn: (...args: A) => T | Promise<T>, ...args: A): Promise<T>;
+  eval<T = any>(code: string): Promise<T>;
+  /** a png of the page, at path or in a temp file */
+  snapshot(path?: string): Promise<TinyCapture>;
 }

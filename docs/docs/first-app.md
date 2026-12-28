@@ -359,7 +359,7 @@ tinyjs build
 
 It's signed ad-hoc, which is fine on your own Mac; on someone else's, Gatekeeper blocks it until it's signed with a Developer ID and notarized — see [notarize](./cli#notarize).
 == Windows
-Send the whole `dist\` folder: `notes.exe` needs the files beside it. Unsigned, Windows shows a warning the first time it runs.
+Run `tinyjs build --installer` and send `dist\notes-0.1.0-setup.exe`, a [setup](./windows-setup) that installs the app. Unsigned, Windows shows a warning the first time it runs.
 == Linux
 Send the whole `dist/` folder: `notes` needs the files beside it. The person running it needs WebKitGTK 4.1 — see [install](./install).
 :::

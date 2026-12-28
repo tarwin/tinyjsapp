@@ -13,6 +13,8 @@ Run project commands from the app's folder (the one with `tinyjs.json`). Flags g
 | [`tinyjs new <dir>`](#new) | scaffold an app, plain or with a Vite framework |
 | [`tinyjs wrap <url>`](#wrap) | turn a website into a desktop app |
 | [`tinyjs dev`](#dev) | run the app with hot reload |
+| [`tinyjs test`](#test) | run the project's tests against the real app |
+| [`tinyjs mcp`](#mcp) | let a coding agent start and use the app |
 | [`tinyjs build`](#build) | build the app for this OS |
 | [`tinyjs publish`](#publish) | build, zip and write the auto-update manifest |
 | [`tinyjs notarize`](#notarize) | notarize and staple the macOS build |
@@ -91,6 +93,24 @@ Runs the app from source. Edit the page (`src/frontend/`, or `frontend.dir`) and
 
 Ends when the app quits, with the app's exit code. Working files go in `.build/`, rebuilt on every start.
 
+## tinyjs test {#test}
+
+```sh
+tinyjs test                       # every test/**/*.test.js and .test.ts
+tinyjs test test/notes.test.js    # one file, or a folder
+tinyjs test -t "adds a note"      # only tests with this in their name
+```
+
+Starts the app for each test, with an empty data folder, and uses it as a person would. Exits with 1 if a test fails. A failed test leaves a picture of the window in `.build/test-failures/`. How to write them: [testing](./testing).
+
+## tinyjs mcp {#mcp}
+
+```sh
+tinyjs mcp [folder]
+```
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout, for a coding agent to start rather than you. It lets the agent run the app, read its pages, click, type, take pictures and read the log. See [coding agents](./agents). `folder` is the project's folder, by default the current one.
+
 ## tinyjs build {#build}
 
 ```sh
@@ -98,6 +118,7 @@ tinyjs build
 tinyjs build --dmg                # macOS: also a disk image
 tinyjs build --arch x86_64        # macOS: for Intel Macs, from any Mac
 tinyjs build --universal          # macOS: one app for both
+tinyjs build --installer          # Windows: also a setup.exe
 tinyjs build --cli                # also a command-line shim
 ```
 
@@ -115,8 +136,9 @@ Signing is ad-hoc unless `signIdentity` (or `TINYJS_SIGN_IDENTITY`) names a Deve
 - `dist/<name>.exe` — the app, with your icon.
 - `dist/launcher.exe`, `dist/resources/`, `dist/executables/` — ship the whole folder. The page is packed inside `<name>.exe`.
 - [Extras](./extras) are copied in beside them.
+- `--installer` adds `dist/<name>-<version>-setup.exe`, a [setup](./windows-setup) that installs all of it.
 
-The PC that runs the app needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it. Without it, the app says so and offers Microsoft's download page.
+The PC that runs the app needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it. The setup installs it. Without it, the app says so and offers Microsoft's download page.
 
 If the build can't clear `dist/` because the app is still running, it says which file is in use — quit the app and build again.
 
@@ -133,6 +155,7 @@ The machine that runs the app needs WebKitGTK 4.1 and Ayatana AppIndicator, even
 | `--dmg` | macOS: also build the disk image. |
 | `--arch arm64\|x86_64` | macOS: build the app for that CPU only, from either kind of Mac. Artifacts are named `<name>-<version>-macos-<arch>.dmg` / `.zip` so both can ship side by side, and building one arch keeps the other's dmg. The other CPU's runtime is downloaded once (checksum-pinned) and cached. Same as `TINYJS_ARCH`. |
 | `--universal` | macOS: one app that runs on both, about 6 MB bigger. Needs the Xcode Command Line Tools (`xcode-select --install`). Same as `TINYJS_UNIVERSAL=1`. |
+| `--installer` | Windows: also build a [setup.exe](./windows-setup). |
 | `--cli [name]` | also write `dist/bin/<name>` (`<name>.cmd` on Windows), a command that runs the app; files passed to it arrive in [onOpenFiles](./deep-links). Defaults to the app's name. It prints how to put it on your PATH. |
 
 Without `--arch` or `--universal`, a macOS build runs only on the CPU type of the Mac that built it, and says so (`runs on: Apple Silicon (arm64)`). Both flags are ignored, with a note, on Windows and Linux. The bare `dist/<name>` is always for the building Mac's CPU.
@@ -147,7 +170,7 @@ tinyjs publish --arch arm64 && tinyjs publish --arch x86_64    # both Macs, one 
 Runs a full [build](#build), then packs it for [auto-update](./auto-update) in `dist/publish/`: the archive plus `manifest.json`, which you upload to the address in `update.url`. Needs `version` in tinyjs.json, and warns if it isn't SemVer (`1.2.0`, `1.2.0-beta.3`): auto-update then [compares only its first three numbers](./auto-update#versions).
 
 - **macOS**: `<name>-<version>.zip` (or `-macos-<arch>.zip` with `--arch`).
-- **Windows**: `<name>-<version>-win.zip` (`-win-arm64.zip` on ARM).
+- **Windows**: `<name>-<version>-win.zip` (`-win-arm64.zip` on ARM). `--installer` adds the [setup.exe](./windows-setup) for your download page.
 - **Linux**: `<name>-<version>-linux-<arch>.tar.gz`.
 
 Publishing the same version again for another CPU (`--arch`, or a Windows arm64 build) adds to the existing manifest rather than replacing it, so one manifest serves every build.

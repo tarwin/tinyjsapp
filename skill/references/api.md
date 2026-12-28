@@ -121,6 +121,8 @@ el.addEventListener('mousedown', () => tiny.win.startDrag({ files: [path] }));
 // drag OUT (Finder/Slack); call while the button is held; image: custom png
 
 tiny.win.print();                 // native print panel — the CALLING window
+app.win.snapshot(path?)            // BACKEND only: png of the page → { path, width,
+                                   // height } in pixels, hidden windows too
 await tiny.win.printToPDF(path);  // vector PDF of the calling window —
                                   // macOS: ONE tall page; win/linux paginate.
                                   // Other origins: Downloads/app data/temp,
@@ -455,7 +457,11 @@ await tiny.app.beep(); await tiny.app.playSound('Ping');
 ```js
 const r = await tiny.fetch(url, { method, headers, body });  // backend-proxied,
    // NO CORS/CSP; real Response. { stream: true } for endless bodies
-   // (internet radio) — r.body.getReader().
+   // (internet radio) — r.body.getReader(). { signal } aborts it.
+// backend: app.upload(url, path, { method, headers, field, fields, signal,
+//   onProgress: ({ sent, total }) => … }) — a file from disk, via curl, never in
+//   memory; `field` = multipart form. No page twin on purpose (it'd let an
+//   injected script send any file): expose your own api method.
 audio.src = tiny.fileURL(path);  // file:// URL for a disk path — ALWAYS this,
    // never 'file://' + path (Windows drive letter becomes the URL host).
 // file:// media loads only under the frontend dir by default — widen with
@@ -564,6 +570,8 @@ await tiny.app.power.allowSleep();   // auto-released on exit/crash
 await tiny.hotkey.register('boss', 'cmd+shift+k'); // true once the OS has it;
 // false = invalid combo or another app holds it (reason logged) — check it.
 tiny.hotkey.on((id) => ...);
+tiny.hotkey.onRelease((id) => ...);   // push-to-talk; backend: onHotkeyRelease.
+// one press + one release per hold on every OS
 tiny.hotkey.unregister('boss');   // system-wide; cmd = Ctrl on win/linux;
 // linux: XGrabKey on X11, GlobalShortcuts portal on Wayland (one approval;
 // capabilities().globalHotkeys is false without the portal).
@@ -718,7 +726,11 @@ property; spawn stdio silencer is `'ignore'`; NO Intl (format in the page,
 references/electron-migration.md.
 
 Backend exports the scaffold wires: `api`, `init(app)`, `onMenu`, `onTray`
-(id `null` = bare icon click), `onContextMenu`, `onHotkey`, `onWindowState`,
+(id `null` = bare icon click), `onContextMenu`, `onHotkey`, `onHotkeyRelease`,
+`onSecondLaunch({ args, cwd })` (win/linux: started again while open; return
+false = stay in the background), `onError(err)` (uncaught page/backend errors +
+page crashes: { source: 'page'|'crash'|'backend', fatal, window, name, message,
+stack, url, line, column, time }; fatal = app ends after it, ≤2s), `onWindowState`,
 `onWindowClosed`, `onOpenUrl`, `onOpenFiles`, `onMediaKey`,
 `onNotificationClick`, `onNotificationAction`, `onUpdateAvailable`,
 `onClipboardChange`, `onLocale`, `onAudioTap`, `onNavigate`, `onDownload`,

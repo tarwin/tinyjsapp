@@ -1,7 +1,10 @@
 # Competitors: what they have that we don't, with a plan for each
 
 Researched and written 2026-12-27, against v0.84.1. Built so
-far: 1a (the WebView2 message) and section 5, step 1 (the CI docs page).
+far: 1a (the WebView2 message), 1b (the Windows setup), section 3 step 1
+(`onError`), section 4 (typed `api.call`), section 5 step 1 (the CI docs page),
+section 2 up to step 5 (snapshot, `tinyjs mcp`, `tinyjs test`),
+and the three gaps under [smaller APIs](#gaps-in-calls-we-already-have).
 Facts about other projects come from their docs and repos in the last week of
 December 2026, so check them again before quoting them anywhere public.
 
@@ -18,10 +21,10 @@ Sizes used below:
 
 | # | what | size | why here |
 |---|---|---|---|
-| 1 | [Installers](#1-installers) | M | Tauri, Electron, Deno, Wails and Electrobun all have them, and a zip is a poor first impression |
-| 2 | [Testing and agent control](#2-testing-and-agent-control) | M | Wails and One ship it, and it would speed up our own work too |
-| 3 | [Error reports](#3-error-reports) | S, then M | a page error in a shipped app is invisible today |
-| 4 | [Typed `api.call`](#4-typed-apicall) | S | types only, the design below already compiles |
+| 1 | [Installers](#1-installers) | M | Windows is done, `.deb` is next |
+| 2 | [Testing and agent control](#2-testing-and-agent-control) | M | done, apart from real mouse and key input |
+| 3 | [Error reports](#3-error-reports) | S, then M | `onError` is done, crashes from last time are next |
+| 4 | [Typed `api.call`](#4-typed-apicall) | S | done |
 | 5 | [OAuth sign-in helper](#oauth-sign-in) | S | no launcher work |
 | 6 | [Building for other OSes](#5-building-for-other-oses) | M | the docs page and CI file are written, `--target` is next |
 | 7 | [Windows and Linux parity](#windows-and-linux-parity) | S to M each | locale first |
@@ -100,59 +103,31 @@ there.
 What I tried, and what's still owed on a real PC without WebView2, is in
 TODO-verify.md.
 
-### 1b. Windows setup.exe. M
+### 1b. Windows setup.exe. Built 2026-12-27, not released yet
 
-`tinyjs build --installer` writes `dist/<name>-<version>-setup.exe`, built with
-NSIS. `tinyjs publish` copies it next to the zip. Updates keep using the zip.
+`tinyjs build --installer` writes `dist/<name>-<version>-setup.exe` with NSIS
+3.13. The script comes from `runtime/win-installer.js`, `makeInstaller()` in
+cli.js does the rest, and docs/docs/windows-setup.md describes it. What was
+tried is in TODO-verify.md. `test/win-installer/run.ps1` repeats most of it.
 
-**Install per user, never into Program Files.** The updater swaps files in
-place in the app's own folder, which it can't do in Program Files. So
-`RequestExecutionLevel user` and `%LOCALAPPDATA%\Programs\<name>`. There's no
-admin prompt either.
+Things that weren't obvious:
 
-Why NSIS: `makensis` runs on macOS and Linux too, so setups can be built
-anywhere. Inno Setup and WiX need Windows. Tauri, Wails and electron-builder
-all use NSIS. Writing our own installer mode into the launcher would look
-nicer, but it's a lot of code for the first version.
+- **It installs per user, never into Program Files.** The updater swaps files in
+  the app's own folder, which it can't do there.
+- **NSIS's `RMDir /r` follows folder links** and deletes what's behind them. The
+  script has its own `RemoveTree`.
+- **A locked exe doesn't mean the app is open.** Windows holds a new exe for some
+  seconds. `launcher.exe --running <folder>` answers the real question.
+- **Entries are found by what their command points at**, not by name. Another
+  app, or another copy of this one, may have taken them over since.
+- **`DisplayVersion` goes stale after an update**, so the bridge refreshes it.
 
-Steps:
+Left out on purpose:
 
-1. Find `makensis` on PATH, else fetch a pinned build into the cache with a
-   sha256 check, like `fetchTxiki()` in cli.js.
-2. Generate the `.nsi` from tinyjs.json: copy `dist\` whole, icon, version,
-   optional licence page, "run now" on the last page.
-3. If the app is running, ask the user to close it and retry.
-4. Bundle the WebView2 bootstrapper and run it silently when the runtime is
-   missing.
-5. Write the Start Menu shortcut with **the same name the launcher uses**. The
-   launcher stamps its own on first run, and upgrades a plain one in place only
-   when the path matches. A different name gives the user two shortcuts, see the
-   caveat in TODO-windows.md.
-6. Add the `Uninstall` registry entry under HKCU.
-7. Uninstall. Remove the whole install folder, because updates add files the
-   installer never listed and leave `.update-old` files behind. Then remove what
-   the bridge registered on first run: `Software\Classes\<scheme>`, the
-   `tinyjs.<id>` ProgID, its `OpenWithProgIds` values, the Run key and the
-   shortcut. Only remove a scheme if its command still points at this app.
-   Offer to delete `%APPDATA%\<id>`, off by default.
-8. After an update, the bridge refreshes `DisplayVersion`. Otherwise Settings
-   shows the version from the first install forever.
-
-`uninstall.exe` survives updates as things are: `winPruneWalk` only clears
-`executables\` and `resources\`.
-
-Config, all optional:
-
-```json
-"installer": { "license": "LICENSE.txt", "desktopShortcut": false, "script": "custom.nsi" }
-```
-
-One setup per CPU to start with. A combined one can come later.
-
-An unsigned setup gets the same SmartScreen warning the zip's exe gets, and
-Defender may be harsher on it. Test with a real browser download, so the file
-carries Mark of the Web, before announcing it. This partly answers #86: one file
-to download, though not one exe on disk.
+- Building it on macOS or Linux. `makensis` runs there, but the exe itself has
+  to come from Windows until `--target` exists, see section 5.
+- A custom `script`, other languages, and one setup for both CPUs.
+- Removing `secrets` from Credential Manager.
 
 ### 1c. Linux .deb. M
 
@@ -263,11 +238,27 @@ and `one verify`. Tauri has WebDriver through a plugin that runs the server
 inside the app, which is how it gets round macOS having no WebDriver for
 WKWebView.
 
-**What we have.** `TINYJS_HTML` self-driving pages, `TINYJS_TEST_AUTODLG` for
-native dialogs, and `test/run-headless.sh`. These are for our tests. Nothing is
-offered to app authors.
+**What we had.** `TINYJS_HTML` self-driving pages, `TINYJS_TEST_AUTODLG` for
+native dialogs, and `test/run-headless.sh`. These are for our tests.
 
-One control layer with two users on top, a test runner and an MCP server.
+**Steps 1 to 5 were built 2026-12-27, not released yet.** `runtime/testing.js`
+is the control layer, `runtime/control-client.js` talks to it, and
+`runtime/mcp.js` and `runtime/test-runner.js` sit on that. Docs:
+`docs/docs/testing.md` and `docs/docs/agents.md`. What differs from the plan
+below:
+
+- Dialogs are answered in the bridge's connection, before they reach the
+  launcher, so `AUTODLG` wasn't needed. In a test, one without an answer is
+  cancelled.
+- `test` is a global, with `launch` passed to each test, so a test file has no
+  import that only `tinyjs test` could resolve.
+- On macOS all dev apps share one WebKit storage. A test's launcher gets
+  `TINYJS_PORTABLE_DIR` instead, which a bundled app ignores.
+- `test/control/built.js` builds an app and fails if any of it is inside.
+
+**Left for later:** real mouse and key input, so `:hover`, `isTrusted` and
+things only a real click may do work. And moving our own GUI checks over to
+`tinyjs test`.
 
 ### Step 1: a snapshot of a window. M, useful on its own
 
@@ -357,7 +348,7 @@ platform, for backend errors, page errors and panics. Electron has
 rejections. Page errors stay in the page unless the app forwards them. Windows
 doesn't log a runtime crash.
 
-### Step 1: `onError(info, app)`. S
+### Step 1: `onError(info, app)`. Built 2026-12-27, not released yet
 
 ```js
 export function onError(err, app) {
@@ -406,7 +397,7 @@ after 1 to 3, and only if reports show we need it.
 map, so line numbers point into the bundle. txiki has a `sourcemap.js` in its
 core. Find out what it does, then try `--sourcemap` in dev builds first.
 
-## 4. Typed `api.call`
+## 4. Typed `api.call`. Built 2026-12-27, not released yet
 
 `call(method: string, params?: unknown): Promise<any>` today. Wails and
 Electrobun both type this. It needs no runtime change at all.
@@ -605,6 +596,22 @@ background windows in TODO-background.md.
 ---
 
 # Smaller APIs
+
+## Gaps in calls we already have
+
+Found by going through Tauri's 30 official plugins and the npm packages
+Electron apps install most. All three were built 2026-12-27, not released yet.
+
+- **Hold-to-talk hotkeys:** `tiny.hotkey.onRelease`, `onHotkeyRelease`. Windows
+  has no release message, so the launcher polls `GetAsyncKeyState` while a
+  hotkey is down. This turned up that Wayland hotkeys had never worked.
+- **Launch options:** `onSecondLaunch({ args, cwd })` on Windows and Linux.
+  macOS has nothing to pass on: `open` drops the arguments, and the bare
+  executable starts a second copy.
+- **Uploads:** `tiny.fetch` takes a `signal`. Progress is `app.upload`, through
+  `curl`, because txiki says nothing until a body is sent. Its streamed bodies
+  are always chunked, and `httpclient.c` writes the chunk framing on HTTP/2 too.
+  Backend only: a page never gets to name a file it wasn't given.
 
 ## Window properties
 

@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><title>App events test</title>
+<body style="font:14px system-ui"><p>Hold Ctrl+Alt+Shift+F9, then let go.</p><pre id="o"></pre>
+<script>
+const note = (kind, data) => { o.textContent += kind + ' ' + JSON.stringify(data) + '\n'; return tiny.api.call('note', { kind: 'page-' + kind, ...data }); };
+tiny.hotkey.on((id) => note('down', { id }));
+tiny.hotkey.onRelease((id) => note('up', { id }));
+tiny.app.onSecondLaunch((info) => note('second', info));
+(async () => {
+  const base = `http://127.0.0.1:${await tiny.api.call('port')}`;
+  // abort before the headers
+  let c = new AbortController(), t = performance.now();
+  setTimeout(() => c.abort(), 200);
+  await tiny.fetch(base + '/slow', { signal: c.signal }).then(() => note('abort', { bad: 'resolved' }),
+    (e) => note('abort', { name: e.name, ms: Math.round(performance.now() - t) }));
+  // abort a stream halfway
+  c = new AbortController(); t = performance.now();
+  const r = await tiny.fetch(base + '/drip', { signal: c.signal, stream: true });
+  setTimeout(() => c.abort(new Error('enough')), 300);
+  let n = 0;
+  try { for (const rd = r.body.getReader(); ;) { const { done } = await rd.read(); if (done) break; n++; } note('stream', { bad: 'ended' }); }
+  catch (e) { note('stream', { message: e.message, chunks: n, ms: Math.round(performance.now() - t) }); }
+  // a signal that's already done, and one that times out
+  await tiny.fetch(base + '/slow', { signal: AbortSignal.abort() }).catch((e) => note('early', { name: e.name }));
+  await tiny.fetch(base + '/slow', { signal: AbortSignal.timeout(100) }).catch((e) => note('timeout', { name: e.name }));
+  const can = Object.fromEntries(['hotkey.onRelease', 'app.onSecondLaunch', 'fetch'].map((k) => [k, tiny.capabilities.can(k)]));
+  await note('can', { can });
+  setTimeout(() => { throw new TypeError('thrown in a page timer'); }, 0);
+  setTimeout(() => Promise.reject(new RangeError('rejected in a page')), 50);
+  setTimeout(() => Promise.reject('just a string'), 100);
+  setTimeout(() => { let k = 0; const iv = setInterval(() => { if (++k > 40) clearInterval(iv); throw new Error('loop'); }, 5); }, 200);
+  setTimeout(() => note('ready', {}), 900);
+})();
+</script>
