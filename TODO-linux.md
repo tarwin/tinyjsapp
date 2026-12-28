@@ -421,11 +421,11 @@ April 6 and 13, 2027.
 
 The glibc floor still has to come from 22.04, so release.yml (both Linux legs)
 and checks.yml now run their steps in an `ubuntu:22.04` container on
-`ubuntu-24.04` / `ubuntu-24.04-arm` runners. **Not run on GitHub yet.** Push a
-`release-test/…` branch before the next tag: it runs release.yml without
-publishing.
+`ubuntu-24.04` / `ubuntu-24.04-arm` runners. Seen green on GitHub on 2026-12-27
+(runs 52237454454 and 52237454287, branch `release-test/0.85.0`): tjs built from
+source on both CPUs, the floor check, the GUI smoke test and the headless checks.
 
-What was run, 2026-12-27: the same steps in a clean 22.04.5 root (Ubuntu's own
+Run before that, 2026-12-27: the same steps in a clean 22.04.5 root (Ubuntu's own
 base archive, arm64, in the Parallels VM). The deps script, tjs from source, the
 floor check (tjs and the launcher need GLIBC 2.35 and GLIBCXX 3.4.29 at most) and
 the GUI smoke test under Xvfb all passed. The differences from GitHub's image:
