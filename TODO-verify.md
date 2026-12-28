@@ -27,8 +27,9 @@ and with `--old <unpacked 0.85.0 release>` updates an app built by that version.
   that updated itself. Another app's login isn't sent.
 - [x] Windows: an app that keeps cookies is two processes. Closing it, or ending
   either one, leaves none.
+- [x] Windows: an app installed by a 0.85.0 setup.exe, then a newer setup over it:
+  starts, has what the old one saved in `localStorage`, uninstalls.
 - [ ] Windows on x64 hardware, and a native ARM64 build.
-- [ ] Windows: an app installed by a 0.85.0 setup.exe, then a newer setup over it.
 - [ ] Windows Defender. In the VM it called one build of the test app
   `Trojan:Win32/Bearfoos.A!ml`, a guess it makes about unsigned programs, and
   kept to it. 48 other apps in the new layout and 48 in the old one all ran, and

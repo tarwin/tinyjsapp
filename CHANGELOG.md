@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.86.0 — 2026-12-28
 
 - **Built Windows and Linux apps don't unpack themselves any more**
   ([#135](https://github.com/tarwin/tinyjsapp/issues/135)). The app's files are
