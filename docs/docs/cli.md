@@ -6,7 +6,7 @@ title: "cli"
 
 <p class="tagline">every command, every flag</p>
 
-Run project commands from the app's folder (the one with `tinyjs.json`). Flags go after the command and take their value as the next argument (`--arch x86_64`); `new` and `wrap` also accept `--flag=value`. Unknown flags are ignored, except by `doctor` and `update-project`, which take none.
+Run project commands from the app's folder (the one with `tinyjs.json`). Flags go after the command and take their value as the next argument (`--arch x86_64`); `new` and `wrap` also accept `--flag=value`. Unknown flags are ignored, except by `clean-cache`, which only takes `--dry-run`, and by `doctor` and `update-project`, which take none.
 
 | command | what it does |
 |---|---|
@@ -18,6 +18,7 @@ Run project commands from the app's folder (the one with `tinyjs.json`). Flags g
 | [`tinyjs build`](#build) | build the app for this OS |
 | [`tinyjs publish`](#publish) | build, zip and write the auto-update manifest |
 | [`tinyjs notarize`](#notarize) | notarize and staple the macOS build |
+| [`tinyjs clean-cache`](#clean-cache) | remove old copies of built apps from your home folder |
 | [`tinyjs doctor`](#doctor) | find why tinyjs or the project won't run |
 | [`tinyjs update`](#update) | update tinyjs itself |
 | [`tinyjs update-project`](#update-project) | refresh the project's types and agent skill |
@@ -127,14 +128,15 @@ Builds the app for the OS you run it on into `dist/`, which is emptied first. To
 ::: tabs
 == macOS
 - `dist/<title>.app` — the app to distribute: codesigned, with its icon (`AppIcon.icns`, made from [assets/icon.png](./assets)), [resources](./resources), [executables](./executables) (signed too), credits and help book.
-- `dist/<name>` — the app as one bare executable for local use, loading its page from `dist/frontend/`.
+- `dist/<name>` — the app as a bare executable for local use, with its files in `dist/app-files/`.
 - `--dmg` adds `dist/<name>-<version>.dmg`: the app, an Applications shortcut and your [extras](./extras).
 
 Signing is ad-hoc unless `signIdentity` (or `TINYJS_SIGN_IDENTITY`) names a Developer ID; then the build adds the hardened runtime and a timestamp, ready for [notarize](#notarize). Ad-hoc apps open on your Mac but Gatekeeper blocks them elsewhere.
 
 == Windows
 - `dist/<name>.exe` — the app, with your icon.
-- `dist/launcher.exe`, `dist/resources/`, `dist/executables/` — ship the whole folder. The page is packed inside `<name>.exe`.
+- `dist/app-files/` — your code and pages, as plain files.
+- `dist/launcher.exe`, `dist/resources/`, `dist/executables/` — ship the whole folder. `<name>.exe` doesn't start without the rest.
 - [Extras](./extras) are copied in beside them.
 - `--installer` adds `dist/<name>-<version>-setup.exe`, a [setup](./windows-setup) that installs all of it.
 
@@ -144,7 +146,8 @@ If the build can't clear `dist/` because the app is still running, it says which
 
 == Linux
 - `dist/<name>` — the app.
-- `dist/launcher`, `dist/icon.png`, `dist/resources/`, `dist/executables/` — ship the whole folder. The page is packed inside `<name>`.
+- `dist/app-files/` — your code and pages, as plain files.
+- `dist/launcher`, `dist/icon.png`, `dist/resources/`, `dist/executables/` — ship the whole folder. `<name>` doesn't start without the rest.
 - [Extras](./extras) are copied in beside them.
 
 The machine that runs the app needs WebKitGTK 4.1 and Ayatana AppIndicator, even if the app has no tray icon; without either, the app doesn't start. Tell your users, or list them as dependencies if you package the app: `libwebkit2gtk-4.1-0 libayatana-appindicator3-1` on Debian and Ubuntu, `webkit2gtk4.1 libayatana-appindicator-gtk3` on Fedora.
@@ -218,6 +221,23 @@ It needs a **Developer ID Application** certificate and the paid [Apple Develope
 If the credentials are stored in a file-based keychain, set `notarize.keychain` to its path (or export `TINYJS_NOTARY_KEYCHAIN`). Tinyjs passes it to `notarytool --keychain`; relative paths start at the project directory. Use the same `--keychain` path with `store-credentials`, and unlock the keychain before submitting. Without a path, `notarytool` uses the data protection keychain.
 
 Before submitting, notarize checks that the built app really carries a Developer ID signature and says what it found if not (ad-hoc, Apple Development…). Build again after changing `signIdentity`.
+
+## tinyjs clean-cache {#clean-cache}
+
+```sh
+tinyjs clean-cache --dry-run      # list them, with their size
+tinyjs clean-cache                # remove them
+```
+
+Removes copies of built apps from `~/.tjs/tpk_cache`. Apps built with tinyjs 0.85 and older unpacked themselves there the first time they ran, in a new folder for every build, and nothing removed them. Apps built since then don't unpack anything, so once this is done they don't come back.
+
+It's safe to run at any time. It leaves alone:
+
+- apps that are running
+- copies an app saved data in, through its backend's `localStorage` or cookies. It lists them, for you to delete if you don't need the data
+- anything that isn't a tinyjs app
+
+An old app whose copy is gone unpacks itself again if you start it. `tinyjs build` removes the copies of the project it builds, and an app updated from an older version removes its own.
 
 ## tinyjs doctor {#doctor}
 

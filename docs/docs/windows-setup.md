@@ -59,7 +59,7 @@ You can sign the setup with your own certificate, after the build:
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\myapp-1.0.0-setup.exe
 ```
 
-Don't sign `<name>.exe`. The app is stored at the end of that file, and a signature added after it stops the app from starting.
+Don't sign `<name>.exe`. What it runs is stored at the end of that file, and a signature added after it stops the app from starting.
 
 ## moving from another framework {#moving}
 

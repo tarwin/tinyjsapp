@@ -253,6 +253,8 @@ Section
 
   ; Over an older copy: the folders the build owns go first, so nothing the new
   ; version dropped stays behind (as winPruneWalk in update.js).
+  Push "$INSTDIR\\app-files"
+  Call RemoveTree
   Push "$INSTDIR\\executables"
   Call RemoveTree
   Push "$INSTDIR\\resources"

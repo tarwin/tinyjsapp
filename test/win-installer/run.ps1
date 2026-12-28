@@ -29,6 +29,8 @@ try {
   "urlScheme": "tinysetupcheck", "fileExtensions": ["tinysetupcheck"],
   "installer": { "publisher": "tinyjs" } }
 "@ | Set-Content "$a\tinyjs.json" -Encoding ASCII
+  $odd = "app-files\frontend\$([char]0x65E5)$([char]0xFC).txt"   # letters no one code page has
+  'x' | Set-Content "$a\src\frontend\$(Split-Path $odd -Leaf)"
   '<!doctype html><title>x</title><h1>setup check</h1>' | Set-Content "$a\src\frontend\index.html" -Encoding ASCII
   @"
 const T = $(($t -replace '\\', '/') | ConvertTo-Json);
@@ -46,7 +48,7 @@ export function init(app) {
   $exe = "$a\dist\$name-1.0.0$arch-setup.exe"; check 'build wrote the setup' (Test-Path $exe)
 
   check 'silent install' ((setup $exe) -eq 0)
-  check 'files are there' ((Test-Path "$inst\$name.exe") -and (Test-Path "$inst\launcher.exe") -and (Test-Path "$inst\resources\one.txt") -and (Test-Path "$inst\uninstall.exe"))
+  check 'files are there' ((Test-Path "$inst\$name.exe") -and (Test-Path "$inst\launcher.exe") -and (Test-Path "$inst\app-files\entry.js") -and (Test-Path "$inst\$odd") -and (Test-Path "$inst\resources\one.txt") -and (Test-Path "$inst\uninstall.exe"))
   $u = Get-ItemProperty $un; check 'Windows Settings entry' ($u.DisplayName -eq 'Setup & Check' -and $u.DisplayVersion -eq '1.0.0' -and $u.Publisher -eq 'tinyjs' -and $u.InstallLocation -eq $inst)
   check 'Start menu' (Test-Path $lnk)
 
@@ -58,7 +60,9 @@ export function init(app) {
   'x' | Set-Content "$t\quit"; foreach ($n in 1..40) { if (-not (Get-Process $name -EA SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }
 
   cmd /c mklink /J "$inst\resources\link" "$t\outside" | Out-Null
+  cmd /c mklink /J "$inst\app-files\link" "$t\outside" | Out-Null; 'old' | Set-Content "$inst\app-files\dropped.js"
   check 'setup over an installed copy' ((setup $exe) -eq 0 -and -not (Test-Path "$inst\resources\link"))
+  check '  clears what the older version had' ((Test-Path "$inst\app-files\entry.js") -and -not ((Test-Path "$inst\app-files\link") -or (Test-Path "$inst\app-files\dropped.js")))
   check '  leaves files behind a link alone' (Test-Path "$t\outside\file.txt")
   cmd /c mklink /J "$inst\resources\link" "$t\outside" | Out-Null
   check 'uninstall' ((uninstall) -eq 0 -and -not (Test-Path $inst))

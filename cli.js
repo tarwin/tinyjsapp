@@ -10,6 +10,8 @@
 
 import { pinnedKeys, signManifest, verifyManifest } from './runtime/update-signing.js';
 import { dataIsOurs, nsisScript } from './runtime/win-installer.js';
+import { carryOver, findUnpacked, folderSize, removeUnpacked } from './runtime/unpacked.js';
+import { plainNames } from './runtime/zip-names.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -386,11 +388,13 @@ async function stageExecutables(exe, dev) {
 // own name (a folder whole), next to files the build writes, so a name the
 // build uses fails — case-insensitively, as macOS and Windows compare them.
 const EXTRAS_DIR = 'extras';
+// Where a built app's own files sit, beside its exe (loaderSource, cmdBuild)
+const APP_FILES = 'app-files';
 const EXTRAS_OS_DIR = /^(macos|windows|linux)$/;
 
 function extrasTaken(cfg) {
   if (!IS_WIN && !IS_LINUX) return [cfg.title + '.app', 'Applications'];
-  const common = ['resources', 'executables', 'frontend', 'shared', 'bin', 'publish'];
+  const common = [APP_FILES, 'resources', 'executables', 'frontend', 'shared', 'bin', 'publish'];
   return IS_WIN ? [cfg.name + '.exe', 'launcher.exe', ...common]
                 : [cfg.name, 'launcher', 'icon.png', ...common];
 }
@@ -1333,7 +1337,7 @@ function assertProjectRelPath(field, value) {
 // "portable": true | "<folder>": where a built app may keep its data, inside
 // the app's folder (Windows) or beside the .app (macOS) or the app's folder
 // (Linux, whose updater swaps that whole folder). Not a name the build puts
-// there: the Windows updater prunes executables/ and resources/.
+// there: the Windows updater prunes app-files/, executables/ and resources/.
 function validatePortable(cfg) {
   const v = cfg.portable;
   if (v == null || typeof v === 'boolean') return;
@@ -1341,7 +1345,7 @@ function validatePortable(cfg) {
   if (!segs.length || segs.some((s) => !s || /[\x00-\x1f\x7f<>:"|?*]/.test(s) || /[. ]$/.test(s))) {
     fail('tinyjs.json "portable" must be true, false or a folder name relative to the app, like "data" (got ' + JSON.stringify(v) + ')');
   }
-  const taken = ['executables', 'resources', 'bin', 'launcher.exe', cfg.name.toLowerCase() + '.exe',
+  const taken = [APP_FILES, 'executables', 'resources', 'bin', 'launcher.exe', cfg.name.toLowerCase() + '.exe',
     (cfg.title || cfg.name).toLowerCase() + '.app'];
   if (taken.includes(segs[0].toLowerCase())) {
     fail(`tinyjs.json "portable" can't be ${JSON.stringify(v)}: the build uses that name`);
@@ -1388,6 +1392,7 @@ async function loadConfig() {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.name) || cfg.name.includes('..')) {
     fail('tinyjs.json "name" must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ (got ' + JSON.stringify(cfg.name) + ')');
   }
+  if (cfg.name.toLowerCase() === APP_FILES) fail(`tinyjs.json "name" can't be "${cfg.name}": a build puts the app's files in a folder with that name`);
   if (cfg.title != null) {
     if (typeof cfg.title !== 'string' || !cfg.title.trim() ||
         /[\x00-\x1f\x7f/\\:]/.test(cfg.title) || /^[.-]/.test(cfg.title) ||
@@ -1506,21 +1511,20 @@ async function runEsbuild(entry, flags, outfile) {
   }
 }
 
-// Generate .build/app/: bridge + copied backend sources + an entry module,
-// in the layout `tjs app compile` expects (app dir with an app.json manifest
-// — it bundles the whole module graph into one executable). The frontend
-// ships as real files (the launcher loads file:// documents, so relative
-// css/js/images just work): dev points at src/frontend directly; build
-// copies it into .build/app/frontend.
+// Generate .build/app/: bridge + copied backend sources + an entry module. A
+// build ships the folder as it is, in Resources/app or app-files/ (cmdBuild).
+// The frontend is real files too (the launcher loads file:// documents, so
+// relative css/js/images just work): dev points at src/frontend directly;
+// build copies it into .build/app/frontend.
 async function generateBuild(cfg, dev = false) {
   await rmTree('.build');
   const B = '.build/app';
   await tjs.makeDir(B, { recursive: true });
 
-  await tjs.writeFile(B + '/app.json',
-    enc.encode(JSON.stringify({ version: 0, build: {}, main: 'entry.js' })));
   await tjs.writeFile(B + '/bridge.js', await tjs.readFile(TOOL_DIR + 'runtime/bridge.js'));
   await tjs.writeFile(B + '/update.js', await tjs.readFile(TOOL_DIR + 'runtime/update.js'));
+  await tjs.writeFile(B + '/unpacked.js', await tjs.readFile(TOOL_DIR + 'runtime/unpacked.js'));
+  if (IS_WIN) await tjs.writeFile(B + '/zip-names.js', await tjs.readFile(TOOL_DIR + 'runtime/zip-names.js'));
   await tjs.writeFile(B + '/log.js', await tjs.readFile(TOOL_DIR + 'runtime/log.js'));
   await tjs.writeFile(B + '/update-signing.js', await tjs.readFile(TOOL_DIR + 'runtime/update-signing.js'));
 
@@ -1617,22 +1621,22 @@ async function generateBuild(cfg, dev = false) {
   }
 
   // Frontend location at runtime: dev uses the project sources in place;
-  // packaged apps resolve relative to entry.js (.app Resources/app/) with a
-  // fallback next to the executable for the bare compiled binary, where
-  // import.meta.url throws.
+  // packaged apps have it beside entry.js. Not new URL('./frontend',
+  // import.meta.url): txiki doesn't escape that url, so an app in a folder
+  // with a # or % in its name looked somewhere else. And from the exe rather
+  // than import.meta.dirname, which turns a mapped drive (Z:) into its network
+  // path; in a .app the exe is Contents/MacOS/tjs.
   const frontendResolver = devUrl
     ? `const FRONTEND = ${JSON.stringify(devUrl)};`
     : dev
     ? `const FRONTEND = ${JSON.stringify(tjs.cwd + '/' + frontendSrc)};`
-    : `let FRONTEND;
-try {
-  FRONTEND = decodeURIComponent(new URL('./frontend', import.meta.url).pathname);
-  if (/^\\/[A-Za-z]:\\//.test(FRONTEND)) FRONTEND = FRONTEND.slice(1); // windows /C:/…
-} catch { FRONTEND = tjs.exePath.replace(/[\\\\/][^\\\\/]*$/, '') + '/frontend'; }`;
+    : `const FRONTEND = (tjs.exePath.includes('.app/Contents/MacOS/')
+  ? tjs.exePath.replace(/MacOS\\/[^/]*$/, 'Resources/app')
+  : tjs.exePath${IS_WIN ? `.replace(/\\\\/g, '/')` : ''}.replace(/\\/[^/]*$/, '/${APP_FILES}')) + '/frontend';`;
 
-  // Resources stay outside the TPK, whose file URLs point at a temporary
-  // extraction directory. Use the existing .app/portable bundle detection,
-  // falling back to the executable's directory for a bare macOS binary.
+  // Resources have a folder of their own, beside the exe. Use the existing
+  // .app/portable bundle detection, falling back to the executable's directory
+  // for a bare macOS binary.
   if (!dev) await stageResources(cfg.resources);
   // Sidecars (executables/) resolve the same way; a .app keeps them in
   // Contents/Helpers, and dev in .build/executables (links to the sources).
@@ -2803,6 +2807,9 @@ async function devAppEnv(cfg) {
   // seeding '1' had every dev run spewing the full bridge log. Keep the
   // sentinel short: launcher-win reads this into char[8].
   if (!devEnv.TINYJS_DEBUG) devEnv.TINYJS_DEBUG = 'dev';
+  // The backend's localStorage and cookies, with the rest of the app's data
+  // (see loaderSource). `tinyjs test` gives each run a folder of its own.
+  devEnv.TJS_HOME = tjs.env.TINYJS_TEST_DATA || dataDir(cfg.id);
   return devEnv;
 }
 
@@ -2859,6 +2866,11 @@ async function cmdDev() {
     await watchTree(sharedDir, (rel) => restartOn(sharedDir + '/' + rel), undefined, IS_LINUX);
   }
 
+  if (!tjs.env.TINYJS_TEST_DATA) {
+    // Up to 0.85.0, dev had it in ~/.tjs with every other app's
+    await tjs.makeDir(dataDir(cfg.id), { recursive: true }).catch(() => {});
+    await carryOver(cfg.id, dataDir(cfg.id), { shared: true }).catch(() => {});
+  }
   while (true) {
     const B = await generateBuild(cfg, true);
     restarting = false;
@@ -3049,6 +3061,85 @@ const escXml = (s) => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+// What a built app's exe runs, as bytecode inside it: everything else is plain
+// files in app-files/ beside it. `tjs app compile` can hold the whole app in the
+// exe, but it unpacks it to ~/.tjs/tpk_cache on first start, a new folder for
+// every build that nothing removes, and even for a portable app (#135).
+//
+// It also gives txiki the app's own folder as $TJS_HOME, for the backend's
+// localStorage and cookies. Without it that's ~/.tjs, which every app shares.
+// txiki picks the cookie file before any code of ours runs, so the exe starts
+// once more with it set: in place on Linux and macOS (about 5 ms). Windows can't
+// do that, so there it's a second process for as long as the app runs, and only
+// for an app that keeps cookies (keepsCookies).
+function loaderSource(cfg, cookies = true) {
+  const id = cfg.id || 'tinyjs-app';
+  const file = (f) => 'dir + ' + JSON.stringify(IS_WIN ? `\\${APP_FILES}\\${f}` : `/${APP_FILES}/${f}`);
+  return `const dir = tjs.exePath.replace(/[\\\\/][^\\\\/]*$/, '');
+const isFile = (p) => tjs.stat(p).then((s) => s.isFile, () => false);
+const again = tjs.env.TINYJS_STARTED === String(${IS_WIN ? 'tjs.ppid' : 'tjs.pid'});
+delete tjs.env.TINYJS_STARTED;
+if (!again) {
+  if (!(await isFile(${file('entry.js')}))) {
+    console.error("can't start: ${APP_FILES} is missing or incomplete in " + dir + ". Keep all of the app's files together in one folder.");
+${IS_WIN ? `    try {
+      await tjs.spawn([dir + '\\\\launcher.exe', '--incomplete', ${JSON.stringify(cfg.title)}],
+        { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).wait();
+    } catch {}
+` : ''}    tjs.exit(1);
+  }
+${IS_WIN ? `  if (await isFile(${file('.names.json')})) try {
+    await (await import(${file('zip-names.js')})).realNames(dir.replace(/\\\\/g, '/'));
+  } catch (e) { console.error("couldn't restore the names of some files:", e); }
+` : ''}  let home = ${dataDirCode(id)};
+${cfg.portable && (IS_WIN || IS_LINUX) ? `  const { portableDataDir } = await import(${file('bridge.js')});
+  const portable = await portableDataDir(dir, ${JSON.stringify(cfg.portable)}, { title: ${JSON.stringify(cfg.title)} });
+  if (portable) home = portable;
+  else {` : '  {'}
+    await tjs.makeDir(home, { recursive: true }).catch(() => {});
+    if (!(await isFile(home + '/localStorage.db'))) try {
+      const { carryOver } = await import(${file('unpacked.js')});
+      await carryOver(${JSON.stringify(id)}, home, { updated: tjs.args.includes('--tinyjs-relaunched'), launcher: dir + '/launcher.exe' });
+    } catch {}
+  }
+  tjs.env.TJS_HOME = home;
+${IS_WIN && !cookies ? '' : `  const argv = [tjs.exePath, ...tjs.args.slice(1)];
+  tjs.env.TINYJS_STARTED = String(tjs.pid);
+  try {
+${IS_WIN ? `    const start = (stdin) => tjs.spawn(argv, { stdin, stdout: 'inherit', stderr: 'inherit' });
+    let p;
+    try { p = start('inherit'); } catch { p = start('ignore'); }   // opened from Explorer there's no stdin to pass on
+    tjs.exit((await p.wait()).exit_status);` : `    tjs.exec(argv);`}
+  } catch (e) { console.error("couldn't give the app its own cookie file:", e); }
+  delete tjs.env.TINYJS_STARTED;
+`}}
+await import(${file('entry.js')});
+`;
+}
+
+// The app's data folder, as appDataDir in bridge.js when it isn't portable: here,
+// and as code for the loader.
+const dataDir = (id) => (IS_WIN ? tjs.env.APPDATA || tjs.homeDir + '/AppData/Roaming'
+  : IS_LINUX ? tjs.env.XDG_DATA_HOME || tjs.homeDir + '/.local/share'
+  : tjs.homeDir + '/Library/Application Support') + '/' + id;
+const dataDirCode = (id) => (IS_WIN ? `(tjs.env.APPDATA || tjs.homeDir + '/AppData/Roaming') + '/'`
+  : IS_LINUX ? `(tjs.env.XDG_DATA_HOME || tjs.homeDir + '/.local/share') + '/'`
+  : `tjs.homeDir + '/Library/Application Support/'`) + ` + ${JSON.stringify(id)}`;
+
+// Whether the backend may use fetch's `credentials: 'include'`, the only thing
+// that has txiki keep cookies. A guess from the words, wrong only towards yes
+// unless the code builds them from pieces.
+async function keepsCookies(dir) {
+  for await (const e of await tjs.readDir(dir)) {
+    const p = dir + '/' + e.name;
+    if (e.isDirectory) { if (await keepsCookies(p)) return true; continue; }
+    if (!/\.m?js$/.test(e.name)) continue;
+    const code = dec.decode(await tjs.readFile(p));
+    if (/\bcredentials\b/.test(code) && /['"`]include['"`]/.test(code)) return true;
+  }
+  return false;
+}
+
 async function cmdBuild() {
   const cfg = await loadConfig();
   if (cfg.debug) {
@@ -3094,12 +3185,10 @@ async function cmdBuild() {
   }
   await tjs.makeDir('dist');
   for (const f of keptDmgs) await tjs.rename('.build/' + f, 'dist/' + f);
-  // `tjs app compile` runs from the parent of the app/ dir and bundles the
-  // whole module graph into a standalone executable.
   let compiler = tjs.exePath;
   if (IS_LINUX) {
-    // The icon rides inside the compiled binary's TPK bundle (next to the
-    // frontend); the launcher reads it for the window icon and notifications.
+    // Beside the frontend; the launcher reads it for the window icon and
+    // notifications.
     const linIcon = cfg.icon || 'icon.png';
     if (await exists(linIcon)) await copyFile(linIcon, '.build/app/icon.png');
   }
@@ -3107,10 +3196,10 @@ async function cmdBuild() {
     const winIcon = cfg.icon || 'icon.png';
     if (await exists(winIcon)) {
       console.log('==> embedding icon');
-      // The icon rides inside the exe, twice: at the TPK app root (the bridge
-      // hands it to the launcher for the window/taskbar) and as a PE resource
-      // (Explorer, shortcuts, DefaultIcon registry entries). `app compile`
-      // templates the RUNNING exe and the appended bundle rules out resource-
+      // The icon ships twice: in app-files/ (the bridge hands it to the
+      // launcher for the window/taskbar) and as a PE resource in the exe
+      // (Explorer, shortcuts, DefaultIcon registry entries). `tjs compile`
+      // templates the RUNNING exe and what it appends rules out resource-
       // editing the output — so stamp a clean copy of the runtime first and
       // compile with that.
       await copyFile(winIcon, '.build/app/icon.png');
@@ -3131,15 +3220,18 @@ async function cmdBuild() {
       }
     }
   }
-  await run([compiler, 'app', 'compile', cwd + '/dist/' + cfg.name], { cwd: cwd + '/.build' });
+  const cookies = !IS_WIN || await keepsCookies('.build/app/src') || (await exists('.build/app/shared') && await keepsCookies('.build/app/shared'));
+  await tjs.writeFile('.build/loader.js', enc.encode(loaderSource(cfg, cookies)));
+  await run([compiler, 'compile', 'loader.js', cwd + '/dist/' + cfg.name], { cwd: cwd + '/.build' });
+  await copyTree('.build/app', 'dist/' + APP_FILES);
+  await cleanOwnCopies(cfg);
   if (compiler !== tjs.exePath) await tjs.remove(compiler).catch(() => {});
   if (cfg.resources.length) await copyTree('.build/resources', 'dist/resources');
   await copyExecutables(cfg.executablesStaged, 'dist/executables');
 
   if (IS_WIN) {
-    // Windows build: a portable dist/ folder — just <name>.exe (compiled
-    // backend; the frontend and icon ride inside its TPK bundle and extract
-    // to tmp at launch) and launcher.exe next to it (the bridge finds it
+    // Windows build: a portable dist/ folder — <name>.exe (the runtime and the
+    // loader), app-files/, and launcher.exe next to them (the bridge finds it
     // there). No bundle/codesign step; zip the folder to distribute.
     if (!(await exists('dist/' + cfg.name + '.exe')) && (await exists('dist/' + cfg.name))) {
       await tjs.rename('dist/' + cfg.name, 'dist/' + cfg.name + '.exe');
@@ -3182,9 +3274,9 @@ async function cmdBuild() {
   }
 
   if (IS_LINUX) {
-    // Linux build: a portable dist/ folder — <name> (compiled backend; the
-    // frontend and icon ride inside its TPK bundle) with launcher + icon.png
-    // next to it. The bridge registers a .desktop entry (app menu, deep
+    // Linux build: a portable dist/ folder — <name> (the runtime and the
+    // loader) with app-files/, launcher and icon.png next to it. The bridge
+    // registers a .desktop entry (app menu, deep
     // links, file associations) on the app's first run — no install step.
     await copyFile(TOOL_DIR + 'native/launcher-linux', 'dist/launcher');
     await run(['chmod', '+x', 'dist/launcher', 'dist/' + cfg.name]);
@@ -3198,12 +3290,6 @@ async function cmdBuild() {
   }
 
   await run(['cp', TOOL_DIR + 'native/launcher-macos', 'dist/launcher']);
-  // The bare binary resolves its frontend next to the executable ("url"
-  // wrappers may not have one).
-  if (await exists('.build/app/frontend'))
-    await run(['cp', '-R', '.build/app/frontend', 'dist/frontend']);
-  if (await exists('.build/app/shared'))
-    await run(['cp', '-R', '.build/app/shared', 'dist/shared']);
 
   // The .app does NOT use the compiled binary (it can't be codesigned, see
   // below): it ships the stock tjs runtime + the app as plain data files in
@@ -4064,8 +4150,15 @@ async function cmdPublish() {
     await rmTree(stage + '/' + cfg.name + '/publish');
     await tjs.makeDir(PUB, { recursive: true });
     if (setup) await tjs.rename('.build/' + setup, PUB + '/' + setup);
+    await plainNames(stage + '/' + cfg.name, [APP_FILES, 'resources', 'executables']);
     const tar = (tjs.env.SystemRoot || tjs.env.SYSTEMROOT || 'C:\\Windows') + '\\System32\\tar.exe';
-    await run([tar, '-a', '-cf', PUB + '/' + zipName, '-C', stage, cfg.name]);
+    const packed = await tjs.spawn([tar, '-a', '-cf', PUB + '/' + zipName, '-C', stage, cfg.name], { stdin: 'ignore', stdout: 'inherit', stderr: 'inherit' }).wait();
+    if (packed.exit_status !== 0) {
+      // What's left are extras, which people read, so they keep their names
+      const odd = [];
+      for await (const e of await tjs.readDir(stage + '/' + cfg.name)) if (/[^\x20-\x7e]/.test(e.name)) odd.push(e.name);
+      fail(`${tar} couldn't pack the update (exit ${packed.exit_status})` + (odd.length ? `. It may not know the letters in ${odd.join(', ')}: try a plain English name in extras/` : ''));
+    }
   } else {
     await tjs.makeDir(PUB, { recursive: true });
     await run(['ditto', '-c', '-k', '--keepParent', 'dist/' + cfg.title + '.app', PUB + '/' + zipName]);
@@ -4179,6 +4272,54 @@ async function startsThisInstall(p) {
 // Diagnose why tinyjs or an app won't run here. Read-only: it stats and reads
 // files, and never starts a process, opens a window, rebuilds, or touches the
 // network. FAIL lines set exit status 1; WARN and NOTE lines don't.
+// Copies older builds unpacked into ~/.tjs/tpk_cache (runtime/unpacked.js).
+// `tinyjs clean-cache` takes every tinyjs app's; a build takes its own project's.
+const appList = (copies) => {
+  const n = new Map();
+  for (const c of copies) { const k = c.title ?? c.id ?? 'unnamed'; n.set(k, (n.get(k) ?? 0) + 1); }
+  return [...n].sort((a, b) => b[1] - a[1]).map(([k, v]) => `  ${k}${v > 1 ? ` (${v} builds)` : ''}`).join('\n');
+};
+const megabytes = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+const copiesOf = (n) => (n === 1 ? '1 old copy' : n + ' old copies');
+
+async function cmdCleanCache() {
+  const dry = args.includes('--dry-run');
+  const odd = args.find((a) => a !== '--dry-run');
+  if (odd) fail(`tinyjs clean-cache doesn't take ${odd} (only --dry-run)`);
+  const copies = await findUnpacked();
+  const sizes = new Map();
+  for (const c of copies) sizes.set(c.dir, await folderSize(c.dir));
+  const total = (list) => megabytes(list.reduce((n, c) => n + (sizes.get(c.dir) ?? 0), 0));
+  const where = (IS_WIN ? tjs.homeDir + '\\.tjs\\tpk_cache' : '~/.tjs/tpk_cache');
+  const native = (p) => (IS_WIN ? p.replace(/\//g, '\\') : p);
+  const withData = (list) => {
+    if (list.length) console.log(`kept, since the app saved data in ${list.length === 1 ? 'it' : 'them'} (its backend's localStorage or cookies). Delete by hand if you don't need it:\n` +
+      list.map((c) => `  ${c.title ?? c.id ?? 'untitled'}: ${native(c.dir)}`).join('\n'));
+  };
+  if (dry) {
+    const free = copies.filter((c) => !c.data);
+    if (free.length) console.log(`${copiesOf(free.length)} of built apps in ${where}, ${total(free)}:\n${appList(free)}\ntinyjs clean-cache removes the ones that aren't running.`);
+    else console.log('nothing to clean: no old copies of built apps in ' + where);
+    return withData(copies.filter((c) => c.data));
+  }
+  const { removed, kept, unknown } = await removeUnpacked({ launcher: LAUNCHER_EXE });
+  if (unknown) fail(`couldn't tell which apps are running, so nothing was removed`);
+  if (removed.length) console.log(`removed ${copiesOf(removed.length)} of built apps from ${where}, ${total(removed)}:\n${appList(removed)}`);
+  const inUse = kept.filter((c) => !c.data);
+  if (inUse.length) console.log(`kept, since they're in use:\n${appList(inUse)}`);
+  withData(kept.filter((c) => c.data));
+  if (!removed.length && !kept.length) console.log('nothing to clean: no old copies of built apps in ' + where);
+}
+
+// After a build. Never a reason for one to fail.
+async function cleanOwnCopies(cfg) {
+  if (!cfg.id) return;
+  try {
+    const { removed } = await removeUnpacked({ id: cfg.id, launcher: LAUNCHER_EXE });
+    if (removed.length) console.log(`==> removed ${copiesOf(removed.length)} of this app from ~/.tjs (tinyjs clean-cache does the other apps')`);
+  } catch {}
+}
+
 async function cmdDoctor() {
   if (args.length) fail('usage: tinyjs doctor (no arguments)');
   const version = await toolVersion();
@@ -4232,6 +4373,10 @@ async function cmdDoctor() {
     }
   }
   await checkExe('runtime', TOOL_DIR + 'bin/' + (IS_WIN ? 'tjs.exe' : 'tjs'), restore);
+  {
+    const old = (await findUnpacked()).filter((c) => !c.data);
+    if (old.length) note(`${copiesOf(old.length)} of built apps in ~/.tjs, from tinyjs 0.85 and older — tinyjs clean-cache removes them`);
+  }
   if (await checkExe('launcher', LAUNCHER_EXE, restore) && version === 'dev') {
     const stale = await launcherStaleSources();
     if (stale.length)
@@ -4403,6 +4548,7 @@ switch (cmd) {
   case 'test': await cmdTest(); break;
   case 'mcp': await cmdMcp(); break;
   case 'doctor': await cmdDoctor(); break;
+  case 'clean-cache': await cmdCleanCache(); break;
   case 'build': await cmdBuild(); break;
   case 'publish': await cmdPublish(); break;
   case 'notarize': await cmdNotarize(); break;
@@ -4458,6 +4604,8 @@ usage:
                       this tinyjs (overwrites edits to them)
   tinyjs uninstall    remove ~/.tinyjs and the PATH symlink (--yes: no prompt)
   tinyjs doctor       find why tinyjs or this project won't run (read-only)
+  tinyjs clean-cache  remove copies of built apps that tinyjs 0.85 and older
+                      left in ~/.tjs (--dry-run: only list them)
   tinyjs version      print version`);
     tjs.exit(cmd ? 1 : 0);
 }

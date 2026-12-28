@@ -57,7 +57,7 @@ The promise rejects with the signal's reason, an `AbortError` or `TimeoutError` 
 
 ### redirects {#redirects}
 
-Redirects are followed hop by hop, up to 20, the way a browser does: a 303, or a 301/302 after a `POST`, becomes a `GET` without the body; 307 and 308 keep both. `Authorization`, `Cookie` and `Proxy-Authorization` are dropped when a redirect leads to another origin, and stay dropped for the rest of the chain. A redirect to anything but http or https rejects.
+Redirects are followed hop by hop, up to 20, the way a browser does: a 303, or a 301/302 after a `POST`, becomes a `GET` without the body; 307 and 308 keep both. `Authorization`, `Cookie` and `Proxy-Authorization` are dropped when a redirect leads to another origin, and stay dropped for the rest of the chain. The backend's own `fetch()` [doesn't drop them](./secrets#login). A redirect to anything but http or https rejects.
 
 With `redirect: 'manual'`, the 3xx response itself resolves, and unlike in a browser you can read its `status` and `Location` header. `redirect: 'error'` rejects on the first redirect.
 

@@ -11296,6 +11296,34 @@ static std::string log_setup(NSBundle *mb, const std::string &portable) {
   return ok ? path : "";
 }
 
+// Where txiki keeps the backend's localStorage and cookies ($TJS_HOME): the
+// app's data folder, as appDataDir in bridge.js. Without it that's ~/.tjs, which
+// every app shares: one read another's keys, and its localStorage.clear()
+// emptied them all. So the first time, copy what was saved there. Nothing says
+// whose each key is, so all of it, and the original stays for the other apps.
+// Not the cookies, which would go on sending one app's logins from another, and
+// not into a portable folder, which people carry around.
+static std::string tjs_home_setup(NSBundle *mb, const std::string &portable) {
+  if (!portable.empty())
+    return portable;
+  const char *h = getenv("HOME");
+  std::string home = h && *h ? h : [NSHomeDirectory() UTF8String];
+  std::string dir = home + "/Library/Application Support/" + [[mb bundleIdentifier] UTF8String];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  [fm createDirectoryAtPath:ns(dir) withIntermediateDirectories:YES attributes:nil error:nil];
+  std::string to = dir + "/localStorage.db", from = home + "/.tjs/localStorage.db";
+  if (access(to.c_str(), F_OK) != 0 && access(from.c_str(), R_OK) == 0) {
+    // SQLite's journal is there only after a crash; the file needs it then.
+    for (const char *end : {"-journal", ""}) {
+      std::string part = to + ".part";
+      unlink(part.c_str());
+      if ([fm copyItemAtPath:ns(from + end) toPath:ns(part) error:nil])
+        rename(part.c_str(), (to + end).c_str());
+    }
+  }
+  return dir;
+}
+
 static bool bundle_mode_setup(std::string &target, std::string &title,
                               std::string &size_s, std::string &version) {
   NSBundle *mb = [NSBundle mainBundle];
@@ -11382,6 +11410,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   std::string log_path = log_setup(mb, portable);
   if (!log_path.empty())
     setenv("TINYJS_LOG_FILE", log_path.c_str(), 1);
+  setenv("TJS_HOME", tjs_home_setup(mb, portable).c_str(), 1);
   std::string exe = [[mb executablePath] UTF8String];
   std::string exe_dir = exe.substr(0, exe.find_last_of('/'));
   std::string tjs = exe_dir + "/tjs";
@@ -11394,6 +11423,7 @@ static bool bundle_mode_setup(std::string &target, std::string &title,
   unsetenv("TINYJS_SOCKET");
   unsetenv("TINYJS_PORTABLE_DIR");
   unsetenv("TINYJS_LOG_FILE");
+  unsetenv("TJS_HOME");
   if (rc != 0) {
     if (rc == EBADARCH) {
       show_arch_unsupported_alert();

@@ -8,6 +8,32 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## Built apps run from `app-files/` and unpack nothing (#135, 2026-12-28)
+
+`test/unpacked/check.js` (headless, in CI) covers the build, the loader and what
+may be removed from `~/.tjs`. `test/app-files/run.js` does it with real windows,
+and with `--old <unpacked 0.85.0 release>` updates an app built by that version.
+
+- [x] macOS 27.2, Windows 11 ARM64 (x64 build), Ubuntu 24.04 arm64 (Xvfb): starts
+  from folders with spaces, `#`, `%`, `&`, `é` and `日本` in the name.
+- [x] Windows and Ubuntu: an app built by 0.85.0 updates itself, keeps its
+  backend's `localStorage`, and later updates again from the new layout. Portable:
+  nothing is left in the home folder.
+- [x] Windows: from `\\server\share` and from a mapped drive.
+- [x] Windows: with `app-files/` missing, a message box says so.
+- [x] Windows: setup.exe installs it, and clears an older version's files.
+- [x] The backend's `localStorage` and cookies are the app's own, on all three: a
+  `.app`, a portable one, `tinyjs dev`, a built app opened from Explorer and one
+  that updated itself. Another app's login isn't sent.
+- [x] Windows: an app that keeps cookies is two processes. Closing it, or ending
+  either one, leaves none.
+- [ ] Windows on x64 hardware, and a native ARM64 build.
+- [ ] Windows: an app installed by a 0.85.0 setup.exe, then a newer setup over it.
+- [ ] Windows Defender. In the VM it called one build of the test app
+  `Trojan:Win32/Bearfoos.A!ml`, a guess it makes about unsigned programs, and
+  kept to it. 48 other apps in the new layout and 48 in the old one all ran, and
+  a scan afterwards flagged none. Watch for reports after the release.
+
 ## `tinyjs test`, `tinyjs mcp`, `app.win.snapshot` (2026-12-27)
 
 `test/control/app` is an app with its own tests: `cd test/control/app && tinyjs

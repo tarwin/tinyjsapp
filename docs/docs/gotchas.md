@@ -25,7 +25,7 @@ const db = new Database(dir + '/app.db');   // no await here
 tjs.spawn(argv, { stdout: 'ignore', stderr: 'ignore' });
 ```
 
-**`import.meta.url` throws in a built app**, where the backend is compiled into one executable. Find shipped files through `app.paths()` ([resources](./resources), [executables](./executables)).
+**Don't build paths from `import.meta.url`.** txiki.js doesn't escape it, so `new URL('./data.json', import.meta.url)` breaks when the app is in a folder with `#` or `%` in its name. Find shipped files through `app.paths()` ([resources](./resources), [executables](./executables)).
 
 ## the webview {#webview}
 

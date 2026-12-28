@@ -1494,8 +1494,8 @@ tinyjs build
 
 produces:
 
-- `dist/<name>` — a standalone executable (`tjs app compile`) that loads its
-  page from `dist/frontend/` next to it. Great for local/CLI use.
+- `dist/<name>` — a bare executable that runs the app from `dist/app-files/`
+  next to it. Great for local/CLI use.
 - `dist/<Name>.app` — a fully **codesigned** macOS bundle, the artifact you
   distribute.
 
@@ -2077,9 +2077,13 @@ The same page also runs against a built `dist/<name>` or the `.app`'s
 ### Gotchas discovered along the way (txiki.js v26.11.0)
 
 - `tjs compile` does **not** bundle imports — they resolve at runtime
-  relative to cwd. Use `tjs app compile` (app dir + `app.json` manifest).
-- `import.meta.url` throws inside a compiled binary; resolve shipped files
-  relative to `tjs.exePath`.
+  relative to cwd. `tjs app compile` holds a whole app, but unpacks it to
+  `~/.tjs/tpk_cache` on first start, once per build, and never cleans up
+  (#135). So a build compiles only a small loader, which imports the app
+  from `app-files/` beside it by its full path.
+- `import.meta.url` throws in the compiled file itself, and isn't escaped
+  elsewhere (`#` and `%` in a folder name break `new URL`); resolve shipped
+  files relative to `tjs.exePath`.
 - txiki streams don't support `for await`; use `getReader()`.
 - Every `tjs.*` fs call is async while `tjs:sqlite` is fully synchronous —
   an unawaited `tjs.makeDir` before `new Database(dir + '/x.db')` is a race
@@ -2269,7 +2273,7 @@ Works:
   `captureScreen`, `thumbnail`, `say`/`voices` (SAPI), `launchAtLogin`
   (built apps; HKCU Run).
 - **Shipping** — `tinyjs build` (a portable `dist/` folder: `<name>.exe` +
-  `launcher.exe` + `frontend/`), `tinyjs publish` + **app auto-update**
+  `launcher.exe` + `app-files/`), `tinyjs publish` + **app auto-update**
   (file-by-file swap — Windows can't replace a whole running folder — then
   relaunch).
 
@@ -2385,7 +2389,7 @@ crypto, child_process, net/http/https/tls, dgram, dns, fetch).
 For tinyjs that would mean a `bridge.js` rewritten in TypeScript against
 scriptc's APIs, shipping a launcher plus a sub-megabyte backend. The
 unknowns are whether tjs-specific pieces (`tjs.listen('pipe', …)`, `tjs.spawn`
-stdio, FFI, `tjs app compile` as the packaging step) have equivalents that
+stdio, FFI, `tjs compile` as the packaging step) have equivalents that
 hold up, and what a user's own `src/main.js` becomes — today it's plain JS
 run by a real engine, and static compilation is a different contract. It's a
 research spike, not a port.

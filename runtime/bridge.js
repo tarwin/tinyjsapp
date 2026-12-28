@@ -17,6 +17,7 @@
 //                         QUIT                        close the window
 
 import { bundlePath, checkForUpdate, installUpdate, macArch, macProcessArch, relaunch, RELAUNCH_FLAG, winArch } from './update.js';
+import { removeUnpacked, tidyHome } from './unpacked.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -2012,6 +2013,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // readAccess widens the page's file:// read root (same, via the env in
     // dev / the TinyjsReadAccess plist key in packaged apps).
     const spawnEnv = { ...tjs.env };
+    // Ours alone. The launcher starts other programs (shell.open), and an older
+    // tinyjs app would unpack itself in here.
+    delete spawnEnv.TJS_HOME;
     // Built: drop every inherited knob before setting our own (see `built`).
     // TINYJS_LAUNCHER_DEBUG stays — Windows drag diagnostics, logging only.
     if (built) {
@@ -2122,14 +2126,13 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     // Linux: the app id names the WM class (window ↔ .desktop matching) and
     // the notification identity. Dev sets it from the CLI; built apps here.
     if (IS_LINUX && id && !spawnEnv.TINYJS_APP_ID) spawnEnv.TINYJS_APP_ID = id;
-    // Windows/Linux built apps: the icon rides inside the compiled binary
-    // (app root of the TPK extraction, next to the frontend/ the page loads
-    // from); a dist/icon.png next to the binary still wins for older builds.
-    // Dev passes TINYJS_ICON from the CLI instead.
+    // Windows/Linux built apps: the icon is in app-files/, next to the
+    // frontend/ the page loads from; one next to the exe wins (Linux builds
+    // ship it there). Dev passes TINYJS_ICON from the CLI instead.
     if ((IS_WIN || IS_LINUX) && !spawnEnv.TINYJS_ICON) {
-      const tpkIcon = pagePath ? dirOf(dirOf(pagePath)) + '/icon.png' : null;
+      const ownIcon = pagePath ? dirOf(dirOf(pagePath)) + '/icon.png' : null;
       if (await exists(exeDir + 'icon.png')) spawnEnv.TINYJS_ICON = exeDir + 'icon.png';
-      else if (tpkIcon && (await exists(tpkIcon))) spawnEnv.TINYJS_ICON = tpkIcon;
+      else if (ownIcon && (await exists(ownIcon))) spawnEnv.TINYJS_ICON = ownIcon;
     }
     // Windows: Chromium gives every file:// URL an opaque origin, which
     // TAINTS local media in the WebAudio graph — createMediaElementSource
@@ -5184,6 +5187,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       clearTimeout(timer);
     }
     killCurls(); // after onQuit, which may still fetch
+    // Portable: nothing stays in the home folder but what the app put there.
+    if (built && portableDir) await tidyHome().catch(() => {});
     return st;
   });
 
@@ -5498,6 +5503,12 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     offerPaths(cliPaths);
     push('open-files', { paths: cliPaths });
     fire('onOpenFiles', onOpenFiles, cliPaths, app);
+  }
+
+  // What this app's older versions unpacked into ~/.tjs (unpacked.js). Later, so
+  // it doesn't slow the start down, and so the version that updated us is gone.
+  if ((IS_WIN || IS_LINUX) && built && id) {
+    setTimeout(() => { removeUnpacked({ id, launcher: exeDir + 'launcher.exe' }).catch(() => {}); }, 8000);
   }
 
   // Background update checks ("update": { "auto": "launch" | "daily" }).

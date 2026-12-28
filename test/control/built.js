@@ -77,14 +77,10 @@ r = await cli('build');
 check('tinyjs build ran', await exists(app + '/dist'), r);
 m = await marksIn(app + '/.build/app');
 check('what goes in the app has none of it', m.n > 4 && !m.found.length && !(await exists(app + '/.build/app/testing.js')), m);
-// Linux and Windows compress .build/app into the exe, so a search there would
-// find nothing whatever it held. A .app has the files themselves.
-if (!IS_WIN && !IS_LINUX) {
-  m = await marksIn(app + '/dist');
-  let ours = 0;
-  for await (const f of files(app + '/dist')) if (has(await tjs.readFile(f), 'hello from init')) ours++;
-  check('nor has the .app, where the app\'s own code can be found', ours > 0 && !m.found.length, [ours, m, r]);
-}
+m = await marksIn(app + '/dist');
+let ours = 0;
+for await (const f of files(app + '/dist')) if (has(await tjs.readFile(f), 'hello from init')) ours++;
+check('nor has dist/, where the app\'s own code can be found', ours > 0 && !m.found.length, [ours, m, r]);
 const entry = dec.decode(await tjs.readFile(app + '/.build/app/entry.js'));
 check('the generated entry passes no control', !/control\.(start|stop|js)|^\s*control,|testing\.js/m.test(entry), entry);
 check('no control file was written', !(await exists(app + '/leak.json')));

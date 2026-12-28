@@ -12295,6 +12295,30 @@ static int installed_version(const std::string &id, const std::string &ver) {
              ? 0 : 1;
 }
 
+// Calls fn(entry, full path) for each running program but this one, until it
+// returns false. Another user's can't be asked, and are skipped.
+template <class F> static bool each_program(F fn) {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    return false;
+  std::vector<wchar_t> path(32768);
+  PROCESSENTRY32W pe = {sizeof(pe)};
+  for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+    if (pe.th32ProcessID == GetCurrentProcessId())
+      continue;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+    if (!h)
+      continue;
+    DWORD n = (DWORD)path.size();
+    bool named = QueryFullProcessImageNameW(h, 0, path.data(), &n);
+    CloseHandle(h);
+    if (named && !fn(pe, std::wstring(path.data(), n)))
+      break;
+  }
+  CloseHandle(snap);
+  return true;
+}
+
 // `launcher.exe --running <folder>`: 10 when a program in that folder is
 // running, 0 when none is. The setup and the uninstaller ask it before they
 // touch the files. Seeing whether the exe can be opened for writing isn't
@@ -12309,28 +12333,37 @@ static int folder_running(const std::string &folder) {
   while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
     dir.pop_back();
   dir += L'\\';
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snap == INVALID_HANDLE_VALUE)
-    return 0;
   int found = 0;
-  PROCESSENTRY32W pe = {sizeof(pe)};
-  for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe)) {
-    // Us, and an uninstaller told to run in place (_?=).
-    if (pe.th32ProcessID == GetCurrentProcessId() ||
-        _wcsicmp(pe.szExeFile, L"uninstall.exe") == 0)
-      continue;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-    if (!h)
-      continue; // another user's
-    std::vector<wchar_t> path(32768);
-    DWORD n = (DWORD)path.size();
-    if (QueryFullProcessImageNameW(h, 0, path.data(), &n) &&
-        _wcsnicmp(full(std::wstring(path.data(), n)).c_str(), dir.c_str(), dir.size()) == 0)
+  each_program([&](const PROCESSENTRY32W &pe, const std::wstring &path) {
+    // An uninstaller told to run in place (_?=)
+    if (_wcsicmp(pe.szExeFile, L"uninstall.exe") != 0 &&
+        _wcsnicmp(full(path).c_str(), dir.c_str(), dir.size()) == 0)
       found = 10;
-    CloseHandle(h);
-  }
-  CloseHandle(snap);
+    return found == 0;
+  });
   return found;
+}
+
+// `launcher.exe --running-exes`: the full path of every program running, one
+// per line. For runtime/unpacked.js, which looks inside each for its build id.
+static int running_exes() {
+  bool ok = each_program([](const PROCESSENTRY32W &, const std::wstring &path) {
+    std::fputs((narrow(path) + "\n").c_str(), stdout);
+    return true;
+  });
+  return std::fflush(stdout) == 0 && ok ? 0 : 1;
+}
+
+// `launcher.exe --incomplete <title>`: the app's exe found no app-files/ beside
+// it (loaderSource in cli.js). Mostly someone who opened it inside a zip, or
+// moved the exe out of its folder.
+static int incomplete(const std::string &title) {
+  MessageBoxW(nullptr,
+              (widen(title) + L" can't start because some of its files are missing.\n\n"
+               L"Keep everything that came with it together in one folder. If it "
+               L"came as a zip file, extract the whole zip first.").c_str(),
+              widen(title).c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+  return 0;
 }
 
 static int run(int argc, char **argv) {
@@ -12346,6 +12379,10 @@ static int run(int argc, char **argv) {
     return webview2_installed() ? 0 : 1;
   if (argc == 3 && strcmp(argv[1], "--running") == 0)
     return folder_running(argv[2]);
+  if (argc == 2 && strcmp(argv[1], "--running-exes") == 0)
+    return running_exes();
+  if (argc == 3 && strcmp(argv[1], "--incomplete") == 0)
+    return incomplete(argv[2]);
   if (argc == 4 && strcmp(argv[1], "--installed-version") == 0)
     return installed_version(argv[2], argv[3]);
   if (argc >= 3 && strcmp(argv[1], "--spawn") == 0)

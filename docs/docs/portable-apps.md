@@ -34,6 +34,7 @@ A folder called `data`, in the same folder as the exe:
 MyApp\
   myapp.exe
   launcher.exe
+  app-files\
   data\            ← create this
 ```
 
@@ -56,6 +57,7 @@ Apps/
   MyApp/
     myapp
     launcher
+    app-files/
   My App Data/     ← create this
 ```
 
@@ -92,6 +94,7 @@ The app won't use a folder that:
 |---|---|---|---|
 | [`store`](./store), [`paths()`](./shell#paths) `data`, `cache`, `logs` | yes | yes | yes |
 | `localStorage`, IndexedDB | yes | yes | yes |
+| the backend's [`localStorage` and cookies](./txiki#storage) | yes | yes | yes |
 | cookies and site logins, same computer | yes | yes | yes |
 | cookies and site logins, **another computer** | **expect to sign in again** | the files move, but a site may still ask | the files move, but a site may still ask |
 | [`secrets`](./secrets) | **no**, in Credential Manager | **no**, in the Keychain | **no**, in the keyring |
@@ -119,7 +122,7 @@ The profile folder is protected by the user's account. A folder you can carry is
 - **Turning it on doesn't bring existing data along.** The app starts empty. Your old data stays in the usual place, and comes back if you remove the folder.
 - **[Updates](./auto-update) keep the folder.** The app does need to be somewhere it can replace itself.
 
-Deleting the app and its folder removes nearly everything. These can stay behind: `secrets`, a [launch at login](./shell#launch-at-login) entry, small settings the OS keeps about any app, and on Windows a Start Menu shortcut if the app showed a notification.
+Deleting the app and its folder removes nearly everything. These can stay behind: `secrets`, a [launch at login](./shell#launch-at-login) entry, small settings the OS keeps about any app, and on Windows a Start Menu shortcut if the app showed a notification. Apps built with tinyjs 0.85 and older also left a copy of themselves in `~/.tjs/tpk_cache`. A newer version of the app removes it, unless its backend saved something there.
 
 ## Windows {#windows}
 

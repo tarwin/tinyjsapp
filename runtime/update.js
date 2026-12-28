@@ -233,7 +233,7 @@ async function exists(p) {
 
 // macOS: …/MyApp.app/Contents/MacOS/tjs -> …/MyApp.app. Windows/Linux: a
 // built app is a portable folder — the compiled backend with launcher(.exe)
-// beside it (the frontend rides inside the binary) — so that folder is the
+// and app-files/ beside it — so that folder is the
 // "bundle". null when not packaged (dev / bare CLI).
 let portableBundle;  // memoized (involves stat calls)
 let portableProbe = null;
@@ -630,7 +630,7 @@ async function winSwapRollback(journal) {
 // aside like a replaced file — journaled, so a failed swap puts it back.
 // The rest of the install folder is left alone: the Shelf keeps its marker
 // there. Runs BEFORE the walk, which moves src's files away.
-const WIN_OWNED_DIRS = ['executables', 'resources'];
+const WIN_OWNED_DIRS = ['app-files', 'executables', 'resources'];
 
 async function isDir(p) {
   try { return (await tjs.stat(p)).isDirectory; } catch { return false; }
@@ -714,9 +714,13 @@ export function relaunch(bundle) {
     // a direct tjs.spawn child is killed when this process exits (libuv's
     // job object), so start it via `launcher --spawn`, which detaches it.
     const exe = bundle + (IS_WIN ? '\\' : '/') + EXE_NAME;
+    // Ours for this run only: the new version finds its own (loaderSource in
+    // cli.js), and txiki would read it before that, for its cookie file.
+    const env = { ...tjs.env };
+    delete env.TJS_HOME;
     tjs.spawn(IS_WIN ? [bundle + '\\launcher.exe', '--spawn', exe, RELAUNCH_FLAG]
                      : [exe, RELAUNCH_FLAG],
-              { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+              { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
     return;
   }
   tjs.spawn(['/usr/bin/open', '-n', '--', bundle], { stdout: 'ignore', stderr: 'ignore' });

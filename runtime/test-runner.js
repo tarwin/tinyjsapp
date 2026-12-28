@@ -73,7 +73,7 @@ async function launch(running, { data = null, args = [], env = {} } = {}) {
   const file = dir + '/control.json';
   let output = '';
   const child = tjs.spawn([tjs.exePath, 'run', opts.entry, ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...tjs.env, ...env, TINYJS_CONTROL_FILE: file, TINYJS_TEST_DATA: dataDir, TINYJS_TEST: '1' } });
+    env: { ...tjs.env, ...env, TINYJS_CONTROL_FILE: file, TINYJS_TEST_DATA: dataDir, TJS_HOME: dataDir, TINYJS_TEST: '1' } });
   for (const s of [child.stdout, child.stderr]) (async () => {
     for (const rd = s.getReader(); ;) {
       const { value, done } = await rd.read();

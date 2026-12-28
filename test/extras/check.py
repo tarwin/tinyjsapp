@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='tinyjs-extras-', ignore_cleanup_errors=
             run(['hdiutil', 'detach', mnt, '-quiet'], project, ok=False)
 
     APP_FILES = {'Extras Check.app', 'Applications'} if MAC else \
-        {'extras-check.exe', 'launcher.exe'} if WIN else {'extras-check', 'launcher', 'icon.png'}
+        {'extras-check.exe', 'launcher.exe', 'app-files'} if WIN else {'extras-check', 'launcher', 'icon.png', 'app-files'}
 
     def extras_in(where):
         """Top-level names in where, minus the app's own, and their files."""

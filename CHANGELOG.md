@@ -4,6 +4,36 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **Built Windows and Linux apps don't unpack themselves any more**
+  ([#135](https://github.com/tarwin/tinyjsapp/issues/135)). The app's files are
+  now plain files in `app-files/` beside the exe. Before, they were inside the
+  exe, and each build unpacked itself to a new folder in `~/.tjs` that nothing
+  removed, portable apps included. If you package `dist/` with your own script,
+  **add `app-files/` to it**: the app doesn't start without it. `tinyjs publish`
+  and `--installer` already do, and apps on older versions update as usual. The
+  bare `dist/<name>` on macOS changed the same way.
+- **`tinyjs clean-cache`** removes the old copies from your own home folder, and
+  `--dry-run` lists them. A build removes its own project's, and an updated app
+  its own. Copies that are in use, or that the app saved data in, stay. See
+  [cli](https://tinyjs.app/docs/cli#clean-cache).
+- **Each app has its own `localStorage` and cookies in the backend**, in its data
+  folder, or the portable one. Every tinyjs app on a computer shared them, so
+  two apps could overwrite each other's keys, and a `fetch` with `credentials:
+  'include'` could send a login that another app had saved. On Windows and
+  Linux, a built app's `localStorage` also started empty with every new version.
+  The first start of the new version copies what was saved in `localStorage`.
+  **It doesn't copy cookies**, so an app that signs in that way asks once more,
+  and a portable Mac app starts with an empty `localStorage`. The page's own
+  storage was never affected. See
+  [localStorage and cookies](https://tinyjs.app/docs/txiki#storage).
+- Fixed: `tinyjs publish` crashed on Windows when a file in `resources/` had a
+  name in letters the PC's language doesn't use, such as Cyrillic on an English
+  PC.
+- Fixed: on macOS, pages didn't load in an app whose folder has `#` or `%` in its
+  path.
+
 ## 0.85.0 — 2026-12-27
 
 - **`tinyjs build --installer`: a setup.exe for Windows.** One file to

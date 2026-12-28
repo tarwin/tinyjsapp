@@ -67,6 +67,19 @@ Fast binary file I/O from the page (#128, `tiny.files`, PGlite/SQLite on
 disk; POSIX core native/tiny_files.h shared by macOS + Linux, Windows twin
 tiny_files_win.h — an op change lands in both): shipped in 0.80.0; design
 notes in TODO-file-handles.md.
+A built Windows/Linux app is `<name>` (the runtime plus a small bytecode loader,
+`loaderSource` in cli.js) and plain files in `app-files/`; it unpacks nothing
+(#135). `runtime/unpacked.js` clears what 0.85.0 and older left in `~/.tjs`: that
+deletes files on users' machines, so read its header before touching it. A copy
+can hold the only `localStorage` its backend has. `$TJS_HOME` is where txiki keeps
+the backend's `localStorage` and cookies, `~/.tjs` for every app unless it's set:
+the loader sets it (starting the exe a second time, as txiki picks the cookie
+file first; saghul/txiki.js#1257 fixes that, so drop `TINYJS_STARTED` once
+TJS_VERSION has it), launcher-macos.cc does for a `.app`, `devAppEnv` for dev. On Windows
+test that opened from Explorer, not a terminal: with no stdin it behaves
+differently. tar.exe can't handle every file
+name, hence `runtime/zip-names.js`. After a change to either run
+`test/unpacked/check.js` and, on Windows and Linux, `test/app-files/run.js --old`.
 `tinyjs test` and `tinyjs mcp` (drive a dev app: click, type, screenshot, call
 the backend) share `runtime/testing.js`, which only the DEV entry imports. A
 built app must never contain it (`test/control/built.js`). Use them to check

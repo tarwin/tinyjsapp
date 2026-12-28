@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>other</title>
+<link rel="stylesheet" href="style.css">
+<h1>Second window</h1>
+<script>
+addEventListener('load', () => tiny.api.call('second', { css: getComputedStyle(document.querySelector('h1')).color === 'rgb(1, 2, 3)' }));
+</script>

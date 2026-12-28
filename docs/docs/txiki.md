@@ -45,6 +45,8 @@ if (exit_status !== 0) throw new Error('copy failed');
 
 It keeps permissions and extended attributes. Make sure `dest` doesn't exist yet: if it's already a folder, `cp` puts the copy inside it.
 
+`tjs.remove()` deletes a folder with everything in it, with or without `recursive`. To remove one only if it's empty, read it first.
+
 On Windows, use [`app.spawnHidden()`](./backend#app) rather than `tjs.spawn()` for console programs, so each one doesn't flash a terminal window.
 
 ## tjs: modules {#modules}
@@ -74,7 +76,15 @@ const digest = createHash('sha256').update(text).digest();
 
 The backend also has the standard Web APIs txiki.js implements, including `fetch`, `WebSocket`, `EventSource`, `Worker`, `MessageChannel`, `BroadcastChannel`, `crypto` (with `crypto.subtle` and `randomUUID`), `TextEncoder`/`TextDecoder`, `URL`, `Blob`, `FormData`, `AbortController`, `CompressionStream`, `structuredClone`, `performance` and `localStorage`. See txiki.js's [Web Platform APIs](https://txikijs.org/docs/features/web-platform-apis) for the full list.
 
-For an app's settings, prefer [`app.store`](./store) to `localStorage`: it's the same store the page sees, saved in the app's data folder.
+### localStorage and cookies {#storage}
+
+To save things, prefer [`app.store`](./store) to `localStorage`. It's the same store the page sees, and it holds any JSON value. `localStorage` only holds text, and the page's `localStorage` is a different one.
+
+The backend's `localStorage` is a file in the app's [data folder](./shell#paths), called `localStorage.db`. `fetch` with `credentials: 'include'` keeps cookies beside it, in `cookies.txt`. That file is plain text, so save tokens in [secrets](./secrets) instead.
+
+Up to tinyjs 0.85, both were in `~/.tjs`, where every tinyjs app shared them. On Windows and Linux, a built app's `localStorage` was new with each version instead. The first time a newer version of your app starts, it copies the `localStorage` it finds. On a Mac that includes keys other apps saved, since nothing says whose they are. Cookies aren't copied, so people sign in again once.
+
+On Windows, an app whose backend uses `credentials: 'include'` runs as two processes with the same name. The second one uses about 20 MB.
 
 ## types {#types}
 

@@ -208,6 +208,17 @@ export const api = {
                 if MAC and not info.flag_bits & 0x800:
                     return info.filename.encode('cp437').decode('utf-8')
                 return info.filename
+            if os.name == 'nt':
+                # Plain names in the zip, and a list of the real ones that the
+                # app puts back (runtime/zip-names.js; test/app-files/run.js).
+                assert all(i.filename.isascii() for i in z.infolist()), z.namelist()
+                real = dict(json.loads(z.read('resource-check/app-files/.names.json')))
+                at = 'resource-check/resources'
+                for part in REL.split('/'):
+                    kids = {i.filename[len(at) + 1:].split('/')[0] for i in z.infolist() if i.filename.startswith(at + '/')}
+                    (kid,) = [k for k in kids if real.get((at + '/' + k).removeprefix('resource-check/'), k) == part]
+                    at += '/' + kid
+                member = at
             matches = [i for i in z.infolist() if name(i) == member]
             assert len(matches) == 1, [name(i) for i in z.infolist()]
             assert z.read(matches[0]) == DATA

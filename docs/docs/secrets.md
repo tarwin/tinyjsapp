@@ -39,6 +39,43 @@ Where they go:
 | Windows | Credential Manager | a generic credential named `<id>/<key>` |
 | Linux | the Secret Service over D-Bus (GNOME Keyring, for example) | an item in the default collection labelled `<id>/<key>` |
 
+## keeping a login safe {#login}
+
+Some servers sign people in with a cookie instead of a token. The backend's `fetch` can keep it for you with `credentials: 'include'`, but it goes in a [plain text file](./txiki#storage). To keep it in the credential store, leave `credentials` out and handle the one cookie yourself:
+
+```js
+const SITE = 'https://example.com';
+
+async function signIn(app, email, password) {
+  const res = await fetch(SITE + '/login', {
+    method: 'POST',
+    body: new URLSearchParams({ email, password }),
+    redirect: 'manual',   // servers often set the cookie on a redirect
+  });
+  const cookies = res.headers.get('set-cookie') ?? '';
+  const session = /(?:^|, )session=([^;,]*)/.exec(cookies)?.[1];
+  if (!session) throw new Error('sign-in failed');
+  await app.secrets.set('session', session);
+}
+
+async function load(app, path) {
+  const session = await app.secrets.get('session');
+  if (!session) throw new Error('not signed in');
+  return fetch(SITE + path, {
+    headers: { Cookie: 'session=' + session },
+    redirect: 'error',    // or the next site gets the cookie too
+  });
+}
+```
+
+Put your server's cookie name in place of `session`, in the pattern and in the `Cookie` header. When the server answers 401, the login has expired: delete the secret and ask again. On sign-out, delete it too.
+
+::: warning Don't follow redirects with a login attached
+`fetch` in the backend sends the headers you set to wherever a redirect leads, `Cookie` and `Authorization` included, even on another site. Use `redirect: 'error'`, or `'manual'` and check `Location` before you go there.
+:::
+
+If people sign in on a web page in your app's window, [read the cookie from the window](./cookies) instead.
+
 ## when it fails {#errors}
 
 Unlike most `tiny` calls, the secrets calls **reject** when the credential store doesn't answer, with the reason as a string:

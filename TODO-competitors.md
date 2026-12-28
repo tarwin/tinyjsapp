@@ -103,7 +103,7 @@ there.
 What I tried, and what's still owed on a real PC without WebView2, is in
 TODO-verify.md.
 
-### 1b. Windows setup.exe. Built 2026-12-27, not released yet
+### 1b. Windows setup.exe. Shipped in 0.85.0
 
 `tinyjs build --installer` writes `dist/<name>-<version>-setup.exe` with NSIS
 3.13. The script comes from `runtime/win-installer.js`, `makeInstaller()` in
@@ -241,7 +241,7 @@ WKWebView.
 **What we had.** `TINYJS_HTML` self-driving pages, `TINYJS_TEST_AUTODLG` for
 native dialogs, and `test/run-headless.sh`. These are for our tests.
 
-**Steps 1 to 5 were built 2026-12-27, not released yet.** `runtime/testing.js`
+**Steps 1 to 5 shipped in 0.85.0.** `runtime/testing.js`
 is the control layer, `runtime/control-client.js` talks to it, and
 `runtime/mcp.js` and `runtime/test-runner.js` sit on that. Docs:
 `docs/docs/testing.md` and `docs/docs/agents.md`. What differs from the plan
@@ -348,7 +348,7 @@ platform, for backend errors, page errors and panics. Electron has
 rejections. Page errors stay in the page unless the app forwards them. Windows
 doesn't log a runtime crash.
 
-### Step 1: `onError(info, app)`. Built 2026-12-27, not released yet
+### Step 1: `onError(info, app)`. Shipped in 0.85.0
 
 ```js
 export function onError(err, app) {
@@ -397,7 +397,7 @@ after 1 to 3, and only if reports show we need it.
 map, so line numbers point into the bundle. txiki has a `sourcemap.js` in its
 core. Find out what it does, then try `--sourcemap` in dev builds first.
 
-## 4. Typed `api.call`. Built 2026-12-27, not released yet
+## 4. Typed `api.call`. Shipped in 0.85.0
 
 `call(method: string, params?: unknown): Promise<any>` today. Wails and
 Electrobun both type this. It needs no runtime change at all.
@@ -600,7 +600,7 @@ background windows in TODO-background.md.
 ## Gaps in calls we already have
 
 Found by going through Tauri's 30 official plugins and the npm packages
-Electron apps install most. All three were built 2026-12-27, not released yet.
+Electron apps install most. All three shipped in 0.85.0.
 
 - **Hold-to-talk hotkeys:** `tiny.hotkey.onRelease`, `onHotkeyRelease`. Windows
   has no release message, so the launcher polls `GetAsyncKeyState` while a
@@ -692,6 +692,26 @@ const token = await app.oauth({
 4. Time out, and stop the server either way.
 
 Leave storing the token to `secrets`, and refreshing it to a small helper.
+
+## An encrypted cookie file
+
+The backend's `fetch` with `credentials: 'include'` keeps cookies in
+`cookies.txt`, as plain text. Only the user's account can read it, but it's in
+backups, and on the USB stick of a portable app. Nobody has asked. Most apps sign
+in with tokens, which go in `secrets`, and the
+[secrets page](docs/docs/secrets.md) shows how to keep a session cookie there. M.
+
+- Encrypt the file with AES-GCM (`crypto.subtle`), and keep only the key in
+  `secrets`. The cookies themselves don't fit: Windows holds 2560 bytes a value.
+- libwebsockets reads and writes its own file, so this is a `fetch` of ours that
+  does the domain, path, expiry, `Secure` and redirect rules. Mistakes there send
+  a login to the wrong site. Test it like the api gate.
+- No keyring on Linux: say so, and don't fall back to plain text.
+- The key stays on the computer, so a portable app asks for a login on each one.
+- What it's worth differs. On a Mac another program has to ask for the key. On
+  Windows, and on Linux with the keyring open, a program running as the user
+  doesn't, so there it's for backups and lost sticks.
+- `getSetCookie()` isn't in txiki 26.11.0. Wait for the version that has it.
 
 ## Networks at work
 
