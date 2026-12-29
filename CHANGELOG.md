@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.87.0 — 2026-12-29
 
 - **`onError` hears when the app didn't close properly last time.** A crash or a
   force quit ends an app before it can tell you, so a built app reports it at its
