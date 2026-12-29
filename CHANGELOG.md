@@ -4,6 +4,14 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **macOS: the tray menu opens over another app's fullscreen window**
+  ([#136](https://github.com/tarwin/tinyjsapp/pull/136), thanks to
+  [@turanibrahim](https://github.com/turanibrahim)). If your app has a Dock
+  icon, clicking its tray icon there showed no menu. The Dock icon goes away
+  while such a menu is open and comes back when it closes.
+
 ## 0.87.0 — 2026-12-29
 
 - **`onError` hears when the app didn't close properly last time.** A crash or a

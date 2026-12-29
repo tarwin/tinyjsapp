@@ -7302,3 +7302,20 @@ also goes when the backend crashes, is SIGKILLed or calls `tjs.exit()` itself.
   passed: no curl.exe left after `app.quit()` or closing the window. A terminated backend
   leaves none either (`launcher --run`'s job; a one-off variant of win.py, not in the repo).
   check.js all ok, real hosts included, with curl run directly and through `launcher-win.exe --run`.
+
+## macOS: tray menu over another app's fullscreen Space (2026-12-29, #136)
+
+macOS doesn't show a status item's menu there for an app with a Dock icon, so
+`open_tray_menu` makes the app an accessory while the menu is open, and gives focus back
+to the app that had it when it turns regular again (that alone brings it to the front and
+leaves the fullscreen Space).
+
+- [x] **macOS 27.2, one screen, `tinyjs dev`** (2026-12-29): over fullscreen, both modes, left
+  and right click, item and Esc: the menu opens, the item arrives, the other app stays in
+  front and fullscreen. `tray.set`, `tray.remove` and `presence('menubar')` while it's open.
+  An item that calls `app.show()`: the window comes up and its menu bar works. Off fullscreen
+  the Dock icon stays while the menu is open, and press-drag-release still works.
+- [ ] A second display, with the fullscreen app on one screen and the click on the other.
+- [ ] Split view, and macOS 14, 15 or 26 (`over_fullscreen_space` looks for the desktop's
+  windows, whose owners differ between versions).
+- [ ] A built `.app`.

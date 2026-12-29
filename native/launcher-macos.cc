@@ -1042,12 +1042,16 @@ struct MenuSpec {
 static void send_open_urls(NSArray *urls); // defined below
 
 // Tray globals live up here because TinyMenuTarget's click handlers use them;
-// they are managed in the tray section below. g_tray_menu is set only in
-// primary-action mode, where a left click on the icon is an event and the
-// menu is popped up on right-click.
+// they are managed in the tray section below. The menu is held here, not
+// attached to the status item, so that every click reaches trayClicked:. With
+// primaryAction a left click is an event and only a right-click opens it.
 static NSStatusItem *g_status_item = nil;
 static NSMenu *g_tray_menu = nil;
 static bool g_tray_primary = false;
+// The Dock icon is given up while the tray menu is open (open_tray_menu). A
+// `presence` op in the meantime clears this: the app's own choice stands.
+static bool g_tray_lent_dock_icon = false;
+static void open_tray_menu(); // tray section
 
 @interface TinyMenuTarget : NSObject
 - (void)itemClicked:(NSMenuItem *)sender;
@@ -1116,22 +1120,7 @@ static const NSInteger kTinyItemDisabled = 1;  // NSMenuItem.tag: app said disab
   // is still in NSEvent's global state while the action runs.
   if ([NSEvent pressedMouseButtons] & (1 << 1)) secondary = true;
   if (g_tray_menu && g_status_item && (secondary || !g_tray_primary)) {
-    // Pop the menu from the click itself instead of attaching
-    // statusItem.menu. While another app owns a fullscreen Space, macOS
-    // suppresses status-item menus for regular apps; as an accessory app the
-    // menu can be shown over the fullscreen Space. Switch only while the
-    // menu is open so the Dock icon and app menu come back afterwards.
-    NSStatusBarButton *btn = g_status_item.button;
-    NSWindow *win = btn.window;
-    NSPoint origin = win ? NSMakePoint(NSMinX(win.frame), NSMinY(win.frame))
-                         : [NSEvent mouseLocation];
-    NSApplicationActivationPolicy policy = [NSApp activationPolicy];
-    bool switched = policy == NSApplicationActivationPolicyRegular &&
-                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    btn.highlighted = YES;
-    [g_tray_menu popUpMenuPositioningItem:nil atLocation:origin inView:nil];
-    btn.highlighted = NO;
-    if (switched) [NSApp setActivationPolicy:policy];
+    open_tray_menu();
     return;
   }
   sock_write_line("TRAYCLICK");
@@ -1666,6 +1655,75 @@ static NSColor *tray_title_color(const std::string &wire) {
                 }];
 }
 
+// Is the screen that was clicked showing a fullscreen Space? A normal Space
+// always has the desktop on screen (Finder's icon window, the wallpaper), a
+// fullscreen one never does, split view included. If neither can be found on
+// a normal Space the answer is wrongly yes, and all that costs is the Dock
+// icon going away while the menu is open. NSApp.currentSystemPresentationOptions
+// looks like the way to ask, but doesn't report another app's fullscreen (27.2).
+static bool over_fullscreen_space() {
+  NSScreen *screen = [[NSScreen screens] firstObject];
+  CGFloat top = NSMaxY(screen.frame);
+  for (NSScreen *s in [NSScreen screens])
+    if (NSMouseInRect([NSEvent mouseLocation], s.frame, NO))
+      screen = s;
+  CGPoint middle = CGPointMake(NSMidX(screen.frame), top - NSMidY(screen.frame));
+  CFArrayRef wins = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+  if (!wins)
+    return false;
+  bool desktop = false;
+  for (NSDictionary *d in (NSArray *)wins) {
+    int layer = [d[(id)kCGWindowLayer] intValue];
+    if (layer != CGWindowLevelForKey(kCGDesktopIconWindowLevelKey) &&
+        !(layer < 0 && [d[(id)kCGWindowOwnerName] isEqual:@"Wallpaper"]))
+      continue;
+    CGRect r;
+    if (CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)d[(id)kCGWindowBounds], &r) &&
+        CGRectContainsPoint(r, middle)) {
+      desktop = true;
+      break;
+    }
+  }
+  CFRelease(wins);
+  return !desktop;
+}
+
+// Attach the menu just for this tracking session: a menu that stays attached
+// swallows every click on the icon.
+//
+// Over another app's fullscreen Space macOS doesn't show the menu of an app
+// that has a Dock icon, so there the app gives the icon up while the menu is
+// open. Taking it back also brings the app to the front, and macOS would leave
+// the fullscreen Space for it, so focus goes straight back to the app that had
+// it. Only over fullscreen: elsewhere the Dock icon would visibly blink.
+static void open_tray_menu() {
+  // tray.set() and tray.remove() can run while the menu is open
+  NSStatusItem *item = [g_status_item retain];
+  NSMenu *menu = [g_tray_menu retain];
+  if (![NSApp isActive] &&
+      [NSApp activationPolicy] == NSApplicationActivationPolicyRegular &&
+      over_fullscreen_space())
+    g_tray_lent_dock_icon =
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+  item.menu = menu;
+  [item.button performClick:nil]; // returns when the menu has closed
+  item.menu = nil;
+  [menu release];
+  [item release];
+  if (!g_tray_lent_dock_icon)
+    return;
+  g_tray_lent_dock_icon = false;
+  NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+  bool ours = [NSApp isActive] || [front isEqual:[NSRunningApplication currentApplication]];
+  [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+  if (ours || !front)
+    return;
+  // macOS 14+ activation is cooperative: yield first
+  if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)])
+    [NSApp performSelector:@selector(yieldActivationToApplication:) withObject:front];
+  [front activateWithOptions:0];
+}
+
 static void apply_tray(webview_t, void *arg) {
   TraySpec *spec = static_cast<TraySpec *>(arg);
   @autoreleasepool {
@@ -1745,11 +1803,6 @@ static void apply_tray(webview_t, void *arg) {
     g_tray_menu = nil;
     g_tray_primary = spec->primary;
     if (!spec->items.empty()) {
-      // Hold the menu aside and pop it from trayClicked: for both modes.
-      // A status item attached NSMenu doesn't open in another app's
-      // fullscreen Space; an explicit popup does. primaryAction still
-      // reports plain left clicks as TRAYCLICK and opens the menu only on
-      // right/ctrl-click; without it any click opens the menu.
       NSMenu *menu = [[NSMenu alloc] init];
       build_menu_into(menu, spec->items, @selector(trayItemClicked:), g_reg_tray);
       g_tray_menu = menu;
@@ -1757,9 +1810,12 @@ static void apply_tray(webview_t, void *arg) {
     g_status_item.menu = nil;
     btn.target = g_menu_target;
     btn.action = @selector(trayClicked:);
-    [btn sendActionOn:(g_tray_menu
-                           ? (NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
-                           : NSEventMaskLeftMouseUp)];
+    // Without primaryAction the menu opens on the press, as any status menu
+    // does, so press-drag-release on an item works. Right-clicks wait for the
+    // release: over fullscreen, the release can close a menu the press opened.
+    NSEventMask left = g_tray_menu && !g_tray_primary ? NSEventMaskLeftMouseDown
+                                                      : NSEventMaskLeftMouseUp;
+    [btn sendActionOn:g_tray_menu ? (left | NSEventMaskRightMouseUp) : left];
   }
   delete spec;
 }
@@ -2188,6 +2244,8 @@ static void do_winop(webview_t w, void *arg) {
     NSWindow *win = window_for_id(w, wr->win);
     bool is_main = wr->win == "main";
     if (is_main && !win && g_windowless) {
+      if (op->rfind("presence ", 0) == 0)
+        g_tray_lent_dock_icon = false;
       if (*op == "presence 0")
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
       else if (*op == "presence 1") {
@@ -2211,6 +2269,8 @@ static void do_winop(webview_t w, void *arg) {
       delete wr;
       return;
     }
+    if (is_main && op->rfind("presence ", 0) == 0)
+      g_tray_lent_dock_icon = false;
     if (*op == "hide") {
       // Main-window hide means "get out of the way": NSApp hide deactivates
       // the app, so macOS hands focus back to the previously active app on
