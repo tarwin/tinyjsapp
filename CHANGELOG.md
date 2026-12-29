@@ -4,6 +4,30 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
+## Unreleased
+
+- **`onError` hears when the app didn't close properly last time.** A crash or a
+  force quit ends an app before it can tell you, so a built app reports it at its
+  next start: `source: 'last-run'`, with the version that was running and, with
+  `logFile` on, the end of its log. Quitting, logging out and power cuts aren't
+  reported. Nothing is sent anywhere. If your `onError` shows every error to the
+  user, check `source` first. An app that ends itself with `tjs.exit()` is reported
+  too, so use `app.quit()`. See
+  [errors](https://tinyjs.app/docs/backend#last-run).
+- **Sign in with Google, GitHub, Microsoft, Spotify or any other OAuth 2.0
+  service.** `app.oauth.signIn()` opens the sign-in page in the user's own browser
+  and gives you the tokens, and `app.oauth.refresh()` renews them. The browser
+  comes back to a port that's open only during the sign-in, or to a `myapp://`
+  link. PKCE is always on. Pages have it too, as `tiny.app.oauth`. See
+  [sign-in](https://tinyjs.app/docs/oauth), with the settings for each service.
+- **`system.locale()` works on Windows and Linux**: the user's languages, region and
+  time zone, with an IANA name such as `Europe/Paris` on Windows too. `onLocale`
+  hears changes, on Linux only of the time zone. On macOS it now also hears a new
+  time zone. See [language and region](https://tinyjs.app/docs/system#locale).
+- Fixed: on Linux, `myapp://` links that a program opened with `xdg-open` didn't
+  reach the app outside the big desktops, in i3 or sway for example. The fix takes
+  effect the next time the app starts.
+
 ## 0.86.0 — 2026-12-28
 
 - **Built Windows and Linux apps don't unpack themselves any more**

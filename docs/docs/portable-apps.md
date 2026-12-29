@@ -131,7 +131,7 @@ Deleting the app and its folder removes nearly everything. These can stay behind
 A portable copy stays out of the way of an installed one:
 
 - It runs alongside the installed copy, each with its own data.
-- It doesn't register [links or file types](./deep-links), since those would break when the folder moves. So `myapp://` links don't open a portable copy, **including sign-ins that return to the app through one**. If yours does that, offer another way to sign in, such as a code to paste.
+- It doesn't register [links or file types](./deep-links), since those would break when the folder moves. So `myapp://` links don't open a portable copy, **including sign-ins that return to the app through one**. If yours does that, come back to `http://127.0.0.1` instead, which [`app.oauth`](./oauth#redirect) does by default.
 - It doesn't add a Start Menu shortcut at first run. Windows needs one to show [notifications](./notifications), so the first notification adds it if there isn't one already.
 
 The other computer needs the WebView2 runtime. Windows 11 includes it; some Windows 10 PCs don't have it. Without it, the app says so and offers Microsoft's download page.
@@ -155,7 +155,7 @@ Apple has no public way to choose where WebKit keeps its data, so tinyjs uses a 
 A portable copy stays out of the way of an installed one, as on Windows:
 
 - It runs alongside the installed copy, each with its own data.
-- It writes no `.desktop` entry, so it isn't in the app menu and doesn't register [links or file types](./deep-links): `myapp://` links don't open it, **including sign-ins that return to the app through one**.
+- It writes no `.desktop` entry, so it isn't in the app menu and doesn't register [links or file types](./deep-links): `myapp://` links don't open it, **including sign-ins that return to the app through one** (use [`http://127.0.0.1`](./oauth#redirect)).
 - Without a `.desktop` entry, some desktops (GNOME on Wayland, for one) show a generic icon for its window in the dock.
 
 The folder can't be a link, and must belong to the current user. The other computer needs the same libraries as any tinyjs app: GTK 3 and WebKitGTK 4.1.

@@ -197,6 +197,7 @@ static bool g_asleep = false;
 #define WM_TINY_DISPATCH (WM_APP + 3) // windowless: posted UI work, see below
 #define TIMER_CLIPWATCH 0x7101
 #define TIMER_SCREENS 0x7102   // one `SYS screens` per settled display change
+#define TIMER_LOCALE 0x7105    // and one look at the language, region and time zone
 #define TIMER_HOTKEY 0x7104     // is a held hotkey still down?
 #define TIMER_DEFERSHOW 0x7103 // rememberWindows: show main if the bridge never does
 
@@ -341,6 +342,24 @@ static void pipe_write_line(const std::string &line) {
 static std::atomic<bool> g_quit_hook{false};
 static bool g_quit_pending = false;
 static long g_quit_qid = 0;
+
+// `RUNFILE <path>` (runtime/last-run.js): a file the backend made for this run,
+// deleted here on every deliberate way out. Still there at the next start, the
+// app didn't close properly. The backend going away isn't deliberate, except
+// when Windows is ending the session, which can take the backend first. The
+// other launchers then add a line to the file. Here we're in the backend's job
+// object, so Windows ends us along with it and there's no time to.
+static std::mutex g_run_mx;
+static std::wstring g_run_file;
+static std::atomic<bool> g_backend_lost{false};
+
+static void run_ended() {
+  if (g_backend_lost && !GetSystemMetrics(SM_SHUTTINGDOWN))
+    return;
+  std::lock_guard<std::mutex> lk(g_run_mx);
+  if (!g_run_file.empty())
+    DeleteFileW(g_run_file.c_str());
+}
 
 static void request_quit(const char *reason) {
   if (g_quit_pending)
@@ -6916,6 +6935,103 @@ static BOOL CALLBACK enum_mon_proc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
   return TRUE;
 }
 
+// GET locale: what Settings shows. The preferred languages, "Country or region"
+// and the time zone. Windows has no LANG, and the backend has no Intl.
+static std::vector<std::wstring> user_languages() {
+  std::vector<std::wstring> out;
+  auto split = [&](const std::vector<wchar_t> &b) { // "en-AU\0fr-FR\0\0"
+    for (const wchar_t *p = b.data(); *p; p += wcslen(p) + 1)
+      out.push_back(p);
+  };
+  const wchar_t *key = L"Control Panel\\International\\User Profile";
+  DWORD bytes = 0;
+  if (RegGetValueW(HKEY_CURRENT_USER, key, L"Languages", RRF_RT_REG_MULTI_SZ,
+                   nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes) {
+    std::vector<wchar_t> b(bytes / sizeof(wchar_t) + 2, 0);
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"Languages", RRF_RT_REG_MULTI_SZ,
+                     nullptr, b.data(), &bytes) == ERROR_SUCCESS)
+      split(b);
+  }
+  ULONG n = 0, len = 0;
+  if (out.empty() &&
+      GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &n, nullptr, &len) && len) {
+    std::vector<wchar_t> b(len + 2, 0);
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &n, b.data(), &len))
+      split(b);
+  }
+  if (out.empty())
+    out.push_back(L"en");
+  return out;
+}
+
+static std::string user_region() { // "AU", or "" when it isn't a country
+  wchar_t b[16] = L"";
+  // Windows 10 1709
+  using GeoName = int(WINAPI *)(LPWSTR, int);
+  static GeoName geo = (GeoName)(void *)GetProcAddress(
+      GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName");
+  if (!geo || geo(b, 16) <= 0)
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, b, 16);
+  return wcslen(b) == 2 ? narrow(b) : "";
+}
+
+// "Pacific Standard Time" -> "America/Los_Angeles", through the ICU in Windows
+// (icu.dll since 10 1903, icuin.dll before). The region picks among the cities
+// that share a zone.
+static std::string iana_time_zone(const std::string &region) {
+  DYNAMIC_TIME_ZONE_INFORMATION tz = {};
+  GetDynamicTimeZoneInformation(&tz);
+  using ToIana = int32_t(__cdecl *)(const wchar_t *, int32_t, const char *,
+                                    wchar_t *, int32_t, int *);
+  static ToIana to_iana = [] {
+    for (const wchar_t *dll : {L"icu.dll", L"icuin.dll"})
+      if (HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        if (void *f = (void *)GetProcAddress(m, "ucal_getTimeZoneIDForWindowsID"))
+          return (ToIana)f;
+    return (ToIana) nullptr;
+  }();
+  // With "adjust for daylight saving" off, no city's rules are right
+  bool fixed = tz.DynamicDaylightTimeDisabled && tz.Bias % 60 == 0;
+  if (to_iana && !fixed) {
+    wchar_t id[128] = L"";
+    int err = 0;
+    int32_t n = to_iana(tz.TimeZoneKeyName, -1,
+                        region.empty() ? nullptr : region.c_str(), id, 128, &err);
+    if (err <= 0 && n > 0 && n < 128)
+      return narrow(id);
+  }
+  LONG h = tz.Bias / 60; // the sign is this way round in these names
+  return h ? "Etc/GMT" + std::string(h > 0 ? "+" : "") + std::to_string(h) : "UTC";
+}
+
+static std::string locale_json() {
+  std::string list;
+  std::vector<std::wstring> langs = user_languages();
+  for (auto &l : langs)
+    list += (list.empty() ? "" : ",") + json_escape(narrow(l));
+  std::string region = user_region();
+  return "{\"language\":" + json_escape(narrow(langs[0])) + ",\"languages\":[" +
+         list + "],\"system\":[" + list + "],\"region\":" +
+         (region.empty() ? "null" : json_escape(region)) + ",\"timeZone\":" +
+         json_escape(iana_time_zone(region)) + "}";
+}
+
+// SYSLOCALE when any of it changed. The messages also come for other reasons
+// (the clock was set, a date format), so compare, without loading ICU.
+static void locale_check(bool send) {
+  static std::wstring last;
+  std::wstring now = widen(user_region());
+  for (auto &l : user_languages())
+    now += L"," + l;
+  DYNAMIC_TIME_ZONE_INFORMATION tz = {};
+  GetDynamicTimeZoneInformation(&tz);
+  now += std::wstring(L",") + tz.TimeZoneKeyName +
+         (tz.DynamicDaylightTimeDisabled ? L" fixed" : L"");
+  if (send && now != last)
+    pipe_write_line("SYSLOCALE " + locale_json());
+  last = now;
+}
+
 static void do_get(webview_t, void *arg) {
   GetReq *req = static_cast<GetReq *>(arg);
   std::string json = "null";
@@ -6978,6 +7094,8 @@ static void do_get(webview_t, void *arg) {
       std::snprintf(buf, sizeof(buf), "{\"seconds\":%.3f}", s);
       json = buf;
     }
+  } else if (what == "locale") {
+    json = locale_json();
   } else if (what == "battery") {
     SYSTEM_POWER_STATUS ps;
     if (GetSystemPowerStatus(&ps) && !(ps.BatteryFlag & 128) &&
@@ -10159,6 +10277,10 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
     if (!g_stopping)
       ((tiny_fn)wp)(g_w, (void *)lp);
     return 0;
+  case WM_ENDSESSION: // Windows ends us once this returns
+    if (wp)
+      run_ended();
+    break;
   case WM_CLOSE:
     // The windowless host is plumbing, not a window anyone closes — it can be
     // the foreground window after a tray menu, where Alt+F4 would land on it.
@@ -10286,6 +10408,11 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
       pipe_write_line("SYS screens");
       return 0;
     }
+    if (wp == TIMER_LOCALE) {
+      KillTimer(hwnd, TIMER_LOCALE);
+      locale_check(true);
+      return 0;
+    }
     if (wp == TIMER_DEFERSHOW) {
       KillTimer(hwnd, TIMER_DEFERSHOW);
       if (g_defer_show && g_hwnd) {
@@ -10306,9 +10433,14 @@ static LRESULT CALLBACK tiny_wndproc(HWND hwnd, UINT msg, WPARAM wp,
       return 0;
     }
     break;
+  case WM_TIMECHANGE: // the time zone too
+    SetTimer(hwnd, TIMER_LOCALE, 500, nullptr);
+    break;
   case WM_SETTINGCHANGE: {
     if (wp == SPI_SETWORKAREA) // taskbar moved/resized: visible rects changed
       SetTimer(hwnd, TIMER_SCREENS, 500, nullptr);
+    if (lp && wcscmp((const wchar_t *)lp, L"intl") == 0)
+      SetTimer(hwnd, TIMER_LOCALE, 500, nullptr);
     bool dark = read_theme_dark();
     if (dark != g_theme_dark) {
       g_theme_dark = dark;
@@ -11482,6 +11614,9 @@ static void pipe_read_loop() {
         tiny_dispatch(do_navr,
                          new NavrReq{line.substr(5, sp - 5),
                                      line.substr(sp + 1)});
+      } else if (line.rfind("RUNFILE ", 0) == 0) {
+        std::lock_guard<std::mutex> lk(g_run_mx);
+        g_run_file = widen(wire_unescape(line.substr(8)));
       } else if (line == "QUITHOOK 1" || line == "QUITHOOK 0") {
         g_quit_hook = line.back() == '1';
       } else if (line == "NAVHOOK 1" || line == "NAVHOOK 0") {
@@ -11521,6 +11656,7 @@ static void pipe_read_loop() {
       // capabilities() still reports badge:false — see TODO-verify.md.
     }
   }
+  g_backend_lost = true;
   tiny_dispatch(do_terminate, nullptr);
 }
 
@@ -12245,6 +12381,7 @@ static int run_windowless() {
   }
 
   send_theme();
+  locale_check(false);
   std::thread(pipe_read_loop).detach();
 
   MSG msg;
@@ -12256,6 +12393,7 @@ static int run_windowless() {
     std::lock_guard<std::mutex> lk(g_dispatch_mx); // see tiny_dispatch
     g_stopping = true;
   }
+  run_ended();
   webviews_close();
   if (g_tray_added) {
     tray_ensure_icon_struct();
@@ -12744,6 +12882,7 @@ static int run(int argc, char **argv) {
   }
 
   send_theme();
+  locale_check(false);
   std::thread(pipe_read_loop).detach();
 
   webview_run(g_w);
@@ -12751,6 +12890,7 @@ static int run(int argc, char **argv) {
     std::lock_guard<std::mutex> lk(g_dispatch_mx); // see tiny_dispatch
     g_stopping = true;
   }
+  run_ended();
   webviews_close();
   webview_destroy(g_w); // closes main's controller (win32_edge.hh)
   g_ctrl = nullptr;     // freed with it; webviews_wait_exit still pumps

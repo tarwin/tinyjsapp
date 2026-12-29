@@ -77,7 +77,7 @@ Export any of these and tinyjs calls it. Each also reaches the page as an event,
 | `onHotkey(id, app)` | a global hotkey is pressed | [hotkeys](./hotkeys) |
 | `onHotkeyRelease(id, app)` | …and let go | [hotkeys](./hotkeys#release) |
 | `onSystem(kind, value, app)` | the theme changes, or the computer sleeps or wakes (`'theme'`, `'sleep'`, `'wake'`) | [system](./system) |
-| `onLocale(info, app)` | the OS language or region changes (macOS) | [system](./system#locale) |
+| `onLocale(info, app)` | the OS language, region or time zone changes (on Linux, only the time zone) | [system](./system#locale) |
 | `onOpenUrl(url, app)` | a `myapp://` link opens the app | [deep links](./deep-links) |
 | `onOpenFiles(paths, app)` | files or folders are opened with the app | [deep links](./deep-links) |
 | `onSecondLaunch(info, app)` | the app is started again while it's open (Windows, Linux) — return `false` to stay in the background | [deep links](./deep-links#second-launch) |
@@ -94,7 +94,7 @@ Export any of these and tinyjs calls it. Each also reaches the page as an event,
 | `onWindowOpen(info, app)` | a page opens a popup — and the backend decides where it goes | [site wrappers](./site-wrappers) |
 | `onBeforeQuit(info, app)` | the user asks to quit — return `false` to cancel | [quitting](./api#quit) |
 | `onQuit(app)` | the app is ending, whatever the reason — awaited, up to 5 seconds | [quitting](./api#quit) |
-| `onError(err, app)` | something failed and nobody caught it, in a page or the backend | [below](#errors) |
+| `onError(err, app)` | something failed and nobody caught it, in a page or the backend, or the app didn't close properly last time | [below](#errors) |
 
 ### errors nobody caught {#errors}
 
@@ -109,15 +109,37 @@ export async function onError(err, app) {
 }
 ```
 
-`err` has `source`, `message`, `name`, `stack`, `window`, `url`, `line`, `column`, `time` and `fatal`. `source` says where it came from:
+`err` has `source`, `message`, `name`, `stack`, `window`, `url`, `line`, `column`, `time`, `fatal` and `lastRun`. `source` says where it came from:
 
 - **`'page'`**: an uncaught error or unhandled rejection in one of your pages. A page reports at most 20 in 10 seconds, and not the same one twice in a row. A [wrapped site's](./site-wrappers) own errors aren't reported.
 - **`'crash'`**: a page's process died. See [below](#crash).
 - **`'backend'`**: a hook that threw, or, with `fatal: true`, an error nothing caught: a throw in a timer, or an unhandled rejection. That still ends the app, as it always has. With an `onError` it first waits for the promise you return, up to 2 seconds.
+- **`'last-run'`**: the app didn't close properly last time. See [below](#last-run).
 
 Page errors are also printed: in the terminal in `tinyjs dev`, and in the [log file](./logging) of a built app that has one.
 
 Paths in `stack` and `url` often hold the user's name, and messages can hold what they typed. Tell people what you collect. An error while the backend's modules load, before the app has started, only reaches the log file.
+
+### when the app didn't close properly {#last-run}
+
+A process that crashes can't report it, so a built app with an `onError` hears about it at its next start, once `init(app)` has run:
+
+```js
+export function onError(err, app) {
+  if (err.source !== 'last-run') return;
+  console.log(err.message);          // "the app didn't close properly last time: …"
+  console.log(err.lastRun.version);  // the version that was running
+  console.log(err.lastRun.log);      // the end of its log
+}
+```
+
+`err.lastRun` has the app's `version` at the time, when it `started` (ms since 1970), and the last 8,000 characters of its `log`. The log is empty unless you turn on [`logFile`](./logging).
+
+Quitting, logging out and shutting down are all normal ends. So is an error your `onError` has already heard about with `fatal: true`. A force quit is reported, because it looks the same as a crash, so don't tell people the app crashed. The message says which part of the app went first, when that's known, and not why. A power cut isn't reported.
+
+End the app with `app.quit()`. If the backend calls `tjs.exit()` itself, that counts as not closing properly.
+
+`tinyjs dev` doesn't report any of this. tinyjs keeps a small file named `.running-<process id>.json` in the app's [data folder](./shell#paths) while the app runs. It holds the app's version and when it started, and nothing is sent anywhere.
 
 ### when a page crashes {#crash}
 

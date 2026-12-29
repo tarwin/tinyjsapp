@@ -80,6 +80,13 @@ test that opened from Explorer, not a terminal: with no stdin it behaves
 differently. tar.exe can't handle every file
 name, hence `runtime/zip-names.js`. After a change to either run
 `test/unpacked/check.js` and, on Windows and Linux, `test/app-files/run.js --old`.
+`runtime/last-run.js` tells `onError` that the app didn't close properly last
+time. It goes by a file that the launcher deletes on every deliberate way out
+(`run_ended`), so a new way for a launcher to exit must call that, or the next
+start reports a crash. After a change run `test/last-run/run.js` on each OS.
+`runtime/oauth.js` (`app.oauth`) is security code: the `state` check, PKCE and
+`redirect: 'error'` on the token request each stop a known attack. After a change
+run `test/oauth/check.js`, and `test/oauth/run.js` on each OS (opens browser tabs).
 `tinyjs test` and `tinyjs mcp` (drive a dev app: click, type, screenshot, call
 the backend) share `runtime/testing.js`, which only the DEV entry imports. A
 built app must never contain it (`test/control/built.js`). Use them to check

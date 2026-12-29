@@ -41,6 +41,8 @@ Where they go:
 
 ## keeping a login safe {#login}
 
+To sign people in with Google, GitHub or another service, see [sign-in](./oauth), which also shows how to keep its token here.
+
 Some servers sign people in with a cookie instead of a token. The backend's `fetch` can keep it for you with `credentials: 'include'`, but it goes in a [plain text file](./txiki#storage). To keep it in the credential store, leave `credentials` out and handle the one cookie yourself:
 
 ```js

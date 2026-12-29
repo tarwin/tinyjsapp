@@ -36,6 +36,12 @@ export async function page(tiny: Tiny, app: TinyApp, win: TinyWindowHandle) {
   // @ts-expect-error no such method
   await tiny.api.call('ad', { a: 1, b: 2 });
 
+  const o = { tokenUrl: '', clientId: '' };
+  const tokens = await tiny.app.oauth.signIn({ ...o, authorizeUrl: '', scopes: ['a'] }); same<typeof tokens.expiresAt, number | null>(true);
+  await app.oauth.refresh(o, tokens.refreshToken!);
+  // @ts-expect-error authorizeUrl is missing
+  await app.oauth.signIn(o);
+
   const off = tiny.api.on('tick', (d) => { same<typeof d, { time: string }>(true); }); off();
   tiny.api.on('menu', ({ id }) => id);   // not listed: untyped, as before
   // @ts-expect-error the listener wants something else
@@ -53,4 +59,4 @@ export const wrong = {
   // @ts-expect-error wrong return type
   add: () => 'three',
 } satisfies TinyApiFor<Api>;
-export const onError = (err: TinyErrorInfo) => { const s: 'page' | 'crash' | 'backend' = err.source; return s; };
+export const onError = (err: TinyErrorInfo) => { const s: 'page' | 'crash' | 'backend' | 'last-run' = err.source; return s; };

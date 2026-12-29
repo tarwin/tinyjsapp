@@ -107,13 +107,7 @@ names refer to the protocol table in the README; Windows handlers live in
       a false positive at microsoft.com/wdsi/filesubmission — clears usually
       propagate through cloud protection in a day or two.
 
-- [ ] **`tiny.system.locale()`** — declared `false`; no locale arm in the
-      launcher. `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, …)` is the
-      route, with `GetUserDefaultLocaleName` for the region and
-      `GetDynamicTimeZoneInformation` for the zone. This is the platform where
-      it matters most: Windows has **no `LANG`**, so backend code has no
-      fallback at all — and txiki has no `Intl` either. For the change event,
-      `WM_SETTINGCHANGE` with lParam `"intl"` is the notification.
+- [x] **`tiny.system.locale()`** — done 2026-12-28, change event included.
 
 - [ ] **`tiny.system.wifi`** — the launcher answers `null` for a `wifi` query
       unconditionally, so `capabilities().wifi` is declared `false`. It's

@@ -213,6 +213,7 @@ if (oldTool && (IS_WIN || IS_LINUX)) {
     const r = await run.next();
     check('  2.0.0 takes over, with what 1.0.0 saved in localStorage', good(r) && r.version === '2.0.0' && r.runs === 2, r);
     check('  from app-files/', (r?.dir ?? '').includes('app-files'), r?.dir);
+    check("  and doesn't take the update for a crash", r?.errors?.length === 0, r?.errors);
     // The older one's cookies were with every other app's, and stay there
     check('  with cookies of its own', r?.web[0] === (from === 'old' ? 'hi nobody' : 'hi who=appfiles') && await ours(dataOf(home)), r?.web);
     check('  every file has its own name', !(await exists(where + '/app-files/.names.json')) && (await list(where + '/app-files/frontend/pics & more')).length === 1, await list(where + '/app-files/frontend/pics & more'));

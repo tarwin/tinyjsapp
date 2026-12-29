@@ -183,7 +183,8 @@ declare interface TinyAiBackend extends TinyAi {
 declare interface TinyLocale {
   /** best match for what the app should render, e.g. 'en-AU' */
   language: string;
-  /** preference order, FILTERED to what the app bundle declares it speaks */
+  /** preference order. macOS filters it to what the app bundle declares it
+   *  speaks; on Windows and Linux it's the same list as `system` */
   languages: string[];
   /** the raw system preference, whether or not this app speaks it — differs
    *  from `languages` for an English-only app on a French Mac */
@@ -947,6 +948,66 @@ declare interface TinySecrets {
   delete(key: string): Promise<boolean>;
 }
 
+/** What a service needs to know to give out tokens. */
+declare interface TinyOAuthClient {
+  /** https, or http on this computer */
+  tokenUrl: string;
+  clientId: string;
+  /** Only if the service insists. Anyone can read it out of an app. */
+  clientSecret?: string;
+  /** send clientId and clientSecret in an Authorization header, not the body */
+  basicAuth?: boolean;
+  /** extra fields for tokenUrl */
+  tokenParams?: Record<string, string>;
+}
+declare interface TinyOAuthOptions extends TinyOAuthClient {
+  /** https, or http on this computer */
+  authorizeUrl: string;
+  /** a list is joined with spaces, a string goes as it is */
+  scopes?: string[] | string;
+  /** Where the browser comes back to, as registered with the service:
+   *  'http://127.0.0.1' (the default), 'http://localhost' or 'http://[::1]',
+   *  each with an optional path. Without a port, any free one. Or a link that
+   *  opens the app, such as 'myapp://signed-in', in a built app whose
+   *  "urlScheme" has it. */
+  redirect?: string;
+  /** extra parameters for authorizeUrl, e.g. { prompt: 'consent' } */
+  params?: Record<string, string>;
+  /** ms to wait for the user, 10 minutes by default */
+  timeout?: number;
+  /** what the browser tab says at the end, as plain text */
+  page?: { done?: string; failed?: string };
+}
+declare interface TinyOAuthTokens {
+  accessToken: string;
+  /** null if the service gives none */
+  refreshToken: string | null;
+  /** ms since the epoch; null if the service doesn't say */
+  expiresAt: number | null;
+  /** the signed-in user as a JWT, with the 'openid' scope */
+  idToken: string | null;
+  /** what the user agreed to, if the service says */
+  scope: string | null;
+  /** 'Bearer', nearly always */
+  tokenType: string;
+  /** the service's answer as it came */
+  raw: Record<string, any>;
+}
+/** Sign in to a service with OAuth 2.0 (code + PKCE) in the user's browser.
+ *  Nothing is stored: keep the refresh token in secrets. Failures start with a
+ *  code: 'access_denied: …' (the user said no), 'cancelled', 'timeout',
+ *  'network', 'port', or the service's own, such as 'invalid_grant'. In the
+ *  backend it's also `err.code`; a page gets only the string. */
+declare interface TinyOAuth {
+  /** One at a time: a second one ends the first with 'cancelled'. */
+  signIn(options: TinyOAuthOptions): Promise<TinyOAuthTokens>;
+  /** New tokens. Save refreshToken again: many services change it each time,
+   *  and it's the old one if they don't. 'invalid_grant': sign in again. */
+  refresh(options: TinyOAuthClient, refreshToken: string): Promise<TinyOAuthTokens>;
+  /** stop waiting for the browser; false if nothing was */
+  cancel(): Promise<boolean>;
+}
+
 /** One cookie in the webview's jar (app.cookies). A leading '.' on domain
  *  means "and its subdomains"; without one the cookie is host-only. */
 declare interface TinyCookie {
@@ -1076,9 +1137,11 @@ declare interface TinyCall {
  *  'page': an error or unhandled rejection in one of the app's own pages.
  *  'crash': the engine's process for a page died; the window is blank.
  *  'backend': a hook that threw (fatal false), or an error nobody caught
- *  (fatal true: the app ends once onError is done, 2 seconds at most). */
+ *  (fatal true: the app ends once onError is done, 2 seconds at most).
+ *  'last-run': the app didn't close properly last time. Told at the start of a
+ *  built app, with `lastRun`. */
 declare interface TinyErrorInfo {
-  source: 'page' | 'crash' | 'backend';
+  source: 'page' | 'crash' | 'backend' | 'last-run';
   fatal: boolean;
   /** the page's window; null for the backend */
   window: string | null;
@@ -1091,6 +1154,9 @@ declare interface TinyErrorInfo {
   column: number | null;
   /** ms since 1970 */
   time: number;
+  /** Only for 'last-run', null otherwise: the app's version then, when it
+   *  started (ms since 1970), and the end of its log, or '' without "logFile". */
+  lastRun: { version: string; started: number; log: string } | null;
 }
 
 /** onSecondLaunch backend hook / tiny.app.onSecondLaunch (Windows, Linux):
@@ -1492,8 +1558,8 @@ declare interface Tiny {
     /** the user's languages + time zone, read from the OS. A page already has
      *  navigator.language(s), Intl and the 'languagechange' event; reach for
      *  this on the BACKEND (txiki has no Intl at all), or when you want the
-     *  SYSTEM preference rather than what this app declares it speaks. */
-    /** null where the launcher has no locale reader yet (Windows, Linux) */
+     *  SYSTEM preference rather than what this app declares it speaks.
+     *  null only if the app's window side doesn't answer. */
     locale(): Promise<TinyLocale | null>;
     requirements(ids?: string[] | null, opts?: { refresh?: boolean }): Promise<TinyRequirement[]>;
     missing(ids?: string[] | null): Promise<TinyRequirement[]>;
@@ -1641,6 +1707,7 @@ declare interface Tiny {
      *  path doesn't exist. */
     thumbnail(path: string, size?: number): Promise<TinyThumbnail>;
     secrets: TinySecrets;
+    oauth: TinyOAuth;
     /** Touch ID (or the account-password sheet); false covers cancel */
     authenticate(reason?: string): Promise<boolean>;
     /** action button / reply field on a notification was used */
@@ -2001,7 +2068,7 @@ declare interface TinyApp {
     battery(): Promise<TinyBattery | null>;
     wifi(): Promise<TinyWifi | null>;
     idleTime(): Promise<number>;
-    /** null where the launcher has no locale reader yet (Windows, Linux) */
+    /** null only if the app's window side doesn't answer */
     locale(): Promise<TinyLocale | null>;
   };
   /** { dark } | null — changes arrive via the onSystem('theme', …) export */
@@ -2053,6 +2120,7 @@ declare interface TinyApp {
   /** thumbnail png — see tiny.app.thumbnail (Linux: images only) */
   thumbnail(path: string, size?: number): Promise<TinyThumbnail>;
   secrets: TinySecrets;
+  oauth: TinyOAuth;
   /** the webview's cookie jar, HttpOnly included (backend only) */
   cookies: TinyCookies;
   /** Touch ID (or the account-password sheet); false covers cancel */

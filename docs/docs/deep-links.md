@@ -83,7 +83,7 @@ load();
 
 ### links are input {#untrusted}
 
-Any web page, email or other app can open a `myapp://` link, with whatever path and query it likes. Parse it with `new URL()`, accept only the actions you expect, and never pass its parts to a shell, a file path or a database query unchecked. Ask before doing anything destructive.
+Any web page, email or other app can open a `myapp://` link, with whatever path and query it likes. For signing in through a link, use [`app.oauth`](./oauth#redirect), which checks that the link belongs to the sign-in it started. Parse others with `new URL()`, accept only the actions you expect, and never pass its parts to a shell, a file path or a database query unchecked. Ask before doing anything destructive.
 
 In a [site wrapper](./site-wrappers#securing) these events reach the wrapped site's JavaScript too, like every event, so a deep link carrying a token or an opened file's path is visible to it.
 

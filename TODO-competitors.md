@@ -1,9 +1,10 @@
 # Competitors: what they have that we don't, with a plan for each
 
 Researched and written 2026-12-27, against v0.84.1. Built so
-far: 1a (the WebView2 message), 1b (the Windows setup), section 3 step 1
+far: 1a (the WebView2 message), 1b (the Windows setup), section 3 steps 1 and 2
 (`onError`), section 4 (typed `api.call`), section 5 step 1 (the CI docs page),
 section 2 up to step 5 (snapshot, `tinyjs mcp`, `tinyjs test`),
+[OAuth sign-in](#oauth-sign-in), `system.locale()` on Windows and Linux,
 and the three gaps under [smaller APIs](#gaps-in-calls-we-already-have).
 Facts about other projects come from their docs and repos in the last week of
 December 2026, so check them again before quoting them anywhere public.
@@ -23,11 +24,11 @@ Sizes used below:
 |---|---|---|---|
 | 1 | [Installers](#1-installers) | M | Windows is done, `.deb` is next |
 | 2 | [Testing and agent control](#2-testing-and-agent-control) | M | done, apart from real mouse and key input |
-| 3 | [Error reports](#3-error-reports) | S, then M | `onError` is done, crashes from last time are next |
+| 3 | [Error reports](#3-error-reports) | S, then M | done, tinyjs itself sends nothing |
 | 4 | [Typed `api.call`](#4-typed-apicall) | S | done |
-| 5 | [OAuth sign-in helper](#oauth-sign-in) | S | no launcher work |
+| 5 | [OAuth sign-in helper](#oauth-sign-in) | S | done |
 | 6 | [Building for other OSes](#5-building-for-other-oses) | M | the docs page and CI file are written, `--target` is next |
-| 7 | [Windows and Linux parity](#windows-and-linux-parity) | S to M each | locale first |
+| 7 | [Windows and Linux parity](#windows-and-linux-parity) | S to M each | locale is done, media keys are next |
 | 8 | [Terminals](#6-terminals-pty) | M | opens up a kind of app we can't do now |
 | 9 | [Small window and system calls](#smaller-apis) | S each | fill in as people ask |
 | 10 | [Plugins](#7-plugins) | S | a documented convention, no registry |
@@ -56,7 +57,7 @@ crates.io downloads for third-party Tauri plugins, roughly:
 | Sentry | 448k | no, see 3 |
 | MCP bridge | 378k | no, see 2 |
 | positioner | 231k | yes, `tray` position and `screens` |
-| oauth | 172k | no |
+| oauth | 172k | yes, `app.oauth` |
 | prevent-default | 156k | yes, `browserAccelerators` and `contextMenu` |
 | macOS 60 fps unlock | 150k | no |
 | macOS permissions | 109k | yes, `permissions` |
@@ -348,7 +349,7 @@ platform, for backend errors, page errors and panics. Electron has
 rejections. Page errors stay in the page unless the app forwards them. Windows
 doesn't log a runtime crash.
 
-### Step 1: `onError(info, app)`. Shipped in 0.85.0
+### Step 1: `onError(err, app)`. Shipped in 0.85.0
 
 ```js
 export function onError(err, app) {
@@ -366,32 +367,29 @@ export function onError(err, app) {
   stay in the page".
 - Wrapped sites: ignore errors from origins that aren't the app's own.
 
-### Step 2: crashes from last time. S
+### Step 2: crashes from last time. Done 2026-12-28
 
-A process that crashed can't report it. Write a small file at start and delete
-it on a clean exit. If it's there at the next start, call `onError` with
-`source: 'crash'` and the end of the log. A forced quit or a power cut looks
-the same, so call it "didn't close properly".
+`runtime/last-run.js`, on in built apps that export `onError`. The app keeps a file
+in its data folder while it runs, and the launcher deletes it on a deliberate way
+out. One left over is reported at the next start as `source: 'last-run'`, with the
+end of the log. When one process dies, the other writes that down, except on
+Windows, where the launcher goes with the backend. Without such a line it's only
+reported if the computer and the desktop session are still the same.
+`test/last-run/run.js` ends a real app every way there is.
 
-### Step 3: sending them. S
+### Step 3: sending them. Not now
 
-```json
-"errors": { "url": "https://example.com/errors", "ask": true }
-```
-
-Off unless set, and only to the developer's own URL. We host nothing. Save each
-report to disk first and send it at the next start, because a dying process
-can't finish a request. Replace the home folder in paths, since it often holds
-the user's name. With `"ask": true` the user is asked before anything is sent.
-
-Accepting a Sentry DSN here would save people a server. Sentry's envelope format
-is plain HTTP, so it doesn't need their SDK.
+Decided 2026-12-28: tinyjs sends no reports and collects nothing. An app can send
+its own from `onError`. This was the plan, if that changes: an `"errors"` URL in
+tinyjs.json, off unless set and always the developer's own, each report saved to
+disk and sent at the next start, the home folder taken out of paths, and an option
+to ask the user first.
 
 ### Step 4: native crashes. M
 
 A minidump on Windows through `SetUnhandledExceptionFilter`, the matching `.ips`
 from `~/Library/Logs/DiagnosticReports` on macOS, `coredumpctl` on Linux. Only
-after 1 to 3, and only if reports show we need it.
+if step 2's reports show we need it.
 
 **Readable stacks.** A TypeScript backend is bundled by esbuild with no source
 map, so line numbers point into the bundle. txiki has a `sourcemap.js` in its
@@ -574,7 +572,7 @@ order I'd take them in.
 
 | # | what | OS | note |
 |---|---|---|---|
-| 1 | `system.locale()` | Windows, Linux | small, and Windows has no fallback at all |
+| 1 | `system.locale()` | Windows, Linux | done |
 | 2 | media keys and now playing | Windows | one job, both use SystemMediaTransportControls |
 | 3 | `win.dragOut` | Linux | works on X11 and Wayland |
 | 4 | `pickColor` | Windows | try WebView2's `EyeDropper`, three open questions in TODO-windows.md |
@@ -674,24 +672,15 @@ The accent colour fits here as well: `controlAccentColor`, `UISettings`, and the
 
 ## OAuth sign-in
 
-Google refuses to sign people in from an embedded webview, so every app builds
-the same loopback flow by hand. All JavaScript, no launcher work.
+Done: `app.oauth` (`runtime/oauth.js`, [docs](docs/docs/oauth.md)), with
+`signIn`, `refresh` and `cancel`. PKCE and `state` always, back to a loopback port
+or to `myapp://`.
 
-```js
-const token = await app.oauth({
-  authorizeUrl, tokenUrl, clientId, scopes: ['email'],
-  redirect: 'loopback',            // or 'myapp://auth'
-});
-```
-
-1. Make the PKCE pair and `state`.
-2. Serve one request with `tjs.serve({ listenIp: '127.0.0.1', port: 0 })`. **The
-   default `listenIp` is `0.0.0.0`**, which would put it on the network.
-3. Open the system browser, check `state`, swap the code for a token, show a
-   "you can close this tab" page.
-4. Time out, and stop the server either way.
-
-Leave storing the token to `secrets`, and refreshing it to a small helper.
+- It listens with `tjs.listen`, not `tjs.serve`. `tjs.serve` lets two servers share
+  a port without an error, still answers after `close()`, and decodes the URL.
+- Not done: the device flow (type a code on another device), which GitHub offers to
+  apps that can't keep a secret, reading the endpoints from
+  `.well-known/openid-configuration`, and revoking tokens. Wait until someone asks.
 
 ## An encrypted cookie file
 

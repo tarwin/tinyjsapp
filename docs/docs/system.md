@@ -101,20 +101,27 @@ See [permissions](./permissions#names).
 ```js
 const loc = await tiny.system.locale();
 // { language: 'en-AU', languages: ['en-AU', 'en'], system: ['en-AU', 'fr-FR'],
-//   region: 'AU', timeZone: 'Australia/Melbourne' } | null
+//   region: 'AU', timeZone: 'Australia/Melbourne' }
 
 tiny.api.on('locale', (loc) => relabel(loc.language));   // the user changed it
 ```
 
-Read from the OS settings, not from environment variables like `LANG`.
-
-- `language` is the best match for what the app should show, and `languages` the user's preferences in order — limited to the languages the app itself declares.
-- `system` is the user's full list, whether or not the app speaks those languages. The two differ for an English-only app on a French Mac: `languages` is `['en']`, `system` starts with `'fr-FR'`.
-- `region` is the country code, or `null` if none is set; `timeZone` an IANA name.
+- `language` is the best match for what the app should show, and `languages` the user's preferences in order. macOS limits them to the languages the app itself declares.
+- `system` is the user's full list, whether or not the app speaks those languages. The two differ for an English-only app on a French Mac: `languages` is `['en']`, `system` starts with `'fr-FR'`. On Windows and Linux they're the same list.
+- `region` is the country code, or `null` if none is set. It's a setting of its own, so it can differ from the language's: `en-US` with region `DE` is an English-speaking user in Germany.
+- `timeZone` is an IANA name, on Windows too.
 
 A page often doesn't need this: `navigator.language`, `Intl` and the window's `languagechange` event work in the webview. It's for the backend, which has no `Intl`, and for when you want the user's own list rather than the app's.
 
-macOS only for now: Windows and Linux answer `null`, and `capabilities().locale` is `false` there.
+Where it comes from:
+
+| | languages | region | changes while the app runs |
+|---|---|---|---|
+| **macOS** | System Settings | System Settings | region and time zone. Count on a new language only after the app starts again |
+| **Windows** | the list in Settings, under **Language & region** | **Country or region**, on the same page | language, region and time zone |
+| **Linux** | `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG`, which the desktop sets from its settings | the country in `LC_ALL`, `LC_TIME` or `LANG` | the time zone. A new language or region counts from the next login |
+
+A Windows user can switch off daylight saving time. `timeZone` is then a fixed one, such as `Etc/GMT+8`. The sign is the other way round in these names, so that's 8 hours *behind* UTC.
 
 ## backend hooks {#hooks}
 
@@ -138,4 +145,4 @@ export function onLocale(info, app) {
 | `'wake'` | `null` | it woke up |
 | `'screens'` | `null` | a screen was connected, removed or rearranged — read the new list with `app.screens()` (see [window](./window)) |
 
-`onLocale` fires on macOS only.
+On Linux, `onLocale` hears only a new time zone (see [language and region](#locale)).

@@ -8,6 +8,40 @@ Tick a box only after seeing it with your own eyes on that OS — a
 fire-and-forget wire op that reaches a shell which ignores it looks exactly
 like one that was never implemented.
 
+## Sign-in with OAuth (`app.oauth`, 2026-12-28)
+
+`test/oauth/check.js` (headless, in CI) covers the protocol against a pretend
+service. `test/oauth/run.js` builds an app and signs in through the real browser:
+from the backend, from a page, and back through a link.
+
+- [x] macOS 27.2, Windows 11 ARM64 (x64 build, Edge), Ubuntu 24.04 arm64 (Xvfb,
+  Firefox): all of it.
+- [x] Linux: `myapp://` links opened by `xdg-open`, with GNOME and without. Outside
+  the big desktops they never worked, because we quoted the path in `Exec`.
+- [ ] **The real services.** Google, GitHub, Microsoft and Spotify, each with the
+  settings from docs/docs/oauth.md, `refresh` included. The settings come from
+  their docs, nobody has signed in with them yet. For Google, find out whether a
+  desktop client needs its secret.
+- [ ] Safari, and Chrome on Linux.
+
+## The app didn't close properly last time (2026-12-28)
+
+`test/last-run/check.js` (headless, in CI) covers what counts and which part of the
+log goes with it. `test/last-run/run.js` builds an app and ends it every way.
+
+- [x] macOS 27.2: quit, Dock Quit, SIGTERM, SIGINT and SIGHUP aren't reported. A
+  killed or crashed launcher, a killed backend, both, and `tjs.exit()` are.
+- [x] Windows 11 ARM64 (x64 build), with and without a main window: the same, and
+  closing the window isn't reported.
+- [x] Ubuntu 24.04 arm64 (Xvfb), with and without a main window: the same.
+- [x] Restarting Windows and Ubuntu with the app open: not reported. On Ubuntu, nor
+  when the display goes first, or right after SIGTERM.
+- [x] An app that updates itself and starts again: not reported, on all three
+  (`test/app-files/run.js --old`, `test/signed-updates/check.py`).
+- [ ] macOS: a real logout and a restart with the app open.
+- [ ] Linux: logging out of a real GNOME and KDE session, Wayland and X11.
+- [ ] Windows: logging out without restarting.
+
 ## Built apps run from `app-files/` and unpack nothing (#135, 2026-12-28)
 
 `test/unpacked/check.js` (headless, in CI) covers the build, the loader and what
@@ -4165,19 +4199,24 @@ here could reach.
       gesture-driven retry before anyone builds on it — and note the full
       hands-free loop isn't portable regardless, since `macos.ai` is macOS-only.
 
-## `tiny.system.locale()` — read, but never seen change
+## `tiny.system.locale()`
 
-Added 2026-07-27. Reading it is verified on macOS: `{ language: 'en-US',
-languages: ['en-US'], system: ['en-US'], region: 'US', timeZone:
-'America/Los_Angeles' }`, matching `defaults read -g AppleLanguages`.
+Reading it is verified on macOS since 2026-07-27, and on Windows and Linux since
+2026-12-28 with `test/control/app/test/locale.test.js`, which compares it with the
+page's `Intl`.
 
-- [ ] **The `locale` event.** An observer on
-      `NSCurrentLocaleDidChangeNotification` is wired and has NEVER fired —
-      changing the system language is the only way to trigger it, and that's a
-      System Settings trip plus, on macOS, usually a logout. Check that the
-      deck's row updates without a reload, and that the page's own
-      `languagechange` fires alongside it (the handler is there; whether
-      WebKit fires it in a WKWebView is equally unverified).
+- [x] Windows 11: the `locale` event for a new language list, region and time zone,
+      and for daylight saving time switched off.
+- [x] Ubuntu 24.04: the event for a new time zone. Several `LANGUAGE`, `LC_TIME`,
+      `TZ` and `@latin` values.
+- [ ] Linux: a language picked in the settings of GNOME and KDE, after logging in
+      again.
+- [ ] **The `locale` event on macOS.** Observers on
+      `NSCurrentLocaleDidChangeNotification` and, since 2026-12-28,
+      `NSSystemTimeZoneDidChangeNotification` are wired and have NEVER fired.
+      Change the region, the time zone and the language in System Settings. The
+      docs say that a new language counts from the app's next start: check that,
+      and whether the page's own `languagechange` fires.
 - [ ] **`languages` vs `system` actually differing.** They're identical on this
       machine, so the branch that says "differs" has never rendered. Set the
       system to a language the deck doesn't declare and they should split —
@@ -4313,7 +4352,7 @@ exactly the kind of claim that deserves a run:
       on `tiny.macos.*` and each rejects with the guard message
       ("tiny.macos.X is macOS-only (this is linux) — guard with
       tiny.system.isMacOS()"); `system.wifi` resolves `null`;
-      `system.locale()` resolves `null` with `capabilities().locale` false —
+      `system.locale()` resolved `null` then (it works since 2026-12-28) —
       the table matches reality, no under-claim found.
 - [x] **`app.thumbnail` after the representation change** — macOS is measured
       (folders, `.app` bundles, `.css`, `.wasm` and executables all render now;

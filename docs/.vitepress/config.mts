@@ -57,6 +57,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
       { text: 'store', link: '/docs/store' },
       { text: 'files', link: '/docs/files' },
       { text: 'secrets & auth', link: '/docs/secrets' },
+      { text: 'sign-in (OAuth)', link: '/docs/oauth' },
       { text: 'permissions', link: '/docs/permissions' },
       { text: 'audio filters', link: '/docs/audio' },
       { text: 'sound effects', link: '/docs/sampler' },

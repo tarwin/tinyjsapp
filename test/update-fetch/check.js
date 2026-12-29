@@ -72,6 +72,7 @@ await tjs.makeDir(inst + '/runtime');
 await tjs.writeFile(inst + '/runtime/update-signing.js', await tjs.readFile(root + 'runtime/update-signing.js'));
 await tjs.writeFile(inst + '/runtime/unpacked.js', await tjs.readFile(root + 'runtime/unpacked.js'));
 await tjs.writeFile(inst + '/runtime/zip-names.js', await tjs.readFile(root + 'runtime/zip-names.js'));
+await tjs.writeFile(inst + '/runtime/last-run.js', await tjs.readFile(root + 'runtime/last-run.js'));
 await tjs.writeFile(inst + '/runtime/win-installer.js', await tjs.readFile(root + 'runtime/win-installer.js'));
 await tjs.writeFile(inst + '/VERSION', enc.encode('v0.0.1\n'));
 const emptyBin = await tjs.makeTempDir(tjs.tmpDir + '/tinyjs-nocurl-XXXXXX');

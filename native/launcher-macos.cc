@@ -272,7 +272,8 @@
 //                         HOTKEYUP <id>              ...and was let go
 //                         AUDIOTAP <b64>\t<sr>\t<ch>\t<frames>\t<t>
 //                                                    a tap PCM chunk
-//                         SYSLOCALE <json>           language/region changed.
+//                         SYSLOCALE <json>           language/region/time zone
+//                                                    changed.
 //                         GET locale                 -> { language, languages,
 //                         system, region, timeZone }.
 //                         SYS theme dark|light /
@@ -610,6 +611,53 @@ static void request_quit(const char *reason, bool later) {
   if (g_quit_pending) return;   // one ask at a time; its answer settles both
   g_quit_pending = true;
   sock_write_line("QUITQ " + std::to_string(++g_quit_qid) + " " + reason);
+}
+
+// `RUNFILE <path>` (runtime/last-run.js): a file the backend made for this run,
+// deleted here on every deliberate way out. Still there at the next start, the
+// app didn't close properly. The backend going away isn't deliberate: that gets
+// a line in the file.
+static std::atomic<const char *> g_run_file{nullptr}; // read by run_signal
+static std::atomic<bool> g_backend_lost{false};
+
+static void run_ended() {
+  const char *path = g_run_file.exchange(nullptr); // quitting can come here twice
+  if (!path)
+    return;
+  if (!g_backend_lost) {
+    unlink(path);
+    return;
+  }
+  static const char note[] = "\n{\"reason\":\"the backend ended unexpectedly\"}";
+  int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC); // gone: onError knows already
+  if (fd < 0)
+    return;
+  (void)!write(fd, note, sizeof(note) - 1);
+  close(fd);
+}
+
+static void run_signal(int sig) { // SA_RESETHAND: the second one ends us
+  if (const char *path = g_run_file)
+    unlink(path);
+  raise(sig);
+}
+
+static void run_file(const std::string &path) {
+  if (g_run_file || path.empty())
+    return;
+  g_run_file = strdup(path.c_str());
+  // -[NSApp terminate:] exits without coming back from [NSApp run].
+  [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSApplicationWillTerminateNotification
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification *) { run_ended(); }];
+  struct sigaction sa = {}, old = {};
+  sa.sa_handler = run_signal;
+  sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+  for (int sig : {SIGTERM, SIGINT, SIGHUP})
+    if (sigaction(sig, nullptr, &old) == 0 && old.sa_handler == SIG_DFL)
+      sigaction(sig, &sa, nullptr);
 }
 
 static void do_terminate(webview_t, void *) {
@@ -2621,6 +2669,7 @@ static std::string locale_json() {
     NSArray *raw = [[NSUserDefaults standardUserDefaults]
         stringArrayForKey:@"AppleLanguages"] ?: pref;
     NSLocale *cur = [NSLocale currentLocale];
+    [NSTimeZone resetSystemTimeZone]; // cached until told otherwise
     auto list = [](NSArray *a) {
       std::string out = "[";
       bool first = true;
@@ -2655,6 +2704,13 @@ static void install_system_observers() {
                 dispatch_async(dispatch_get_main_queue(), ^{
                   sock_write_line("SYSLOCALE " + locale_json());
                 });
+              }];
+  [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSSystemTimeZoneDidChangeNotification
+                  object:nil
+                   queue:[NSOperationQueue mainQueue]
+              usingBlock:^(NSNotification *) {
+                sock_write_line("SYSLOCALE " + locale_json());
               }];
   [[NSDistributedNotificationCenter defaultCenter]
       addObserverForName:@"AppleInterfaceThemeChangedNotification"
@@ -10412,6 +10468,8 @@ static void sock_read_loop() {
         if (sp == std::string::npos) continue;
         launcher_dispatch(g_w, do_navr,
                          new NavrReq{line.substr(5, sp - 5), line.substr(sp + 1)});
+      } else if (line.rfind("RUNFILE ", 0) == 0) {
+        run_file(wire_unescape(line.substr(8)));
       } else if (line == "QUITHOOK 1" || line == "QUITHOOK 0") {
         g_quit_hook = line.back() == '1';
       } else if (line == "NAVHOOK 1" || line == "NAVHOOK 0") {
@@ -11010,6 +11068,7 @@ static void sock_read_loop() {
     }
   }
   // Backend exited or closed the socket: close the window.
+  g_backend_lost = true;
   launcher_dispatch(g_w, do_terminate, nullptr);
 }
 
@@ -11864,6 +11923,7 @@ int main(int argc, char *argv[]) {
   std::thread(sock_read_loop).detach();
 
   [NSApp run];
+  run_ended();
   if (g_w) webview_destroy(g_w);
   remove_sock_dir();
   // The socket thread may still be blocked in read; exit hard.

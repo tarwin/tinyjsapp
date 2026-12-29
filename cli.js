@@ -1526,6 +1526,8 @@ async function generateBuild(cfg, dev = false) {
   await tjs.writeFile(B + '/unpacked.js', await tjs.readFile(TOOL_DIR + 'runtime/unpacked.js'));
   if (IS_WIN) await tjs.writeFile(B + '/zip-names.js', await tjs.readFile(TOOL_DIR + 'runtime/zip-names.js'));
   await tjs.writeFile(B + '/log.js', await tjs.readFile(TOOL_DIR + 'runtime/log.js'));
+  await tjs.writeFile(B + '/last-run.js', await tjs.readFile(TOOL_DIR + 'runtime/last-run.js'));
+  await tjs.writeFile(B + '/oauth.js', await tjs.readFile(TOOL_DIR + 'runtime/oauth.js'));
   await tjs.writeFile(B + '/update-signing.js', await tjs.readFile(TOOL_DIR + 'runtime/update-signing.js'));
 
   // Backend: TypeScript (or any entry, with npm packages) bundles via esbuild;
@@ -1744,7 +1746,7 @@ const app = await createApp({
   rememberWindows: ${JSON.stringify(cfg.rememberWindows ?? false)},
   embedHosts: ${JSON.stringify(cfg.embedHosts ?? null)},
   pageOrigin: ${JSON.stringify(cfg.pageOrigin ?? 'file')},
-  portable: ${JSON.stringify(cfg.portable ?? false)},${logFile ? '\n  logWrite: LOG.write,' : ''}${dev ? '\n  control,' : ''}
+  portable: ${JSON.stringify(cfg.portable ?? false)},${logFile ? '\n  logWrite: LOG.write,\n  logPath: LOG.path,' : ''}${dev ? '\n  control,' : ''}
 });
 if (appMod.init) appMod.init(app);
 ${dev ? `await control.start(app, appMod.api).catch((e) => console.error('tinyjs: tinyjs mcp and tests can\\'t connect:', e));\n` : ''}`;

@@ -18,6 +18,8 @@
 
 import { bundlePath, checkForUpdate, installUpdate, macArch, macProcessArch, relaunch, RELAUNCH_FLAG, winArch } from './update.js';
 import { removeUnpacked, tidyHome } from './unpacked.js';
+import { startRun } from './last-run.js';
+import { createOAuth } from './oauth.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -768,10 +770,6 @@ async function systemCapabilities(query, aiStatus) {
     // over D-Bus (which the launcher already speaks) has ssid/bssid. Route
     // and caveats in TODO-linux.md.
     wifi: false,
-    // No locale reader in this launcher yet. g_get_language_names() is the
-    // route (LANG/LC_ALL with the fallback chain the OS itself uses) — see
-    // TODO-linux.md.
-    locale: false,
     authenticate: false,
     // app.badge / app.progress ride the Unity LauncherEntry DBus protocol,
     // which KDE Plasma, Ubuntu Dock and Dash-to-Dock implement but vanilla
@@ -850,10 +848,6 @@ async function systemCapabilities(query, aiStatus) {
     // MEDIAKEY line, so onMediaKey could never fire. The keys themselves want
     // the same SystemMediaTransportControls nowPlaying does — one job, not two.
     mediaKeys: false,
-    // Same: no locale arm in launcher-win.cc. GetUserPreferredUILanguages is
-    // the route — and the one platform where an app CAN'T fall back to LANG,
-    // since Windows has no such variable. See TODO-windows.md.
-    locale: false,
     // The launcher answers null for a wifi query unconditionally, so claiming
     // it (by omission, under the "absent = true" rule) was another instance of
     // the same over-claim nowPlaying had. NOT macOS-only in principle, which
@@ -941,7 +935,7 @@ function dbg(dir, line) {
 // redacted too. Only the built-in channels are known here: an app's own
 // method that ships a token is its business.
 const quietIds = new Set();
-const QUIET_CALL = /\\?"method\\?"\s*:\s*\\?"(secrets|clip|fetch)\./;
+const QUIET_CALL = /\\?"method\\?"\s*:\s*\\?"(secrets|clip|fetch|oauth)\./;
 function redact(line) {
   const sp = line.indexOf(' ');
   const op = sp < 0 ? line : line.slice(0, sp);
@@ -953,6 +947,7 @@ function redact(line) {
     case 'SECRET': case 'COOKIES': case 'FGRANT': case 'FUPGRADE': quietIds.add(id); return hide();
     case 'GET': if (/ clipboard$/.test(line)) quietIds.add(id); return line;
     case 'CALL': if (!QUIET_CALL.test(rest)) return line; quietIds.add(id); return hide();
+    case 'OPENURL': return /[?&#](code|\w*token)=/.test(rest) ? op + ' [redacted]' : line;
     case 'GOT': case 'RET': return quietIds.delete(id) ? hide() : line;
     default: return line;
   }
@@ -1902,7 +1897,7 @@ function withDeclaredSize(saved, declared) {
 }
 export const __screensForTest = { screenAtIn, screenForIn, matchScreenIn, layoutKey, placementFor, screenSnapshot, withDeclaredSize };
 
-export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onHotkeyRelease, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onSecondLaunch, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, onError, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null, logWrite = null, control = null }) {
+export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', size = '960x640', version = '0.0.0', tinyjsVersion = 'dev', id = null, launcherPath, api = {}, onMenu, onTray, onHotkey, onHotkeyRelease, onContextMenu, onSystem, onOpenUrl, onOpenFiles, onSecondLaunch, onNotificationClick, onNotificationAction, onMediaKey, onWindowClosed, onWindowState, onClipboardChange, onUpdateAvailable, onAudioTap, onLocale, onNavigate, onDownload, onWindowOpen, onBeforeQuit, onQuit, onError, chrome = null, update = null, activation = null, mainWindow = true, readAccess = null, audioTap = null, windowPlacement = null, contextMenu = true, browserAccelerators = false, debug = false, about = null, userAgent = null, urlScheme = null, fileExtensions = null, openFolders = false, permissions = null, offscreenRescue = null, downloads = null, popups = null, apiAccess = null, inject = null, resourcesPath = null, executablesPath = null, rememberWindows = false, embedHosts = null, pageOrigin = 'file', portable = false, isDev = null, logWrite = null, logPath = null, control = null }) {
   if (typeof mainWindow !== 'boolean') throw new Error('mainWindow must be a boolean');
   if (pageOrigin !== 'file' && pageOrigin !== 'app') throw new Error('pageOrigin must be "file" or "app"');
   if (!mainWindow && url) throw new Error('`url` needs a main window to load into — drop mainWindow: false');
@@ -2819,6 +2814,12 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     }
   }
 
+  const oauth = createOAuth({
+    title, openUrl: (target) => app.shell.open(target),
+    schemes: urlScheme ? [].concat(urlScheme) : [],
+    noLinks: !built || (!IS_WIN && !IS_LINUX && !macAppAttach) ? 'only open a built app'
+      : (IS_WIN || IS_LINUX) && portableDir ? "don't open a portable copy" : null,
+  });
   const app = {
     push,
     // tjs.spawn, minus the console window on Windows: console tools spawned
@@ -3330,6 +3331,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         return true;
       },
     },
+    // Sign in with OAuth 2.0 in the user's browser (oauth.js). Tokens go to
+    // the caller and aren't stored.
+    oauth: { signIn: oauth.signIn, refresh: oauth.refresh, cancel: oauth.cancel },
     // The webview's own cookie jar (#46) — the one every window and a wrapped
     // site share, HttpOnly cookies included (document.cookie can't see
     // those). Backend only, on purpose: a page that could read the jar could
@@ -3448,11 +3452,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       //
       // A page can already read navigator.language and use Intl; this is for
       // the BACKEND, which has neither (txiki has no Intl at all) and where
-      // reading LANG would be wrong — Windows has no such variable, and an
-      // inherited one describes the parent process, not the user.
-      // Cached from the last SYSLOCALE (null where the launcher has no
-      // locale reader yet: Windows, Linux).
-      locale: async () => lastLocale ?? query('locale'),
+      // reading LANG would be wrong — Windows has no such variable, and on
+      // macOS an inherited one describes the parent process, not the user. On
+      // Linux the variables are the setting, and the launcher reads them.
+      locale: async () => query('locale'),
     },
     // macOS-only: concepts the other OSes don't have at all, so they live in
     // their own namespace instead of pretending to be portable. Same shape
@@ -4587,8 +4590,6 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       return query(win === 'main' ? 'mouse' : 'mouse:' + win);
     },
     'theme.get': async () => app.theme.get(),
-    // Cached from the last SYSLOCALE, so a page that just wants "what is it
-    // now" doesn't pay a round trip; null until the first change.
     'system.locale': async () => app.system.locale(),
     'app.info': async () => app.info(),
     'system.info': async () => app.system.info(),
@@ -4688,6 +4689,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     'secrets.get': async ({ key }) => app.secrets.get(key),
     'secrets.set': async ({ key, value }) => app.secrets.set(key, value),
     'secrets.delete': async ({ key }) => app.secrets.delete(key),
+    'oauth.signIn': async (opts) => app.oauth.signIn(opts),
+    'oauth.refresh': async ({ options, refreshToken }) => app.oauth.refresh(options, refreshToken),
+    'oauth.cancel': async () => app.oauth.cancel(),
     'app.authenticate': async ({ reason }) => app.authenticate(reason),
     'macos.applescript': async ({ source }) => (macosOnly('applescript'), app.macos.applescript(source)),
     'macos.recorder.start': async (opts) => (macosOnly('recorder.start'), app.macos.recorder.start(opts)),
@@ -4730,7 +4734,6 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     return { gated: true, denied: g ? names.filter((m) => !g(m)).sort() : [] };
   };
   let lastTheme = null; // { dark } once the launcher reports it (at startup)
-  let lastLocale = null;   // last SYSLOCALE payload
   // tiny.theme.get() on the backend: { dark } | null. Changes still arrive
   // through the onSystem('theme', 'dark'|'light') export.
   app.theme = { get: async () => lastTheme };
@@ -4831,7 +4834,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
 
   // ── onError(err, app) ─────────────────────────────────────────────────────
   // Page errors come in through 'app.error', a dead page through NAV crash,
-  // the backend's own from fire() above and the traps below.
+  // the backend's own from fire() above and the traps below, a run that ended
+  // badly from last-run.js.
+  let run = null, over = false;
   function cut(v, max) { return v == null ? '' : String(v).slice(0, max); }
   function backendError(e, fatal = false) {
     const err = e !== null && typeof e === 'object';
@@ -4843,7 +4848,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
   async function tellOnError(info) {
     if (!onError) return;
     try {
-      await onError({ fatal: false, ...info, time: Date.now() }, app);
+      await onError({ fatal: false, lastRun: null, ...info, time: Date.now() }, app);
     } catch (e) {
       console.error('tinyjs onError handler failed:', e);
     }
@@ -4866,6 +4871,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     const die = (e) => {
       console.error('Uncaught', e);
       Promise.race([tellOnError(backendError(e, true)), new Promise((r) => realTimeout(r, 2000))])
+        .then(() => run?.forget())   // onError has heard about this one
         .then(() => { killCurls(); tjs.exit(1); });
     };
     const realTimeout = globalThis.setTimeout;
@@ -4938,7 +4944,6 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
           let info = null;
           try { info = JSON.parse(line.slice(10)); } catch {}
           if (info) {
-            lastLocale = info;
             push('locale', info);
             fire('onLocale', onLocale, info, app);
           }
@@ -5052,8 +5057,10 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         } else if (line.startsWith('OPENURL ')) {
           // Deep link (custom URL scheme; packaged .app only).
           const url = line.slice(8);
-          push('open-url', { url });
-          fire('onOpenUrl', onOpenUrl, url, app);
+          if (!oauth.takesUrl(url)) {
+            push('open-url', { url });
+            fire('onOpenUrl', onOpenUrl, url, app);
+          }
         } else if (line.startsWith('OPENFILES ')) {
           // "Open With" / Dock drop / file association (packaged .app only).
           try {
@@ -5174,6 +5181,8 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
       })
     : eofDone;
   app.done = ended.then(async (st) => {
+    over = true;
+    await run?.ended(proc ? st : null);
     if (onQuit) {
       let timer;
       await Promise.race([
@@ -5361,6 +5370,7 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
                 }
               }
               if (show) app.show();
+              if (msg.url && oauth.takesUrl(msg.url)) continue;
               if (msg.url) {
                 push('open-url', { url: msg.url });
                 fire('onOpenUrl', onOpenUrl, msg.url, app);
@@ -5391,7 +5401,9 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
         const desktopEsc = (s) => String(s ?? '').replace(/[\r\n]/g, ' ');
         // Exec quoting (\ " $ ` get a backslash), then the key-file layer
         // doubles every backslash — single-escaped, GLib rejects the value.
-        const execQuote = (s) => '"' + String(s ?? '').replace(/[\r\n]/g, '').replace(/[\\"$`]/g, (c) => (c === '\\' ? '\\\\\\\\' : '\\\\' + c)).replace(/%/g, '%%') + '"';
+        // A plain path stays bare: outside GNOME, KDE and the like (i3, sway)
+        // xdg-open doesn't unquote, so no link would open the app.
+        const execQuote = (s) => /^[\w./:@+,-]+$/.test(s) ? s : '"' + String(s ?? '').replace(/[\r\n]/g, '').replace(/[\\"$`]/g, (c) => (c === '\\' ? '\\\\\\\\' : '\\\\' + c)).replace(/%/g, '%%') + '"';
         const xmlEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
         const openCmd = `${execQuote(exeDir + 'launcher')} --open ${execQuote(instPipe)} ${execQuote(tjs.exePath)} %u`;
         let iconLine = '';
@@ -5503,6 +5515,23 @@ export async function createApp({ html, htmlPath, url = null, title = 'tinyjs', 
     offerPaths(cliPaths);
     push('open-files', { paths: cliPaths });
     fire('onOpenFiles', onOpenFiles, cliPaths, app);
+  }
+
+  // Tell onError about a run that didn't end properly (last-run.js). Built apps
+  // only, since dev gets restarted and Ctrl-C'd all day. After the hand-off
+  // above, or a second launch would take the running app for a crashed one.
+  if (onError && built && id) {
+    run = await startRun({ dir: appDataDir(id), version, log: logPath });
+    if (over) await run?.forget();   // closed again already
+    else if (run) send('RUNFILE ' + esc(run.file));
+    if (run?.last) {
+      const { version: was, started, reason, log } = run.last;
+      const message = "the app didn't close properly last time" + (reason ? ': ' + reason : '');
+      console.error('tinyjs: ' + message);
+      // Once init(app) has run: the hook may need what that sets up
+      setTimeout(() => tellOnError({ source: 'last-run', window: null, name: '', message, stack: '',
+        url: null, line: null, column: null, lastRun: { version: was, started, log } }), 0);
+    }
   }
 
   // What this app's older versions unpacked into ~/.tjs (unpacked.js). Later, so

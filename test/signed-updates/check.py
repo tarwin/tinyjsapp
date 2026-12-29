@@ -183,10 +183,13 @@ with tempfile.TemporaryDirectory(prefix='tinyjs-signed-updates-') as scratch:
     src.joinpath('main.js').write_text('''
 const report = REPORT;
 const write = x => tjs.writeFile(report, new TextEncoder().encode(JSON.stringify(x)));
+const heard = [];
+export const onError = err => heard.push(err.message);
 export async function init(app) {
   try {
     if (app.info.version === '2.0.0') {
-      await write({ installed: app.info.version });
+      await new Promise(r => setTimeout(r, 500));
+      await write({ installed: app.info.version, heard });
       app.quit(); return;
     }
     const checked = await app.update.check();
@@ -253,7 +256,7 @@ export async function init(app) {
         assert hashlib.sha256(exe.read_bytes()).digest() == before
         (hosted / 'manifest.json').write_text(valid_envelope)
         result = launch('valid')
-        assert result == {'installed': '2.0.0'}, result
+        assert result == {'installed': '2.0.0', 'heard': []}, result  # an update isn't a crash
         assert hashlib.sha256(exe.read_bytes()).digest() != before
         assert not Path(str(bundle) + '.update-backup').exists()
         print('PASS actual signed publish -> baked-pin app.check/install -> verified bundle swap -> relaunched 2.0.0')
@@ -266,7 +269,7 @@ export async function init(app) {
         assert 'expected update' in result.get('error', ''), result
         assert hashlib.sha256(exe.read_bytes()).digest() == before
         result = launch('legacy')
-        assert result == {'installed': '2.0.0'}, result
+        assert result == {'installed': '2.0.0', 'heard': []}, result
         print('PASS keyless packaged app updates from the same signed manifest; signed-only hides it')
     finally:
         server.shutdown()

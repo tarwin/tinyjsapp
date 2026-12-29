@@ -15,7 +15,8 @@ Works on ALL THREE: the whole bridge (api calls, push events, `tiny.fetch`
 streaming), dev/hot-reload, Vite `devUrl`, multi-window with per-window
 bridge, menu bar in every window (+ per-window menus, accelerators — ⌘ maps
 to Ctrl off macOS), native dialogs, custom context menus, clipboard
-(read/write/watch), global hotkeys, `shell.open/reveal/trash`, `secrets`,
+(read/write/watch), global hotkeys, `shell.open/reveal/trash`, `secrets`, `oauth`,
+`system.locale`,
 `store`, `power.preventSleep`, theme + sleep/wake events, `screens`,
 `printToPDF` (macOS: one tall page; win/linux paginate), window ops (incl. levels, clickThrough, frameless/transparent
 chrome, `data-tiny-drag`, `onState`, `ensureOnScreen`, `minSize`, zoom),
@@ -108,12 +109,10 @@ From a page, `tiny.capabilities.can(path)` asks per call and folds in the
 ## Not supported (feature-detect; they fail cleanly)
 
 - **Windows**: `proxyURL`, `recorder`, `pickColor`, `nowPlaying`/media keys,
-  `share`, `setAllSpaces`, `wifi`, `spotlight`, `system.locale`,
-  `tiny.macos.*` (rejects).
+  `share`, `setAllSpaces`, `wifi`, `spotlight`, `tiny.macos.*` (rejects).
 - **Linux**: `recorder`, `ocr`, `share`, `wifi`, notification reply fields, `selectedText`/
   `otherWindows`/`moveWindow`/`frontmostApp`, `authenticate` (false),
-  `system.locale`, `setAllSpaces` (maps to sticky windows), `tiny.macos.*`
-  (rejects).
+  `setAllSpaces` (maps to sticky windows), `tiny.macos.*` (rejects).
 - **macOS has everything** except: nothing — it's the reference platform.
   (`capabilities().ai` is a BUILD fact: needs a launcher compiled against
   FoundationModels + macOS 26 + Apple Intelligence ON.)

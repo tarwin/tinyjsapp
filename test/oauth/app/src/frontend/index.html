@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>Sign-in test</title><p id="out">Signing in…</p>
+<script>
+  tiny.api.on('open-url', (d) => tiny.api.call('say', { page: d.url }));
+  tiny.api.on('sign-in-page', async (options) => {
+    let r;
+    try { r = { ok: await tiny.app.oauth.signIn(options) }; } catch (e) { r = { error: String(e) }; }
+    out.textContent = JSON.stringify(r);
+    tiny.api.call('say', { result: r });
+  });
+</script>

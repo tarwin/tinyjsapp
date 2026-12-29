@@ -29,6 +29,7 @@ const cases = [
   ['wrapper', 'notify', A, true],
   ['wrapper', 'shell.open', A, true],
   ['wrapper', 'fetch', A, false],
+  ['wrapper', 'oauth.signIn', A, false],
   ['wrapper', 'saveDraft', A, false],              // the app's own api: off
   [{ preset: 'wrapper', enable: ['saveDraft'] }, 'saveDraft', A, true],
   ['wrapperz', 'notify', A, false],                // unknown preset fails closed

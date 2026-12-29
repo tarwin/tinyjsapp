@@ -510,6 +510,18 @@ await tiny.app.secrets.delete(key);      // never tiny.store. get -> string|null
 // dev gotcha: macOS files the ACL against the BINARY — a secret saved by
 // `tinyjs dev` prompts once when the built app first reads it. Windows caps
 // a value at 2560 UTF-8 bytes (rejects up front, named).
+const t = await app.oauth.signIn({ authorizeUrl, tokenUrl, clientId,   // OAuth 2.0
+  scopes: ['email'], redirect, clientSecret, params });  // + PKCE, in the user's
+// BROWSER (never sign in to Google etc. in a window: they refuse webviews).
+// -> { accessToken, refreshToken, expiresAt, idToken, scope, tokenType, raw }.
+// Nothing is stored: keep refreshToken in secrets, and save it again after
+// every app.oauth.refresh(opts, refreshToken) — services rotate it.
+// redirect: 'http://127.0.0.1' (default, free port; path/fixed port allowed),
+// 'http://localhost' (Microsoft), or 'myapp://x' (built, non-portable apps with
+// urlScheme only). Rejects with e.code: access_denied, cancelled, timeout (a
+// closed tab too), network, port, invalid_grant (sign in again). A new signIn
+// cancels the pending one. Same on the page as tiny.app.oauth (string errors).
+// Settings for Google/GitHub/Microsoft/Spotify: https://tinyjs.app/docs/oauth.md
 await tiny.app.authenticate(reason);  // Touch ID / Windows Hello -> true|false;
 // false covers cancel AND unavailable; Linux always false (no identity check
 // exists) — gate on it and the gate fails closed.
@@ -554,8 +566,9 @@ await tiny.system.promptMissing(ids?, { title, ok, cancel });
 await tiny.system.locale();  // { language, languages, system, region, timeZone }
 // Pages rarely need it (navigator.language/Intl work); the BACKEND does —
 // txiki has no Intl and LANG is wrong/absent. languages = filtered to bundle
-// localizations, system = raw user preference (differ for an English-only
-// app on a French Mac). macOS only; 'locale' page event on change.
+// localizations on macOS, system = raw user preference (differ for an
+// English-only app on a French Mac). 'locale' page event / onLocale hook on
+// change; on Linux only for the time zone, a new language needs a new login.
 await tiny.system.battery(); await tiny.system.wifi();  // mac (wifi: ssid→'location' perm,
                                 // declared in permissions + request('location'))
 await tiny.system.idleTime();   // seconds since last input (linux: GNOME)
@@ -729,8 +742,11 @@ Backend exports the scaffold wires: `api`, `init(app)`, `onMenu`, `onTray`
 (id `null` = bare icon click), `onContextMenu`, `onHotkey`, `onHotkeyRelease`,
 `onSecondLaunch({ args, cwd })` (win/linux: started again while open; return
 false = stay in the background), `onError(err)` (uncaught page/backend errors +
-page crashes: { source: 'page'|'crash'|'backend', fatal, window, name, message,
-stack, url, line, column, time }; fatal = app ends after it, ≤2s), `onWindowState`,
+page crashes: { source: 'page'|'crash'|'backend'|'last-run', fatal, window, name,
+message, stack, url, line, column, time, lastRun }; fatal = app ends after it, ≤2s;
+'last-run' = built app only, at start: it didn't close properly last time (crash or
+force quit), lastRun = { version, started, log: end of "logFile" }; end the app with
+`app.quit()`, a bare `tjs.exit()` counts as a crash), `onWindowState`,
 `onWindowClosed`, `onOpenUrl`, `onOpenFiles`, `onMediaKey`,
 `onNotificationClick`, `onNotificationAction`, `onUpdateAvailable`,
 `onClipboardChange`, `onLocale`, `onAudioTap`, `onNavigate`, `onDownload`,

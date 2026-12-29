@@ -55,6 +55,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <cstring>
 #include <cstdio>
@@ -69,6 +70,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <fstream>
 #include <functional>
 
 #include "tiny_client.h"  // TINY_CLIENT_JS, generated from runtime/tiny.js
@@ -4201,6 +4203,68 @@ static std::string battery_json() {
 
 static std::string idle_json();  // fwd (D-Bus)
 
+// "de_AT.UTF-8" -> "de-AT", "sr_RS@latin" -> "sr-Latn-RS", "C" -> "".
+static std::string bcp47(std::string s) {
+  std::string mod;
+  size_t i = s.find('@');
+  if (i != std::string::npos) { mod = s.substr(i + 1); s.resize(i); }
+  if ((i = s.find('.')) != std::string::npos) s.resize(i);
+  if (s.empty() || s == "C" || s == "POSIX") return "";
+  for (char& c : s) if (c == '_') c = '-';
+  const char* script = mod == "latin" ? "-Latn" : mod == "cyrillic" ? "-Cyrl"
+                     : mod == "devanagari" ? "-Deva" : nullptr;
+  if (script) s.insert(std::min(s.find('-'), s.size()), script);
+  else if (mod == "valencia") s += "-valencia";
+  return s;
+}
+
+static std::string time_zone() {
+  auto name = [](std::string s) -> std::string {
+    size_t i = s.find("zoneinfo/");
+    if (i != std::string::npos) s = s.substr(i + 9);
+    for (const char* p : {"posix/", "right/"}) if (s.rfind(p, 0) == 0) s = s.substr(6);
+    for (char c : s) if (!isalnum((unsigned char)c) && !strchr("/_+-", c)) return "";
+    return s;
+  };
+  const char* env = getenv("TZ");
+  if (env && *env == ':') env++;
+  if (env && *env) {
+    std::string n = name(env);
+    if (!n.empty() && n[0] != '/') return n;
+  }
+  char real[PATH_MAX];
+  if (realpath("/etc/localtime", real) && strstr(real, "zoneinfo/")) return name(real);
+  std::ifstream f("/etc/timezone");   // Debian, where localtime can be a copy
+  std::string line;
+  if (f && std::getline(f, line) && !(line = name(line)).empty()) return line;
+  return "UTC";
+}
+
+// GET locale. The settings are these variables here: the desktop turns what the
+// user picks into them at login. GLib knows the order they go in.
+static std::string locale_json() {
+  std::vector<std::string> langs;
+  for (const gchar* const* p = g_get_language_names(); *p; p++) {
+    std::string l = bcp47(*p);
+    if (!l.empty() && std::find(langs.begin(), langs.end(), l) == langs.end()) langs.push_back(l);
+  }
+  if (langs.empty()) langs.push_back("en");
+  std::string list;
+  for (auto& l : langs) list += (list.empty() ? "" : ",") + json_escape(l);
+  // The region is the formats' one: LANG can say en_US on a German's computer.
+  std::string region = "null";
+  for (const char* var : {"LC_ALL", "LC_TIME", "LANG"}) {
+    const char* v = getenv(var);
+    if (!v || !*v) continue;
+    const char* u = strchr(v, '_');
+    if (u && isalpha((unsigned char)u[1]) && isalpha((unsigned char)u[2]) && !isalnum((unsigned char)u[3]))
+      region = json_escape(std::string(u + 1, 2));
+    break;
+  }
+  return "{\"language\":" + json_escape(langs[0]) + ",\"languages\":[" + list + "],\"system\":[" + list +
+         "],\"region\":" + region + ",\"timeZone\":" + json_escape(time_zone()) + "}";
+}
+
 static void answer_get(const std::string& qid, const std::string& what) {
   if (what == "windows") {
     std::string out = g_win ? "[\"main\"" : "[";
@@ -4236,6 +4300,8 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     send_got(qid, idle_json());
   } else if (what == "battery") {
     send_got(qid, battery_json());
+  } else if (what == "locale") {
+    send_got(qid, locale_json());
   } else if (what == "frontmost") {
     send_got(qid, "null");
   } else if (what == "traypos") {
@@ -4905,6 +4971,7 @@ static void install_system_observers() {
   }
   GDBusConnection* sys = system_bus();
   if (sys) {
+    static std::string zone = time_zone();
     g_dbus_connection_signal_subscribe(sys,
         "org.freedesktop.login1", "org.freedesktop.login1.Manager",
         "PrepareForSleep", "/org/freedesktop/login1", nullptr,
@@ -4914,6 +4981,18 @@ static void install_system_observers() {
           gboolean going = FALSE;
           g_variant_get(params, "(b)", &going);
           pipe_write_line(going ? "SYS sleep" : "SYS wake");
+        }, nullptr, nullptr);
+    // The time zone is all that can change: a new language waits for a new login.
+    g_dbus_connection_signal_subscribe(sys,
+        "org.freedesktop.timedate1", "org.freedesktop.DBus.Properties",
+        "PropertiesChanged", "/org/freedesktop/timedate1", nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+           GVariant*, gpointer) {
+          std::string now = time_zone();
+          if (now == zone) return;
+          zone = now;
+          pipe_write_line("SYSLOCALE " + locale_json());
         }, nullptr, nullptr);
   }
 }
@@ -8747,6 +8826,44 @@ static void do_winclose(const std::string& id) {
 
 static void handle_line(const std::string& line);
 
+// `RUNFILE <path>` (runtime/last-run.js): a file the backend made for this run,
+// deleted here on every deliberate way out (main, after gtk_main). Still there at
+// the next start, the app didn't close properly. The backend going away isn't
+// deliberate, and gets a line in the file, except at logout: SIGTERM then reaches
+// us both, in any order. So with a run file, wait a moment for ours before going.
+// Main thread, like everything handle_line sets.
+static std::string g_run_file;
+static bool g_backend_lost = false;
+
+static void run_ended() {
+  if (g_run_file.empty()) return;
+  if (!g_backend_lost) {
+    unlink(g_run_file.c_str());
+    return;
+  }
+  static const char note[] = "\n{\"reason\":\"the backend ended unexpectedly\"}";
+  int fd = open(g_run_file.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);  // gone: onError knows already
+  if (fd < 0) return;
+  if (write(fd, note, sizeof note - 1) < 0) {}
+  close(fd);
+}
+
+static void backend_gone() {
+  if (g_run_file.empty() || g_quitting) {
+    g_quitting = true;
+    gtk_main_quit();
+    return;
+  }
+  g_quitting = g_backend_lost = true;
+  GList* tops = gtk_window_list_toplevels();
+  for (GList* l = tops; l; l = l->next) gtk_widget_hide(GTK_WIDGET(l->data));
+  g_list_free(tops);
+  g_timeout_add(500, [](gpointer) -> gboolean {
+    gtk_main_quit();
+    return G_SOURCE_REMOVE;
+  }, nullptr);
+}
+
 static void reader_thread() {
   std::string buf;
   char chunk[4096];
@@ -8769,10 +8886,7 @@ static void reader_thread() {
       }
     }
   }
-  ui_dispatch([]() {
-    g_quitting = true;
-    gtk_main_quit();
-  });
+  ui_dispatch([]() { backend_gone(); });
 }
 
 // peel "@<winid>" from an op like "EVAL@side js…"; returns {winid, rest}
@@ -8962,6 +9076,10 @@ static void handle_line(const std::string& line) {
   }
 
   if (line == "QUIT") { g_quitting = true; gtk_main_quit(); return; }
+  if (line.rfind("RUNFILE ", 0) == 0) {
+    g_run_file = wire_unescape(line.substr(8));
+    return;
+  }
   if (line == "QUITHOOK 1" || line == "QUITHOOK 0") {
     g_quit_hook = line.back() == '1';
     return;
@@ -9749,12 +9867,14 @@ int main(int argc, char** argv) {
   for (int sig : {SIGTERM, SIGINT, SIGHUP}) {
     g_unix_signal_add(sig, [](gpointer) -> gboolean {
       g_quitting = true;
+      g_backend_lost = false;
       gtk_main_quit();
       return G_SOURCE_REMOVE;
     }, nullptr);
   }
 
   gtk_main();
+  run_ended();
 
   if (g_inhibit_fd >= 0) close(g_inhibit_fd);
   eq_stop();

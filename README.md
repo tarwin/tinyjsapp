@@ -329,6 +329,7 @@ export function init(app) {          // window is up
   // theme.get(), captureScreen(screenId),
   // pickColor(), ocr(path), thumbnail(path, size),
   // secrets.get/set/delete, authenticate(reason),
+  // oauth.signIn(opts)/refresh(opts, token)/cancel(),
   // nowPlaying.set/clear, say(text, opts), voices(), stopSpeaking(),
   // recorder.start({ path, screenId })/stop(),
   // selectedText(), otherWindows(), moveWindow(pid, rect),
@@ -781,7 +782,7 @@ await tiny.app.setAsDefaultHandler('md');   // 'ok' | 'unsupported' | 'failed'
 // the user's languages + time zone, read from the OS — NOT from LANG, which
 // Windows doesn't have and which elsewhere describes the parent process
 const { language, languages, system, region, timeZone } = await tiny.system.locale();
-// `languages` is filtered to the localizations the app bundle declares;
+// `languages` is filtered to the localizations the app bundle declares (macOS);
 // `system` is the raw preference. They differ for an English-only app on a
 // French Mac — render with the first, offer a translation based on the second.
 //
@@ -832,6 +833,15 @@ await tiny.app.secrets.delete('api-token');
 // there still resolves true. On macOS the keychain ACL names the binary
 // that wrote the value, so a secret saved under `tinyjs dev` makes the
 // BUILT app prompt once when it first reads it (a dev-only annoyance).
+
+// Sign in with OAuth 2.0 (Google, GitHub, …) in the user's own browser. The
+// app stores nothing: the refresh token belongs in secrets.
+// https://tinyjs.app/docs/oauth has the settings for each service.
+const { accessToken, refreshToken, expiresAt } = await tiny.app.oauth.signIn({
+  authorizeUrl, tokenUrl, clientId, scopes: ['email'],
+  redirect: 'http://127.0.0.1',            // the default; or 'myapp://signed-in'
+});
+await tiny.app.oauth.refresh({ tokenUrl, clientId }, refreshToken);
 
 // Touch ID (or the account-password sheet) — "the user proved it's them".
 // false covers cancel AND unavailable, and Linux has no owner check at
@@ -2244,7 +2254,7 @@ Windows and Linux use the same vendored webview library as macOS;
 
 **Anything unported fails cleanly, so cross-platform code can
 feature-detect.** Capability calls reject with a specific reason, query
-calls (`wifi`, `frontmostApp`, `system.locale`, `tray.position`) resolve
+calls (`wifi`, `frontmostApp`, `tray.position`) resolve
 `null`, and fire-and-forget ones are silent no-ops. `tiny.macos.*` /
 `app.macos.*` throw off macOS, except `ai.availability()`, which answers
 `'unsupported'`. `tiny.system.capabilities()` (or `app.system.capabilities()`
@@ -2280,7 +2290,7 @@ Works:
 Not yet ported:
 
 - `nowPlaying` / media keys — wants the WinRT `SystemMediaTransportControls`
-- `pickColor`, `spotlight`, `system.locale`, `wifi`, `share`, the `proxyURL`
+- `pickColor`, `spotlight`, `wifi`, `share`, the `proxyURL`
   media proxy
 - the native `audio.filters` chain — use `tiny.audio.pageChain(ctx)`, the
   same chain in Web Audio (`capabilities().audioFilters` is false)
@@ -2344,7 +2354,7 @@ Not (yet) supported:
 - the macOS-only `tiny.macos.*` family (recorder, OCR, Quick Look,
   AppleScript, selectedText, otherWindows/moveWindow, on-device AI)
 - `attention({critical: true})`, `share`
-- `wifi`, `frontmostApp`, `system.locale`, `authenticate`
+- `wifi`, `frontmostApp`, `authenticate`
 - `setAllSpaces` — maps onto sticky windows rather than true per-Space
   follow
 

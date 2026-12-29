@@ -182,7 +182,7 @@ tjs.exit(7);`);
   delete env.TJS_HOME;
   const r = await spawn([tjs.exePath, 'run', native(tool + 'cli.js'), 'build'], { cwd: native(app), env });
   const dist = app + '/dist', exe = dist + '/newapp' + (IS_WIN ? '.exe' : '');
-  is('tinyjs build', [await exists(exe), await list(dist + '/app-files')], [true, ['bridge.js', 'entry.js', 'frontend', 'log.js', 'src', 'unpacked.js', 'update-signing.js', 'update.js', ...(IS_WIN ? ['zip-names.js'] : [])]]);
+  is('tinyjs build', [await exists(exe), await list(dist + '/app-files')], [true, ['bridge.js', 'entry.js', 'frontend', 'last-run.js', 'log.js', 'oauth.js', 'src', 'unpacked.js', 'update-signing.js', 'update.js', ...(IS_WIN ? ['zip-names.js'] : [])]]);
   if (!(await exists(exe))) console.log(r.out + r.err);
   // On Windows the stand-in can't say what's running, so it's left alone there
   is('it clears this app\'s old copies', await left(home), IS_WIN ? [id('a'), id('b')] : [id('b')]);

@@ -131,7 +131,7 @@ EVENTS=[
  ('onHotkey(id, app)','tiny.hotkey.on(fn)','global hotkey pressed'),
  ('onHotkeyRelease(id, app)','tiny.hotkey.onRelease(fn)','global hotkey let go'),
  ('onSystem(kind, value, app)','tiny.theme.on(fn(dark))','theme / sleep / wake — the page has sugar for theme only; sleep/wake via tiny.api.on'),
- ('onLocale(info, app)','tiny.api.on(\'locale\', fn)','no page sugar; macOS only for now (no locale reader on Windows/Linux)'),
+ ('onLocale(info, app)','tiny.api.on(\'locale\', fn)','no page sugar; on Linux only a new time zone'),
  ('onOpenUrl(url, app)','tiny.app.onOpenUrl(fn)',''),
  ('onOpenFiles(paths, app)','tiny.app.onOpenFiles(fn)',''),
  ('onSecondLaunch(info, app)','tiny.app.onSecondLaunch(fn)','started again while open (Windows, Linux); only the backend can return false to stay in the background'),

@@ -1065,6 +1065,13 @@
         set: (key, value) => call('secrets.set', { key, value }),
         delete: (key) => call('secrets.delete', { key }),
       },
+      // Sign in with OAuth 2.0 in the user's browser -> { accessToken,
+      // refreshToken, expiresAt, … }. Keep the refresh token in secrets.
+      oauth: {
+        signIn: (options) => call('oauth.signIn', options),
+        refresh: (options, refreshToken) => call('oauth.refresh', { options, refreshToken }),
+        cancel: () => call('oauth.cancel'),
+      },
       // Touch ID / account-password sheet -> true | false (false = cancel).
       authenticate: (reason) => call('app.authenticate', { reason }),
       // Now Playing (Control Center / lock screen) + media keys. set() arms

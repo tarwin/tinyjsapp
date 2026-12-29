@@ -39,7 +39,7 @@ await tiny.app.shell.reveal((await tiny.app.paths()).logs + '/app.log');
 
 Each start adds a line with the time, app version and process id. Lines aren't timestamped otherwise. The output goes to the file *instead of* the terminal, even when you start the built app from one; use `tail -f` to follow it.
 
-A page error's line starts with `tinyjs: page error` and the window's id. To do more with errors than log them, such as sending them to a server, export [`onError`](./backend#errors).
+A page error's line starts with `tinyjs: page error` and the window's id. To do more with errors than log them, such as sending them to a server, export [`onError`](./backend#errors). It also gets the end of this log when the app [didn't close properly](./backend#last-run) last time.
 
 ## size and privacy {#size}
 

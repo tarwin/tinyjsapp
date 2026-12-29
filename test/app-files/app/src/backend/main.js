@@ -8,6 +8,8 @@ try { localStorage.setItem('early', 'yes'); early = localStorage.getItem('early'
 
 let app, version;
 let first = null, other = null;
+const errors = [];
+export function onError(err) { errors.push(err.message); }
 async function report(page) {
   ({ version } = await app.info());
   // Any network use has txiki write ~/.tjs/cookies.txt
@@ -18,7 +20,7 @@ async function report(page) {
   const runs = Number(localStorage.getItem('runs') ?? 0) + 1;
   localStorage.setItem('runs', String(runs));
   await tjs.writeFile(tjs.env.AF_OUT + '.part', new TextEncoder().encode(JSON.stringify({
-    version, shared, web, theirs: localStorage.getItem('theirs'), early, runs, page, other, pid: tjs.pid,
+    version, shared, web, theirs: localStorage.getItem('theirs'), early, runs, page, other, errors, pid: tjs.pid,
     lazy: (await import('./lazy.js')).default,
     dir: import.meta.dirname, home: tjs.env.TJS_HOME ?? null, data: app.paths().data, exe: tjs.exePath,
   })));

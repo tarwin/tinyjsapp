@@ -451,13 +451,9 @@ the GUI smoke test under Xvfb all passed. The differences from GitHub's image:
       there. Only pixels remain unseen (bar cosmetics); the hide-on-close rule
       was driven with a real WM_DELETE_WINDOW both with and without a tray.
 
-- [ ] **`tiny.system.locale()`** — declared `false`; no locale arm in the
-      launcher. `g_get_language_names()` is the route — it already does the
-      `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` fallback chain the OS itself
-      uses, so it beats reading one variable by hand. Time zone from
-      `/etc/localtime`'s symlink target. There's no system-wide "language
-      changed" signal to hook, so the event may simply not exist here — which
-      is worth stating rather than leaving the capability ambiguous.
+- [x] **`tiny.system.locale()`** — done 2026-12-28. `LANGUAGE`, `LC_*` and `LANG`,
+      which the desktop sets at login, so a new language isn't seen while the app
+      runs. The time zone is (timedate1's `PropertiesChanged`).
 
 Ordered roughly by value/effort. Each lists the concrete route. All of these
 currently fail cleanly (reject with a specific message, or resolve
