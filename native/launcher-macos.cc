@@ -1047,6 +1047,7 @@ static void send_open_urls(NSArray *urls); // defined below
 // menu is popped up on right-click.
 static NSStatusItem *g_status_item = nil;
 static NSMenu *g_tray_menu = nil;
+static bool g_tray_primary = false;
 
 @interface TinyMenuTarget : NSObject
 - (void)itemClicked:(NSMenuItem *)sender;
@@ -1108,13 +1109,29 @@ static const NSInteger kTinyItemDisabled = 1;  // NSMenuItem.tag: app said disab
 - (void)trayClicked:(id)sender {
   NSEvent *ev = [NSApp currentEvent];
   bool secondary = ev && (ev.type == NSEventTypeRightMouseUp ||
-                          ([ev modifierFlags] & NSEventModifierFlagControl));
-  if (secondary && g_tray_menu && g_status_item) {
-    // Attach the menu just for this tracking session so plain left clicks
-    // keep firing the action (a set menu swallows all button clicks).
-    g_status_item.menu = g_tray_menu;
-    [g_status_item.button performClick:nil];
-    g_status_item.menu = nil;
+                          ev.type == NSEventTypeRightMouseDown ||
+                          ([NSEvent modifierFlags] & NSEventModifierFlagControl));
+  // macOS 27 delivers a right-click on a status item as an ordinary action
+  // (the synthetic event can look like a left click); the real button state
+  // is still in NSEvent's global state while the action runs.
+  if ([NSEvent pressedMouseButtons] & (1 << 1)) secondary = true;
+  if (g_tray_menu && g_status_item && (secondary || !g_tray_primary)) {
+    // Pop the menu from the click itself instead of attaching
+    // statusItem.menu. While another app owns a fullscreen Space, macOS
+    // suppresses status-item menus for regular apps; as an accessory app the
+    // menu can be shown over the fullscreen Space. Switch only while the
+    // menu is open so the Dock icon and app menu come back afterwards.
+    NSStatusBarButton *btn = g_status_item.button;
+    NSWindow *win = btn.window;
+    NSPoint origin = win ? NSMakePoint(NSMinX(win.frame), NSMinY(win.frame))
+                         : [NSEvent mouseLocation];
+    NSApplicationActivationPolicy policy = [NSApp activationPolicy];
+    bool switched = policy == NSApplicationActivationPolicyRegular &&
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    btn.highlighted = YES;
+    [g_tray_menu popUpMenuPositioningItem:nil atLocation:origin inView:nil];
+    btn.highlighted = NO;
+    if (switched) [NSApp setActivationPolicy:policy];
     return;
   }
   sock_write_line("TRAYCLICK");
@@ -1726,25 +1743,23 @@ static void apply_tray(webview_t, void *arg) {
     g_reg_tray = [[NSMutableDictionary alloc] init];
     [g_tray_menu release];
     g_tray_menu = nil;
-    if (!spec->items.empty() && !spec->primary) {
-      NSMenu *menu = [[[NSMenu alloc] init] autorelease];
+    g_tray_primary = spec->primary;
+    if (!spec->items.empty()) {
+      // Hold the menu aside and pop it from trayClicked: for both modes.
+      // A status item attached NSMenu doesn't open in another app's
+      // fullscreen Space; an explicit popup does. primaryAction still
+      // reports plain left clicks as TRAYCLICK and opens the menu only on
+      // right/ctrl-click; without it any click opens the menu.
+      NSMenu *menu = [[NSMenu alloc] init];
       build_menu_into(menu, spec->items, @selector(trayItemClicked:), g_reg_tray);
-      g_status_item.menu = menu;
-    } else {
-      if (!spec->items.empty()) {
-        // Primary-action mode: hold the menu aside; trayClicked: pops it on
-        // right-click and reports left clicks as TRAYCLICK.
-        NSMenu *menu = [[NSMenu alloc] init];
-        build_menu_into(menu, spec->items, @selector(trayItemClicked:), g_reg_tray);
-        g_tray_menu = menu;
-      }
-      g_status_item.menu = nil;
-      btn.target = g_menu_target;
-      btn.action = @selector(trayClicked:);
-      [btn sendActionOn:(g_tray_menu
-                             ? (NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
-                             : NSEventMaskLeftMouseUp)];
+      g_tray_menu = menu;
     }
+    g_status_item.menu = nil;
+    btn.target = g_menu_target;
+    btn.action = @selector(trayClicked:);
+    [btn sendActionOn:(g_tray_menu
+                           ? (NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
+                           : NSEventMaskLeftMouseUp)];
   }
   delete spec;
 }
