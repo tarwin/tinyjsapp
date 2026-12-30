@@ -7318,4 +7318,9 @@ leaves the fullscreen Space).
 - [ ] A second display, with the fullscreen app on one screen and the click on the other.
 - [ ] Split view, and macOS 14, 15 or 26 (`over_fullscreen_space` looks for the desktop's
   windows, whose owners differ between versions).
-- [ ] A built `.app`.
+- [x] **A built `.app`** (2026-12-29, macOS 27.2): over fullscreen the menu opened on 25 of 27
+  clicks, the item arrives, the other app stays in front and fullscreen, `app.show()` from an
+  item works, and so does the menu bar afterwards. The same app built with 0.87.0: 0 of 8.
+  Both misses were the first click after the app started. In the one that was logged the
+  click never reached the app (no policy change, no menu attached). Eight more fresh starts
+  didn't repeat it, so whether macOS or the simulated mouse lost it isn't known.
