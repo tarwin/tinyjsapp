@@ -4,7 +4,7 @@ All notable changes to tinyjs. Versions are git tags (`vX.Y.Z`); a tag push
 builds and publishes the release. The rendered version of this file lives at
 https://tinyjs.app/changelog.
 
-## Unreleased
+## 0.87.1 — 2026-12-29
 
 - **macOS: the tray menu opens over another app's fullscreen window**
   ([#136](https://github.com/tarwin/tinyjsapp/pull/136), thanks to
